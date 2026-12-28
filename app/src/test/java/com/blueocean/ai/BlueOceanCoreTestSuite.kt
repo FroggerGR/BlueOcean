@@ -652,13 +652,19 @@ class BlueOceanCoreTestSuite {
 
         val chatMlPrompt = PromptBuilder.buildSearchQueryPlanPrompt(
             userQuery = "What is the price of Bitcoin right now?",
-            chatTemplate = com.blueocean.ai.engine.ChatTemplate.CHATML
+            chatTemplate = com.blueocean.ai.engine.ChatTemplate.CHATML,
+            currentDateLabel = "December 28, 2026"
         )
         assertTrue(chatMlPrompt.contains("<|im_start|>system"))
-        assertTrue(chatMlPrompt.endsWith("<|im_start|>assistant\n<think>\n</think>\n"))
+        assertTrue(chatMlPrompt.contains("Today is December 28, 2026."))
+        assertTrue(chatMlPrompt.endsWith("<|im_start|>assistant\n<think>\n"))
 
+        // Single-query & rejection edge cases
         assertNull(WebSearchEngine.parsePlannedSearchDecision("NO_SEARCH"))
         assertNull(WebSearchEngine.parsePlannedSearchDecision("`NO_SEARCH`"))
+        assertNull(WebSearchEngine.parsePlannedSearchDecision("NO_SEARCH — no need for SEARCH: anything"))
+        assertNull(WebSearchEngine.parsePlannedSearchDecision("<think>Still deciding SEARCH: foo"))
+        assertNull(WebSearchEngine.parsePlannedSearchDecision("SEARCH: none needed"))
         assertNull(WebSearchEngine.parsePlannedSearchDecision("   "))
         assertNull(WebSearchEngine.parsePlannedSearchDecision("Just answer from memory."))
         assertEquals(
@@ -669,5 +675,36 @@ class BlueOceanCoreTestSuite {
             "Bitcoin USD price today",
             WebSearchEngine.parsePlannedSearchDecision("<think>Need live price.</think>\n[SEARCH: Bitcoin USD price today]<|eot_id|>")
         )
+
+        // Multi-part / comparison queries
+        val multi = WebSearchEngine.parsePlannedSearchQueries(
+            """
+            1. **SEARCH:** Pixel 10 Pro price battery life
+            2. SEARCH: Galaxy S26 Ultra price battery life
+            - SEARCH: iOS 18.4 release notes
+            - SEARCH: ignored fourth query
+            """.trimIndent()
+        )
+        assertEquals(
+            listOf(
+                "Pixel 10 Pro price battery life",
+                "Galaxy S26 Ultra price battery life",
+                "iOS 18.4 release notes"
+            ),
+            multi
+        )
+
+        // Decimal preservation in keyword extraction
+        assertTrue(WebSearchEngine.extractSearchKeywords("What's new in iOS 18.4?").contains("18.4"))
+
+        // CitationVerifier multi-cite & orphaned space cleanup
+        val citeSources = listOf(
+            WebSource(1, "A", "https://a.example", "a.example", "A", "A", "Web"),
+            WebSource(2, "B", "https://b.example", "b.example", "B", "B", "Web")
+        )
+        val verified = CitationVerifier.verify("Facts [1, 9] and arr[0] hold [9] .", citeSources)
+        assertEquals("Facts [1] and arr[0] hold.", verified.sanitizedText)
+        assertEquals(listOf(1), verified.citedIndices)
+        assertEquals(2, verified.strippedPhantomCount)
     }
 }

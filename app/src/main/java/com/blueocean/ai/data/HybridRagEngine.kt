@@ -43,7 +43,8 @@ object HybridRagEngine {
         "why", "can", "could", "would", "should", "will", "about", "into", "over",
         "after", "before", "between", "through", "during", "your", "our", "their",
         "there", "here", "just", "than", "then", "them", "they", "you", "its", "out",
-        "all", "any", "some", "more", "most", "other", "such", "only", "very", "also"
+        "all", "any", "some", "more", "most", "other", "such", "only", "very", "also",
+        "vs", "versus"
     )
 
     private fun tokenize(text: String): List<String> =
@@ -79,7 +80,14 @@ object HybridRagEngine {
         val qSet = qTokens.toSet()
         val qVec = embedHashed(qTokens)
 
-        val candidates = mutableListOf<RankedPassage>()
+        data class ScoredCandidate(
+            val passage: RankedPassage,
+            val lexicalScore: Double,
+            val denseScore: Double,
+            val providerBias: Double
+        )
+
+        val candidates = mutableListOf<ScoredCandidate>()
         for (src in sources) {
             val isNews = src.provider.contains("News", ignoreCase = true)
             val isWiki = src.domain.contains("wikipedia.org", ignoreCase = true) || src.provider.equals("Wikipedia", ignoreCase = true)
@@ -89,33 +97,70 @@ object HybridRagEngine {
             for (chunk in chunks) {
                 val cTokens = tokenize(chunk)
                 if (cTokens.isEmpty()) continue
-                val overlapCount = cTokens.count { it in qSet }
-                if (qSet.isNotEmpty() && overlapCount == 0) continue
-                val lexicalHits = overlapCount.toDouble() / (cTokens.size + 12.0)
+                val cSet = cTokens.toSet()
+                val distinctOverlap = cSet.count { it in qSet }
+                if (qSet.isNotEmpty() && distinctOverlap == 0) continue
+                val coverage = if (qSet.isNotEmpty()) distinctOverlap.toDouble() / qSet.size.toDouble() else 0.0
                 val denseSim = cosine(qVec, embedHashed(cTokens)).coerceAtLeast(0.0)
                 val providerBias = when {
-                    isTimeSensitive && isNews && overlapCount > 0 -> 0.15
+                    isTimeSensitive && isNews && distinctOverlap > 0 -> 0.15
                     isTimeSensitive && isWiki -> -0.15
                     else -> 0.0
                 }
-                candidates += RankedPassage(
-                    sourceIndex = src.index,
-                    title = src.title,
-                    url = src.url,
-                    domain = src.domain,
-                    text = chunk,
-                    score = (lexicalHits * 0.6 + denseSim * 0.4 + providerBias).coerceAtLeast(0.0),
-                    isNews = isNews
+                candidates += ScoredCandidate(
+                    passage = RankedPassage(
+                        sourceIndex = src.index,
+                        title = src.title,
+                        url = src.url,
+                        domain = src.domain,
+                        text = chunk,
+                        score = (coverage * 0.65 + denseSim * 0.35 + providerBias).coerceAtLeast(0.0),
+                        isNews = isNews
+                    ),
+                    lexicalScore = coverage,
+                    denseScore = denseSim,
+                    providerBias = providerBias
                 )
             }
         }
         if (candidates.isEmpty()) return emptyList()
 
-        val byCombined = candidates.sortedByDescending { it.score }
+        // True dual-list Reciprocal Rank Fusion (lexical coverage rank + dense cosine rank)
+        val lexRanks = candidates.indices.sortedByDescending { candidates[it].lexicalScore }
+            .withIndex().associate { (rank, idx) -> idx to rank }
+        val denseRanks = candidates.indices.sortedByDescending { candidates[it].denseScore }
+            .withIndex().associate { (rank, idx) -> idx to rank }
         val rrfK = 60.0
-        return byCombined.mapIndexed { idx, p ->
-            p.copy(score = 1.0 / (rrfK + idx + 1.0) + p.score)
-        }.sortedByDescending { it.score }.take(topK)
+
+        val fused = candidates.indices.map { idx ->
+            val c = candidates[idx]
+            val rrfScore = 1.0 / (rrfK + (lexRanks[idx] ?: 0) + 1.0) +
+                1.0 / (rrfK + (denseRanks[idx] ?: 0) + 1.0) +
+                c.passage.score
+            c.passage.copy(score = rrfScore)
+        }.sortedByDescending { it.score }
+
+        // Pass 1: diversify (max 1 chunk per source, soft max 2 per domain)
+        val selected = mutableListOf<RankedPassage>()
+        val usedSources = mutableSetOf<Int>()
+        val domainCounts = mutableMapOf<String, Int>()
+        for (p in fused) {
+            if (selected.size >= topK) break
+            if (p.sourceIndex in usedSources) continue
+            val dCount = domainCounts[p.domain.lowercase()] ?: 0
+            if (dCount >= 2) continue
+            selected += p
+            usedSources += p.sourceIndex
+            domainCounts[p.domain.lowercase()] = dCount + 1
+        }
+        // Pass 2: backfill remaining slots if fewer than topK unique sources existed
+        if (selected.size < topK) {
+            for (p in fused) {
+                if (selected.size >= topK) break
+                if (p !in selected) selected += p
+            }
+        }
+        return selected
     }
 
     fun formatSourcesForPrompt(passages: List<RankedPassage>): String {

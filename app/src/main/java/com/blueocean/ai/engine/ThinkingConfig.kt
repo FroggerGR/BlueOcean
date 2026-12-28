@@ -567,21 +567,25 @@ object PromptBuilder {
     }
 
     /**
-     * Ultra-compact planner prompt: the AI reads the user's entire request (plus brief recent context),
-     * decides if live web info is genuinely needed, and emits either `NO_SEARCH` or `SEARCH: <3-7 keywords>`.
+     * Ultra-compact planner prompt: the AI reads the user's entire request (plus brief recent context
+     * and today's date), decides if live web info is genuinely needed, and emits either `NO_SEARCH`
+     * or 1 to 3 concise `SEARCH: <keywords>` lines for simple or multi-part/comparison requests.
      */
     fun buildSearchQueryPlanPrompt(
         userQuery: String,
         historyTurns: List<ThreadTurn> = emptyList(),
         chatTemplate: ChatTemplate = ChatTemplate.CHATML,
-        isVoiceCall: Boolean = false
+        isVoiceCall: Boolean = false,
+        currentDateLabel: String = LocalDate.now().format(DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.US))
     ): String {
         val sb = StringBuilder()
-        val sys = "You are BlueOcean's search planner. Read the user's ENTIRE request carefully and decide if live web search is genuinely needed to answer accurately.\n" +
+        val sys = "You are BlueOcean's search planner. Today is $currentDateLabel.\n" +
+            "Read the user's ENTIRE request carefully and decide if live web search is genuinely needed to answer accurately.\n" +
             "- Output NO_SEARCH for casual chat, greetings, math, coding, creative writing, opinions, or timeless facts you already know.\n" +
-            "- Output SEARCH: <concise 3 to 7 word query> ONLY when you need current events, live prices/weather/scores, recent releases, verifiable specific facts, or explicit web lookup.\n" +
-            "- Capture the real core topic and resolve pronouns from recent context. Drop filler words like 'ok', 'write me an essay', 'tell me about'.\n" +
-            "- Reply with EXACTLY ONE line: either `NO_SEARCH` or `SEARCH: <keywords>`."
+            "- Output 1 to 3 lines of `SEARCH: <concise 3 to 7 word query>` ONLY when you need current events, live prices/weather/scores, recent releases, verifiable specific facts, or explicit web lookup.\n" +
+            "- For multi-part or comparison requests (e.g. comparing two products or topics), emit one focused SEARCH: line per distinct topic (up to 3 max).\n" +
+            "- Capture the real core topic, preserve version numbers (e.g. iOS 18.4), and resolve pronouns from recent context. Drop filler words like 'ok', 'write me an essay', 'tell me about'.\n" +
+            "- Reply with ONLY `NO_SEARCH` or 1 to 3 `SEARCH: <keywords>` lines."
         appendMessage(sb, chatTemplate, "system", sys)
 
         val userMsg = StringBuilder()
@@ -589,8 +593,8 @@ object PromptBuilder {
         if (recent.isNotEmpty()) {
             userMsg.append("Recent context:\n")
             for (t in recent) {
-                userMsg.append("User: ").append(t.user.take(140)).append("\n")
-                userMsg.append("Assistant: ").append(t.assistant.take(140)).append("\n")
+                userMsg.append("User: ").append(t.user.take(220)).append("\n")
+                userMsg.append("Assistant: ").append(t.assistant.take(220)).append("\n")
             }
             userMsg.append("\n")
         }
@@ -600,7 +604,7 @@ object PromptBuilder {
         if (chatTemplate == ChatTemplate.LLAMA3) {
             sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
         } else {
-            sb.append("<|im_start|>assistant\n<think>\n</think>\n")
+            sb.append("<|im_start|>assistant\n<think>\n")
         }
         return sb.toString()
     }
