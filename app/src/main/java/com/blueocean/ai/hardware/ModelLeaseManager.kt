@@ -33,7 +33,7 @@ class ModelLeaseManager(private val context: Context) {
 
     suspend fun <T> withModelLease(
         modelId: String,
-        requiredHeadroomMb: Long = 512L,
+        requiredHeadroomMb: Long = 1280L,
         onSwitchRequired: suspend (previousId: String?) -> Unit,
         block: suspend () -> T
     ): T = leaseMutex.withLock {
@@ -41,7 +41,7 @@ class ModelLeaseManager(private val context: Context) {
         if (activeModelId != modelId) {
             onSwitchRequired(activeModelId)
             activeModelId = modelId
-        } else if (snap.lowMemory && snap.availRamMb < requiredHeadroomMb) {
+        } else if (snap.lowMemory || snap.availRamMb < requiredHeadroomMb) {
             onSwitchRequired(activeModelId)
             activeModelId = modelId
         }

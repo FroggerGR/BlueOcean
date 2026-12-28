@@ -22,15 +22,22 @@ sealed class ScreenAction {
  * and performing user-confirmed UI interactions on any screen.
  */
 object ScreenInteractionBridge {
+    private val _connected = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val isConnectedFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _connected
+
     @Volatile
     private var serviceRef: WeakReference<BlueOceanAccessibilityService>? = null
 
     fun attach(service: BlueOceanAccessibilityService) {
         serviceRef = WeakReference(service)
+        _connected.value = true
     }
 
-    fun detach() {
-        serviceRef = null
+    fun detach(service: BlueOceanAccessibilityService? = null) {
+        if (service == null || serviceRef?.get() === service) {
+            serviceRef = null
+            _connected.value = false
+        }
     }
 
     fun isConnected(): Boolean = serviceRef?.get() != null
@@ -48,16 +55,30 @@ object ScreenInteractionBridge {
     /** Parses explicit user interaction intents from natural prompts (always executed only when user confirms). */
     fun parseRequestedAction(userPrompt: String): ScreenAction? {
         val trimmed = userPrompt.trim()
-        val clickMatch = Regex("^(?:tap|click|press|open)\\s+(?:on\\s+)?[\"']?([^\"'\\n]{2,48})[\"']?$", RegexOption.IGNORE_CASE)
-            .find(trimmed)
+        // Explicit slash commands or clear UI-targeted phrases avoid hijacking normal prompts like "write a poem"
+        val slashClick = Regex("^/(?:tap|click)\\s+(.{1,48})$", RegexOption.IGNORE_CASE).find(trimmed)
+        if (slashClick != null) return ScreenAction.ClickText(slashClick.groupValues[1].trim())
+
+        val slashType = Regex("^/type\\s+(.{1,120})$", RegexOption.IGNORE_CASE).find(trimmed)
+        if (slashType != null) return ScreenAction.TypeText(slashType.groupValues[1].trim())
+
+        val clickMatch = Regex(
+            "^(?:tap|click|press)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?([^\"'\\n]{2,48})[\"']?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
         if (clickMatch != null) {
-            return ScreenAction.ClickText(clickMatch.groupValues[1].trim())
+            val target = clickMatch.groupValues[1].trim()
+            if (target.isNotBlank()) return ScreenAction.ClickText(target)
         }
-        val typeMatch = Regex("^(?:type|enter|write)\\s+[\"']?([^\"'\\n]{1,120})[\"']?$", RegexOption.IGNORE_CASE)
-            .find(trimmed)
+
+        val typeMatch = Regex(
+            "^(?:type|enter)\\s+[\"']?([^\"'\\n]{1,120})[\"']?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
         if (typeMatch != null) {
             return ScreenAction.TypeText(typeMatch.groupValues[1].trim())
         }
+
         val lower = trimmed.lowercase()
         return when {
             lower == "scroll down" || lower == "swipe down" -> ScreenAction.ScrollDown
@@ -82,13 +103,36 @@ class BlueOceanAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        ScreenInteractionBridge.detach(this)
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
-        ScreenInteractionBridge.detach()
+        ScreenInteractionBridge.detach(this)
         super.onDestroy()
     }
 
+    /** Picks the focused/active (or highest-layer) non-BlueOcean app window underneath the overlay. */
+    private fun findTargetAppRoot(): AccessibilityNodeInfo? {
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+            .filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedWith(
+                compareByDescending<android.view.accessibility.AccessibilityWindowInfo> { it.isFocused }
+                    .thenByDescending { it.isActive }
+                    .thenByDescending { it.layer }
+            )
+        for (win in winList) {
+            val r = win.root
+            if (r != null && r.packageName?.toString() != packageName) {
+                return r
+            }
+        }
+        return rootInActiveWindow?.takeIf { it.packageName?.toString() != packageName }
+    }
+
     fun captureActiveWindowText(maxChars: Int = 2000): String {
-        val root = rootInActiveWindow ?: return ""
+        val root = findTargetAppRoot() ?: return ""
         val sb = StringBuilder()
         val pkg = root.packageName?.toString().orEmpty()
         if (pkg.isNotBlank()) sb.append("App: ").append(pkg).append("\n")
@@ -134,12 +178,12 @@ class BlueOceanAccessibilityService : AccessibilityService() {
     }
 
     private fun performClickByLabel(label: String): Pair<Boolean, String> {
-        val root = rootInActiveWindow ?: return false to "No active screen window found."
+        val root = findTargetAppRoot() ?: return false to "No active screen window found."
         val matches = root.findAccessibilityNodeInfosByText(label).orEmpty()
         for (m in matches) {
             var cur: AccessibilityNodeInfo? = m
             while (cur != null) {
-                if (cur.isClickable) {
+                if (cur.isClickable && cur.isEnabled && cur.isVisibleToUser) {
                     val ok = cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     if (ok) return true to "Tapped “$label”."
                     break
@@ -147,14 +191,43 @@ class BlueOceanAccessibilityService : AccessibilityService() {
                 cur = cur.parent
             }
         }
+        // Fallback: match icon-only buttons by contentDescription (Chrome, YouTube, Compose apps)
+        val descNode = findClickableByContentDescription(root, label)
+        if (descNode != null && descNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true to "Tapped “$label”."
+        }
         return false to "Could not find a clickable control matching “$label” on screen."
     }
 
+    private fun findClickableByContentDescription(
+        node: AccessibilityNodeInfo?,
+        label: String
+    ): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        if (desc.contains(label, ignoreCase = true) && node.isEnabled && node.isVisibleToUser) {
+            var cur: AccessibilityNodeInfo? = node
+            while (cur != null) {
+                if (cur.isClickable && cur.isEnabled && cur.isVisibleToUser) return cur
+                cur = cur.parent
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val found = findClickableByContentDescription(node.getChild(i), label)
+            if (found != null) return found
+        }
+        return null
+    }
+
     private fun performSetText(text: String): Pair<Boolean, String> {
-        val root = rootInActiveWindow ?: return false to "No active screen window found."
+        val root = findTargetAppRoot() ?: return false to "No active screen window found."
         val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?.takeIf { !it.isPassword && it.isEditable }
             ?: findFirstEditable(root)
             ?: return false to "No editable text field found on screen."
+        if (!target.isFocused) {
+            runCatching { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
@@ -173,7 +246,7 @@ class BlueOceanAccessibilityService : AccessibilityService() {
     }
 
     private fun performScroll(forward: Boolean): Pair<Boolean, String> {
-        val root = rootInActiveWindow ?: return false to "No active screen window found."
+        val root = findTargetAppRoot() ?: return false to "No active screen window found."
         val scrollable = findFirstScrollable(root)
         if (scrollable != null) {
             val act = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD

@@ -1,7 +1,6 @@
-# Keep Android application, activity, and Compose ViewModels
+# Keep manifest-declared components and WorkManager workers
 -keep class com.blueocean.ai.BlueOceanApp { *; }
 -keep class com.blueocean.ai.MainActivity { *; }
--keep class com.blueocean.ai.ui.BlueOceanViewModel { *; }
 -keep class * extends androidx.lifecycle.AndroidViewModel {
     public <init>(android.app.Application);
 }
@@ -9,6 +8,9 @@
     public <init>(...);
 }
 -keep class com.blueocean.ai.agent.SwarmBackgroundWorker { *; }
+-keep class com.blueocean.ai.voice.BlueOceanVoiceCallService { *; }
+-keep class com.blueocean.ai.update.UpdateInstallReceiver { *; }
+-keep class com.blueocean.ai.update.PackageReplacedReceiver { *; }
 
 # Keep Android 15 Default Digital Assistant & Screen Interaction Services
 -keep class com.blueocean.ai.assistant.BlueOceanVoiceInteractionService { *; }
@@ -39,20 +41,3 @@
 -dontwarn okio.**
 -dontwarn org.json.**
 
-# BlueOcean Voice, Barge-In, and Live Project Steering classes
--keep class com.blueocean.ai.agent.ProjectSteeringIntent** { *; }
--keep class com.blueocean.ai.ui.ActiveProjectState { *; }
--keep class com.blueocean.ai.ui.ProjectPhase { *; }
--keep class com.blueocean.ai.voice.VoiceEngine { *; }
--keep class com.blueocean.ai.voice.FemaleVoiceSelector** { *; }
--keep class com.blueocean.ai.voice.BargeInVadDetector { *; }
--keep class com.blueocean.ai.voice.VoiceCallPhase { *; }
--keep class com.blueocean.ai.voice.FemaleVoicePreset** { *; }
--keep class com.blueocean.ai.voice.FemaleVoicePresets** { *; }
--keep class com.blueocean.ai.voice.BlueOceanVoiceCallService { *; }
--keep class com.blueocean.ai.voice.KokoroModelInstaller** { *; }
--keep class com.blueocean.ai.voice.KokoroOfflineTtsClient** { *; }
--keep class com.blueocean.ai.engine.VoiceResponseSanitizer { *; }
-
-# v2.0.0 Private GitHub Auto-Updater & BroadcastReceivers
--keep class com.blueocean.ai.update.** { *; }

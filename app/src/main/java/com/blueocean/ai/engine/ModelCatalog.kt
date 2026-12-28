@@ -96,20 +96,17 @@ object ModelCatalog {
     fun byId(id: String): ModelSpec = allModels.firstOrNull { it.id == id } ?: allModels.first()
 
     /**
-     * Returns the ordered list of ALL required models to provision automatically on first start
-     * for this device's RAM tier so chat, voice, and multi-agent swarming work out of the box:
+     * Returns the lean ordered list of models to provision automatically on first start
+     * for this device's RAM tier so chat and voice work immediately with minimal disk/RAM overhead:
      * 1) Fast starter core (0.8B) for immediate usability within seconds
      * 2) Device's flagship primary model (Opus-distilled abliterated 4B on 12 GB S24 Ultra, 9B on 16 GB tier)
-     * 3) Swarm worker & tool router (LFM3-1.7B) on >= 8 GB RAM devices
+     * Optional secondary models (like LFM3-1.7B router) remain available on demand in the catalog.
      */
     fun requiredStartupModels(profile: DeviceHardwareProfile): List<ModelSpec> {
         val ordered = LinkedHashMap<String, ModelSpec>()
         ordered[BUNDLED_MODEL_ID] = byId(BUNDLED_MODEL_ID)
         val primary = byId(profile.recommendedPrimaryModelId)
         ordered[primary.id] = primary
-        if (profile.totalRamGb >= 7.5) {
-            ordered[SWARM_ROUTER_MODEL_ID] = byId(SWARM_ROUTER_MODEL_ID)
-        }
         return ordered.values.toList()
     }
 }

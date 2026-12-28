@@ -37,8 +37,17 @@ object HybridRagEngine {
         return out
     }
 
+    private val stopWords = setOf(
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+        "have", "has", "had", "not", "but", "what", "when", "where", "who", "how",
+        "why", "can", "could", "would", "should", "will", "about", "into", "over",
+        "after", "before", "between", "through", "during", "your", "our", "their",
+        "there", "here", "just", "than", "then", "them", "they", "you", "its", "out",
+        "all", "any", "some", "more", "most", "other", "such", "only", "very", "also"
+    )
+
     private fun tokenize(text: String): List<String> =
-        text.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
+        text.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 2 && it !in stopWords }
 
     private fun embedHashed(tokens: List<String>): FloatArray {
         val v = FloatArray(VEC_DIM)
@@ -74,26 +83,28 @@ object HybridRagEngine {
         for (src in sources) {
             val isNews = src.provider.contains("News", ignoreCase = true)
             val isWiki = src.domain.contains("wikipedia.org", ignoreCase = true) || src.provider.equals("Wikipedia", ignoreCase = true)
-            val providerBias = when {
-                isTimeSensitive && isNews -> 0.30
-                isTimeSensitive && isWiki -> -0.22
-                else -> 0.0
-            }
 
             val body = src.fullText.ifBlank { src.snippet }
             val chunks = chunkText(body).take(3)
             for (chunk in chunks) {
                 val cTokens = tokenize(chunk)
                 if (cTokens.isEmpty()) continue
-                val lexicalHits = cTokens.count { it in qSet }.toDouble() / (cTokens.size + 12.0)
+                val overlapCount = cTokens.count { it in qSet }
+                if (qSet.isNotEmpty() && overlapCount == 0) continue
+                val lexicalHits = overlapCount.toDouble() / (cTokens.size + 12.0)
                 val denseSim = cosine(qVec, embedHashed(cTokens)).coerceAtLeast(0.0)
+                val providerBias = when {
+                    isTimeSensitive && isNews && overlapCount > 0 -> 0.15
+                    isTimeSensitive && isWiki -> -0.15
+                    else -> 0.0
+                }
                 candidates += RankedPassage(
                     sourceIndex = src.index,
                     title = src.title,
                     url = src.url,
                     domain = src.domain,
                     text = chunk,
-                    score = (lexicalHits * 0.6 + denseSim * 0.4 + providerBias).coerceAtLeast(0.01),
+                    score = (lexicalHits * 0.6 + denseSim * 0.4 + providerBias).coerceAtLeast(0.0),
                     isNews = isNews
                 )
             }

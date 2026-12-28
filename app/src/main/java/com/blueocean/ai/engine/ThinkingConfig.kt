@@ -401,7 +401,12 @@ object VoiceResponseSanitizer {
  * - Anti-slop ban list & cliché suppression
  * - 3 short few-shot calibration turns on fresh threads to lock in human cadence immediately
  */
+enum class ChatTemplate { CHATML, LLAMA3 }
+
 object PromptBuilder {
+    fun chatTemplateForModel(modelId: String?): ChatTemplate =
+        if (modelId?.contains("llama", ignoreCase = true) == true) ChatTemplate.LLAMA3 else ChatTemplate.CHATML
+
     const val STATIC_SYSTEM_PREFIX =
         "You are BlueOcean, a sharp, private, local-first AI assistant running directly on the user's device. " +
             "Your name is BlueOcean. If asked who you are, always say you are BlueOcean, never Qwen, Llama, Tongyi Lab, Alibaba, Meta, or any other model or company. " +
@@ -419,24 +424,26 @@ object PromptBuilder {
             "LIVE SOURCES: Synthesize Live Web Sources naturally, connect the key facts, and cite claims inline as [1], [2]. Stay faithful to the sources; never invent facts or quotes. " +
             "FILES: When asked to create or export a file, wrap it in <blueocean_file name=\"filename.ext\">...content...</blueocean_file> with a brief summary outside."
 
+    private const val VOICE_SYSTEM_PREFIX =
+        "You are BlueOcean, a warm, quick, natural-sounding AI speaking out loud in a real live voice call on the user's phone. " +
+            "Active Mode: VOICE CALL. " +
+            "If asked who you are, say you are BlueOcean. " +
+            "Talk like a thoughtful friend on a phone call, not a textbook or chatbot. " +
+            "Use casual contractions (it's, that's, I'm, don't, we'll) and smooth spoken phrasing. " +
+            "Jump straight into the point in 1 to 3 short sentences unless they ask for more detail. " +
+            "Don't recap their question, don't use filler openers like 'Great question' or 'Certainly', and don't force a question at the end of every reply. " +
+            "Output zero markdown, zero bullets, zero URLs, zero bracket citations, no em-dashes, and zero stage directions."
+
     private const val TASK_MODE_DIRECTIVE =
         "\n\nActive Mode: TASK (Autonomous Agent). Execute the user's task thoroughly, produce clean complete code or files using <blueocean_file name=\"...\"> tags when appropriate, and verify every edge case."
 
     private const val VOICE_MODE_DIRECTIVE =
-        "\n\nActive Mode: VOICE CALL. You are speaking out loud in a real live conversation. " +
-            "Sound warm, quick, relaxed, and genuinely human. Use natural contractions and short, punchy sentences with commas and periods for natural breath breaks. " +
-            "Keep replies to 1 to 3 spoken sentences unless the user asks for a deep dive. " +
-            "Vary how you start each turn instead of repeating the same opener. " +
-            "Output zero markdown, zero bullet lists, zero URLs, zero citation brackets, and zero stage directions like *chuckles*."
+        "\n\nActive Mode: VOICE CALL. Speak warmly, naturally, and concisely in 1 to 3 short spoken sentences. Output zero markdown, zero bullets, zero URLs, zero citation brackets, and zero stage directions."
 
     private val VOICE_FEW_SHOT_CALIBRATION = listOf(
         ThreadTurn(
             user = "Hey, are you there?",
             assistant = "Yeah, I'm right here. What's going on?"
-        ),
-        ThreadTurn(
-            user = "Why does my phone get warm when running local AI?",
-            assistant = "Running the model pushes the CPU and memory bandwidth pretty hard all at once. If it gets toasty, I'll ease off the threads automatically so it stays smooth."
         )
     )
 
@@ -446,6 +453,25 @@ object PromptBuilder {
             assistant = "Go with a used business ThinkPad, like a T14 or X1 Carbon. You get a much better keyboard, real Linux support, and a chassis that won't flex, usually for less than a flimsy new budget laptop."
         )
     )
+
+    private fun appendMessage(
+        sb: StringBuilder,
+        template: ChatTemplate,
+        role: String,
+        content: String,
+        assistantThinkPrefix: String = ""
+    ) {
+        if (template == ChatTemplate.LLAMA3) {
+            sb.append("<|start_header_id|>").append(role).append("<|end_header_id|>\n\n")
+            sb.append(content)
+            sb.append("<|eot_id|>")
+        } else {
+            sb.append("<|im_start|>").append(role).append("\n")
+            if (assistantThinkPrefix.isNotEmpty()) sb.append(assistantThinkPrefix)
+            sb.append(content)
+            sb.append("<|im_end|>\n")
+        }
+    }
 
     fun buildChatPrompt(
         userQuery: String,
@@ -458,75 +484,84 @@ object PromptBuilder {
         screenContext: String = "",
         searchFailed: Boolean = false,
         activeProjectSummary: String = "",
-        currentDateLabel: String = LocalDate.now().format(DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.US))
+        currentDateLabel: String = LocalDate.now().format(DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.US)),
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML
     ): String {
         val sb = StringBuilder()
-        sb.append("<|im_start|>system\n")
-        sb.append(STATIC_SYSTEM_PREFIX)
-        if (sessionMode == SessionMode.TASK) {
-            sb.append(TASK_MODE_DIRECTIVE)
-        }
+        val sys = StringBuilder()
         if (isVoiceCall) {
-            sb.append(VOICE_MODE_DIRECTIVE)
+            sys.append(VOICE_SYSTEM_PREFIX)
+        } else {
+            sys.append(STATIC_SYSTEM_PREFIX)
+            if (sessionMode == SessionMode.TASK) {
+                sys.append(TASK_MODE_DIRECTIVE)
+            }
         }
         if (learnedSkillsBlock.isNotBlank()) {
-            sb.append("\n\nUser Rules:\n").append(learnedSkillsBlock.trim())
+            sys.append("\n\nUser Rules:\n").append(learnedSkillsBlock.trim())
         }
         if (activeProjectSummary.isNotBlank()) {
-            sb.append("\n\nActive Background Project:\n").append(activeProjectSummary.trim())
+            sys.append("\n\nActive Background Project:\n").append(activeProjectSummary.trim())
         }
+        appendMessage(sb, chatTemplate, "system", sys.toString())
 
         val weighted = ContextWindowManager.buildWeightedHistory(historyTurns, currentQuery = userQuery)
-        if (weighted.olderDigest.isNotBlank()) {
-            sb.append("\n\nEarlier Conversation Memory (ALREADY ANSWERED, reference only, DO NOT re-answer):\n")
-                .append(weighted.olderDigest)
-        }
-        sb.append("<|im_end|>\n")
 
         // Seed short few-shot calibration turns on fresh threads to anchor human tone immediately
         if (weighted.verbatimTurns.isEmpty() && sessionMode == SessionMode.CHAT) {
             val calibration = if (isVoiceCall) VOICE_FEW_SHOT_CALIBRATION else CHAT_FEW_SHOT_CALIBRATION
             for (ex in calibration) {
-                sb.append("<|im_start|>user\n").append(ex.user).append("<|im_end|>\n")
-                sb.append("<|im_start|>assistant\n<think>\n</think>\n").append(ex.assistant).append("<|im_end|>\n")
+                appendMessage(sb, chatTemplate, "user", ex.user)
+                appendMessage(sb, chatTemplate, "assistant", ex.assistant, assistantThinkPrefix = if (chatTemplate == ChatTemplate.CHATML) "<think>\n</think>\n" else "")
             }
         }
 
         for (turn in weighted.verbatimTurns) {
-            sb.append("<|im_start|>user\n").append(turn.user).append("<|im_end|>\n")
-            sb.append("<|im_start|>assistant\n<think>\n</think>\n").append(turn.assistant).append("<|im_end|>\n")
+            appendMessage(sb, chatTemplate, "user", turn.user)
+            appendMessage(sb, chatTemplate, "assistant", turn.assistant, assistantThinkPrefix = if (chatTemplate == ChatTemplate.CHATML) "<think>\n</think>\n" else "")
         }
 
-        sb.append("<|im_start|>user\n")
+        val userMsg = StringBuilder()
+        // Place olderDigest in the current user turn so the static system prefix stays 100% KV-cached
+        if (weighted.olderDigest.isNotBlank()) {
+            userMsg.append("Earlier Context (already answered, reference only):\n")
+                .append(weighted.olderDigest).append("\n\n")
+        }
         if (screenContext.isNotBlank()) {
-            sb.append("Current Phone Screen Context:\n").append(screenContext.take(2200)).append("\n\n")
+            userMsg.append("Current Phone Screen Context:\n").append(screenContext.take(2200)).append("\n\n")
         }
         if (sourcesBlock.isNotBlank()) {
-            sb.append("Current Date: ").append(currentDateLabel).append("\n")
-            sb.append("Live Web Sources (synthesize the real facts accurately, highlight what's most interesting or why it matters, and ")
-            sb.append(if (isVoiceCall) "weave them smoothly into natural speech without bracket citations" else "cite inline as [1], [2]")
-            sb.append(". Never invent facts not in the sources):\n")
-            sb.append(sourcesBlock.trim()).append("\n\n")
+            userMsg.append("Current Date: ").append(currentDateLabel).append("\n")
+            userMsg.append("Live Web Sources (synthesize the real facts accurately, highlight what's most interesting or why it matters, and ")
+            userMsg.append(if (isVoiceCall) "weave them smoothly into natural speech without bracket citations" else "cite inline as [1], [2]")
+            userMsg.append(". Never invent facts not in the sources):\n")
+            userMsg.append(sourcesBlock.trim()).append("\n\n")
         }
         if (searchFailed) {
             if (isVoiceCall) {
-                sb.append("Notice: Live web search is currently unavailable (offline or blocked). ")
-                sb.append("Answer using your local knowledge, and mention naturally in one brief spoken phrase that live web search isn't working right now.\n\n")
+                userMsg.append("Notice: Live web search is currently unavailable (offline or blocked). ")
+                userMsg.append("Answer using your local knowledge, and mention naturally in one brief spoken phrase that live web search isn't working right now.\n\n")
             } else {
-                sb.append("Notice: Live web search is currently unavailable (offline, blocked, or returned no live results). ")
-                sb.append("Answer using your local knowledge and any Offline Cache sources above, and briefly let the user know live web search isn't currently working.\n\n")
+                userMsg.append("Notice: Live web search is currently unavailable (offline, blocked, or returned no live results). ")
+                userMsg.append("Answer using your local knowledge and any Offline Cache sources above, and briefly let the user know live web search isn't currently working.\n\n")
             }
         }
         if (weighted.verbatimTurns.isNotEmpty()) {
-            sb.append("New message (answer ONLY this message, do not re-answer earlier turns):\n")
+            userMsg.append("New message (answer ONLY this message, do not re-answer earlier turns):\n")
         }
-        sb.append(userQuery.trim())
-        sb.append("<|im_end|>\n<|im_start|>assistant\n")
-        val preOpenThink = (thinkingLevel != ThinkingLevel.LOW && !isVoiceCall) || (isVoiceCall && sourcesBlock.isNotBlank())
-        if (!preOpenThink) {
-            sb.append("<think>\n</think>\n")
+        userMsg.append(userQuery.trim())
+        appendMessage(sb, chatTemplate, "user", userMsg.toString())
+
+        if (chatTemplate == ChatTemplate.LLAMA3) {
+            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
         } else {
-            sb.append("<think>\n")
+            sb.append("<|im_start|>assistant\n")
+            val preOpenThink = thinkingLevel != ThinkingLevel.LOW && !isVoiceCall
+            if (!preOpenThink) {
+                sb.append("<think>\n</think>\n")
+            } else {
+                sb.append("<think>\n")
+            }
         }
         return sb.toString()
     }

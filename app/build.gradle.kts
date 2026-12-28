@@ -12,28 +12,55 @@ android {
         applicationId = "com.blueocean.ai"
         minSdk = 34
         targetSdk = 35
-        versionCode = 14
-        versionName = "2.0.0-internal"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
+            ?: System.getenv("BLUEOCEAN_VERSION_CODE")?.toIntOrNull()
+            ?: 14
+        versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() }
+            ?: System.getenv("BLUEOCEAN_VERSION_NAME")?.takeIf { it.isNotBlank() }
+            ?: "2.0.0-internal"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        buildConfigField("String", "GITHUB_UPDATE_REPO", "\"FroggerGR/BlueOcean\"")
-        buildConfigField("String", "GITHUB_UPDATE_TOKEN", "\"\"")
+        val updateRepo = (project.findProperty("githubUpdateRepo") as String?)?.takeIf { it.isNotBlank() }
+            ?: System.getenv("GITHUB_UPDATE_REPO")?.takeIf { it.isNotBlank() }
+            ?: "FroggerGR/BlueOcean"
+        val updateToken = (project.findProperty("githubUpdateToken") as String?)
+            ?: System.getenv("GITHUB_UPDATE_TOKEN")
+            ?: ""
+        buildConfigField("String", "GITHUB_UPDATE_REPO", "\"$updateRepo\"")
+        buildConfigField("String", "GITHUB_UPDATE_TOKEN", "\"$updateToken\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    signingConfigs {
+        val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+            ?: (project.findProperty("androidKeystorePath") as String?)
+        if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                    ?: (project.findProperty("androidKeystorePassword") as String?)
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                    ?: (project.findProperty("androidKeyAlias") as String?)
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                    ?: (project.findProperty("androidKeyPassword") as String?)
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
-            isShrinkResources = false
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
+                ?: signingConfigs.getByName("debug")
         }
         debug {
             isMinifyEnabled = false
@@ -82,11 +109,12 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.json:json:20240303")
 
     // On-device Kokoro-82M neural TTS runtime (arm64-v8a static-link ONNX Runtime)
     implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"))
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    // Android provides org.json at runtime; include it only for JVM unit tests
+    testImplementation("org.json:json:20240303")
 }

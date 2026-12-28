@@ -47,6 +47,11 @@ class BlueOceanVoiceInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
     }
+
+    override fun onLaunchVoiceAssistFromKeyguard() {
+        val args = Bundle().apply { putBoolean("from_keyguard", true) }
+        showSession(args, VoiceInteractionSession.SHOW_WITH_ASSIST)
+    }
 }
 
 /**
@@ -54,7 +59,7 @@ class BlueOceanVoiceInteractionService : VoiceInteractionService() {
  */
 class BlueOceanRecognitionService : RecognitionService() {
     override fun onStartListening(recognizerIntent: Intent?, listener: Callback?) {
-        listener?.readyForSpeech(Bundle())
+        listener?.error(android.speech.SpeechRecognizer.ERROR_CLIENT)
     }
 
     override fun onCancel(listener: Callback?) = Unit
@@ -87,6 +92,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     private var genJob: Job? = null
 
     private var glowView: PelagicGlowView? = null
+    private var sheetContainerView: FrameLayout? = null
     private var screenBadgeView: TextView? = null
     private var responseView: TextView? = null
     private var inputField: EditText? = null
@@ -108,9 +114,45 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         voiceEngine = VoiceEngine(context)
     }
 
+    private fun dismissWithAnimation() {
+        val sheet = sheetContainerView
+        if (sheet == null) {
+            finish()
+            return
+        }
+        sheet.animate().cancel()
+        sheet.animate()
+            .translationY(dp(180).toFloat())
+            .alpha(0f)
+            .setDuration(180L)
+            .setInterpolator(android.view.animation.AccelerateInterpolator())
+            .withEndAction { finish() }
+            .start()
+    }
+
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        window?.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        val fromKeyguard = args?.getBoolean("from_keyguard", false) == true
+        window?.window?.let { w ->
+            w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(w, false)
+            w.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            if (fromKeyguard) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            }
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+        }
+        sheetContainerView?.let { sheet ->
+            sheet.animate().cancel()
+            sheet.translationY = dp(180).toFloat()
+            sheet.alpha = 0f
+            sheet.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(260L)
+                .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .start()
+        }
         glowView?.startAnimation()
         // Fallback screen context via AccessibilityService if AssistStructure hasn't arrived yet
         if (capturedScreenContext.isBlank() && ScreenInteractionBridge.isConnected()) {
@@ -120,15 +162,27 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     }
 
     override fun onHide() {
+        sheetContainerView?.animate()?.cancel()
         glowView?.stopAnimation()
         voiceEngine?.stopListening()
+        if (genJob?.isActive == true) {
+            BlueOceanCoreRuntime.llamaBridge.cancel()
+        }
         genJob?.cancel()
+        capturedScreenContext = ""
+        capturedAppLabel = ""
+        pendingAction = null
+        actionConfirmRow?.visibility = View.GONE
         hasScreenshot = false
         super.onHide()
     }
 
     override fun onDestroy() {
+        sheetContainerView?.animate()?.cancel()
         glowView?.stopAnimation()
+        if (genJob?.isActive == true) {
+            BlueOceanCoreRuntime.llamaBridge.cancel()
+        }
         genJob?.cancel()
         voiceEngine?.release()
         voiceEngine = null
@@ -150,13 +204,13 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
         super.onHandleScreenshot(screenshot)
-        hasScreenshot = screenshot != null
+        // Text-only on-device models don't ingest raw bitmaps yet; don't claim visual analysis
+        hasScreenshot = false
         updateScreenBadge()
     }
 
     private fun updateScreenBadge() {
         val label = when {
-            capturedAppLabel.isNotBlank() && hasScreenshot -> "BlueOcean · Reading screen ($capturedAppLabel)"
             capturedAppLabel.isNotBlank() -> "BlueOcean · Reading $capturedAppLabel"
             capturedScreenContext.isNotBlank() -> "BlueOcean · Screen context active"
             else -> "BlueOcean · System AI Overlay"
@@ -171,7 +225,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(Color.TRANSPARENT)
-            setOnClickListener { finish() }
+            setOnClickListener { dismissWithAnimation() }
         }
 
         val sheetContainer = FrameLayout(context).apply {
@@ -182,6 +236,15 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             )
             isClickable = true
             isFocusable = true
+        }
+        sheetContainerView = sheetContainer
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(sheetContainer) { view, insets ->
+            val bars = insets.getInsets(
+                androidx.core.view.WindowInsetsCompat.Type.navigationBars() or
+                    androidx.core.view.WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(0, 0, 0, bars.bottom)
+            insets
         }
 
         val pelagic = PelagicGlowView(context).apply {
@@ -229,7 +292,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
         topRow.addView(openAppBtn)
 
-        val closeBtn = makePillButton("✕", "#1E293B") { finish() }.apply {
+        val closeBtn = makePillButton("✕", "#1E293B") { dismissWithAnimation() }.apply {
             (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
         }
         topRow.addView(closeBtn)
@@ -285,10 +348,13 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             val act = pendingAction ?: return@makePillButton
             pendingAction = null
             confirmRow.visibility = View.GONE
-            // Hide overlay briefly so accessibility targets underneath are unobstructed
-            val (ok, msg) = ScreenInteractionBridge.executeAction(act)
-            responseView?.text = msg
-            if (ok) finish()
+            // Hide overlay first so accessibility targets underneath receive focus cleanly
+            hide()
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                val (ok, msg) = ScreenInteractionBridge.executeAction(act)
+                responseView?.text = msg
+                if (ok) finish()
+            }, 150L)
         }
         confirmActionBtn = execBtn
         confirmRow.addView(execBtn)
@@ -438,29 +504,31 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             withContext(Dispatchers.IO) {
                 runCatching {
                     BlueOceanCoreRuntime.ensureModelLoaded(context)
-                    BlueOceanCoreRuntime.llamaBridge.generateStream(
-                        prompt = prompt,
-                        maxTokens = 768,
-                        temperature = ThinkingLevel.LOW.temperature,
-                        topP = ThinkingLevel.LOW.topP,
-                        topK = ThinkingLevel.LOW.topK
-                    ).collect { ev ->
-                        if (ev.piece.isNotEmpty()) {
-                            acc.append(ev.piece)
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiMs >= 45L) {
-                                lastUiMs = now
-                                val visible = ResponseCleaner.cleanForStreaming(acc.toString(), thinkingPreOpened = false)
-                                val rep = RepetitionGuard.checkStreaming(visible)
-                                if (rep.tripped) {
-                                    BlueOceanCoreRuntime.llamaBridge.cancel()
-                                    withContext(Dispatchers.Main.immediate) {
-                                        responseView?.text = rep.cleanText
+                    BlueOceanCoreRuntime.withInteractivePriority {
+                        BlueOceanCoreRuntime.llamaBridge.generateStream(
+                            prompt = prompt,
+                            maxTokens = 768,
+                            temperature = ThinkingLevel.LOW.temperature,
+                            topP = ThinkingLevel.LOW.topP,
+                            topK = ThinkingLevel.LOW.topK
+                        ).collect { ev ->
+                            if (ev.piece.isNotEmpty()) {
+                                acc.append(ev.piece)
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiMs >= 45L) {
+                                    lastUiMs = now
+                                    val visible = ResponseCleaner.cleanForStreaming(acc.toString(), thinkingPreOpened = false)
+                                    val rep = RepetitionGuard.checkStreaming(visible)
+                                    if (rep.tripped) {
+                                        BlueOceanCoreRuntime.llamaBridge.cancel()
+                                        withContext(Dispatchers.Main.immediate) {
+                                            responseView?.text = rep.cleanText
+                                        }
+                                        return@collect
                                     }
-                                    return@collect
-                                }
-                                withContext(Dispatchers.Main.immediate) {
-                                    responseView?.text = visible.ifBlank { "Thinking…" }
+                                    withContext(Dispatchers.Main.immediate) {
+                                        responseView?.text = visible.ifBlank { "Thinking…" }
+                                    }
                                 }
                             }
                         }
@@ -496,8 +564,14 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     private fun traverseViewNode(node: AssistStructure.ViewNode?, sb: StringBuilder, maxChars: Int) {
         if (node == null || sb.length >= maxChars) return
         val inputType = node.inputType
-        val isPassword = (inputType and InputType.TYPE_TEXT_VARIATION_PASSWORD) != 0 ||
-            (inputType and InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD) != 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val isPassword = (inputClass == InputType.TYPE_CLASS_TEXT && (
+            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            )) || (inputClass == InputType.TYPE_CLASS_NUMBER &&
+            variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
         if (isPassword) return
 
         val text = node.text?.toString()?.trim().orEmpty()

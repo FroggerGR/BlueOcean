@@ -30,9 +30,9 @@ object FemaleVoicePresets {
             subtitle = "Warm & expressive",
             kokoroSpeakerId = 3,
             kokoroVoiceCode = "af_heart",
-            kokoroSpeed = 1.02f,
+            kokoroSpeed = 1.06f,
             googleLocalVoiceKeys = listOf("en-us-x-tpf-local"),
-            googleSpeechRate = 1.02f,
+            googleSpeechRate = 1.06f,
             googlePitch = 1.00f,
             previewSample = "Hi, I'm Ava. Everything runs right here on your phone, so just jump in whenever you want to talk."
         ),
@@ -42,10 +42,10 @@ object FemaleVoicePresets {
             subtitle = "Calm & gentle",
             kokoroSpeakerId = 2,
             kokoroVoiceCode = "af_bella",
-            kokoroSpeed = 0.97f,
+            kokoroSpeed = 1.02f,
             googleLocalVoiceKeys = listOf("en-us-x-iob-local"),
-            googleSpeechRate = 0.96f,
-            googlePitch = 0.97f,
+            googleSpeechRate = 1.01f,
+            googlePitch = 0.98f,
             previewSample = "Hi, I'm Emma. I'll keep things calm, natural, and easy to follow."
         ),
         FemaleVoicePreset(
@@ -54,10 +54,10 @@ object FemaleVoicePresets {
             subtitle = "Bright & friendly",
             kokoroSpeakerId = 7,
             kokoroVoiceCode = "af_nova",
-            kokoroSpeed = 1.04f,
+            kokoroSpeed = 1.08f,
             googleLocalVoiceKeys = listOf("en-us-x-tpc-local"),
-            googleSpeechRate = 1.05f,
-            googlePitch = 1.03f,
+            googleSpeechRate = 1.08f,
+            googlePitch = 1.02f,
             previewSample = "Hey there, I'm Jenny! Ready to brainstorm or talk through whatever's on your mind."
         ),
         FemaleVoicePreset(
@@ -66,10 +66,10 @@ object FemaleVoicePresets {
             subtitle = "Crisp & assured",
             kokoroSpeakerId = 10,
             kokoroVoiceCode = "af_sky",
-            kokoroSpeed = 1.00f,
+            kokoroSpeed = 1.04f,
             googleLocalVoiceKeys = listOf("en-us-x-iog-local", "en-us-x-sfg-local"),
-            googleSpeechRate = 1.00f,
-            googlePitch = 0.98f,
+            googleSpeechRate = 1.04f,
+            googlePitch = 0.99f,
             previewSample = "Hello, I'm Aria. Let's get straight to what matters."
         )
     )

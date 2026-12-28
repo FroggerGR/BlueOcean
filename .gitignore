@@ -9,3 +9,7 @@ local.properties
 *.gguf
 *.part
 .DS_Store
+.kotlin/
+*.jks
+*.keystore
+keystore.properties
