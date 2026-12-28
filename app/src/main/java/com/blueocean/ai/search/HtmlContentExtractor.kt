@@ -39,7 +39,6 @@ object HtmlContentExtractor {
 
     fun decodeEntities(text: String): String {
         var out = text
-            .replace("&amp;", "&")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
@@ -47,22 +46,29 @@ object HtmlContentExtractor {
             .replace("&#x27;", "'")
             .replace("&#34;", "\"")
             .replace("&#x2F;", "/", ignoreCase = true)
-            .replace("&#x26;", "&", ignoreCase = true)
+            .replace("&rsquo;", "'")
+            .replace("&lsquo;", "'")
+            .replace("&ldquo;", "\"")
+            .replace("&rdquo;", "\"")
+            .replace("&mdash;", " - ")
+            .replace("&ndash;", "-")
+            .replace("&hellip;", "...")
             .replace("&nbsp;", " ")
         out = HEX_ENTITY_REGEX.replace(out) { m ->
             val code = m.groupValues[1].toIntOrNull(16)
-            if (code != null && code in 32..126) code.toChar().toString() else m.value
+            if (code != null && code in 32..65535) code.toChar().toString() else m.value
         }
         out = DEC_ENTITY_REGEX.replace(out) { m ->
             val code = m.groupValues[1].toIntOrNull()
-            if (code != null && code in 32..126) code.toChar().toString() else m.value
+            if (code != null && code in 32..65535) code.toChar().toString() else m.value
         }
-        return out
+        // Decode &amp; last so "&amp;lt;" doesn't double-decode into "<"
+        return out.replace("&#x26;", "&", ignoreCase = true).replace("&amp;", "&")
     }
 
     /** Extracts a high-resolution OpenGraph / Twitter Card hero image URL if present. */
     fun extractMetaImage(rawHtml: String, pageUrl: String): String? {
-        val headChunk = rawHtml.take(64_000)
+        val headChunk = rawHtml.take(64_000).replace(Regex("<!--[\\s\\S]*?-->"), "")
         var fallbackTwitter: String? = null
 
         for (m in META_TAG_REGEX.findAll(headChunk)) {

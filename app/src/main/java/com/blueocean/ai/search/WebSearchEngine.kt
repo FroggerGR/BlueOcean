@@ -196,7 +196,8 @@ class WebSearchEngine(
             }
             val cleaned = q
                 .replace(Regex("\\b(with a photo|with a picture|include a photo|include a picture|right now|at the moment)\\b", RegexOption.IGNORE_CASE), " ")
-                .replace(Regex("[.,?!;:]+"), " ")
+                // Preserve dots inside version numbers/decimals (e.g. iOS 18.4, Llama 3.2)
+                .replace(Regex("(?<!\\d)[.,?!;:]+|[.,?!;:]+(?!\\d)"), " ")
                 .replace(Regex("\\s+"), " ")
                 .trim()
             val words = cleaned.split(" ")
@@ -206,44 +207,60 @@ class WebSearchEngine(
         }
 
         /**
-         * Parses output from PromptBuilder.buildSearchQueryPlanPrompt().
-         * Returns null if the model chose NO_SEARCH (or output was invalid/blank),
-         * otherwise returns a cleaned, concise search query string.
+         * Parses 0 to 3 distinct AI-planned search queries from PromptBuilder.buildSearchQueryPlanPrompt().
+         * Returns an empty list if the model chose NO_SEARCH or output was invalid/blank.
          */
-        fun parsePlannedSearchDecision(modelOutput: String): String? {
+        fun parsePlannedSearchQueries(modelOutput: String, maxQueries: Int = 3): List<String> {
             val cleaned = modelOutput
                 .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("<\\|[^>]+\\|>"), "")
                 .trim()
-            if (cleaned.isBlank()) return null
+            if (cleaned.isBlank()) return emptyList()
 
             val lines = cleaned.lines().map { it.trim() }.filter { it.isNotBlank() }
-            if (lines.any { Regex("^`?NO_SEARCH`?\\b", RegexOption.IGNORE_CASE).containsMatchIn(it) } &&
-                lines.none { Regex("\\[?SEARCH\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-            ) {
-                return null
+            val anchoredSearchRx = Regex(
+                "^(?:[-*•]|\\d+[.)])?\\s*[`*\\[]*SEARCH\\s*[`*]*\\s*:\\s*([^\\]\\n]+)\\]?",
+                RegexOption.IGNORE_CASE
+            )
+            val rejected = setOf("no_search", "none", "none needed", "not needed", "n/a", "na")
+            val results = linkedSetOf<String>()
+            for (line in lines) {
+                if (results.size >= maxQueries) break
+                val match = anchoredSearchRx.find(line) ?: continue
+                val candidate = match.groupValues[1]
+                    .trim()
+                    .trim('`', '*', '"', '\'', ']', ' ', '.', ',', ';', ':')
+                    .replace(Regex("\\s+"), " ")
+                    .take(120)
+                if (candidate.length >= 2 && candidate.lowercase(Locale.US) !in rejected) {
+                    results += candidate
+                }
             }
-
-            val searchRx = Regex("\\[?SEARCH\\s*:\\s*([^\\]\\n]+)\\]?", RegexOption.IGNORE_CASE)
-            val match = lines.firstNotNullOfOrNull { searchRx.find(it) } ?: return null
-            val candidate = match.groupValues[1]
-                .trim()
-                .trim('`', '"', '\'', ']', ' ', '.', ',', ';', ':')
-                .replace(Regex("\\s+"), " ")
-                .take(120)
-            if (candidate.length < 2 || candidate.equals("NO_SEARCH", ignoreCase = true) || candidate.equals("none", ignoreCase = true)) {
-                return null
-            }
-            return candidate
+            return results.toList()
         }
+
+        /** Single-query convenience wrapper returning the first planned query or null for NO_SEARCH. */
+        fun parsePlannedSearchDecision(modelOutput: String): String? =
+            parsePlannedSearchQueries(modelOutput, maxQueries = 1).firstOrNull()
     }
 
-    suspend fun searchAndFetch(query: String, config: SearchConfig): SearchOutcome = withContext(Dispatchers.IO) {
-        val cleanQuery = extractSearchKeywords(query)
+    suspend fun searchAndFetch(
+        query: String,
+        config: SearchConfig,
+        prePlanned: Boolean = false,
+        isTimeSensitiveOverride: Boolean? = null,
+        isPhotoOverride: Boolean? = null
+    ): SearchOutcome = withContext(Dispatchers.IO) {
+        val cleanQuery = if (prePlanned) {
+            query.replace(Regex("\\s+"), " ").trim()
+        } else {
+            extractSearchKeywords(query)
+        }
         if (cleanQuery.isBlank()) {
             return@withContext SearchOutcome(emptyList(), "Skipped", null, emptyList(), false, "")
         }
-        val isNewsQuery = isTimeSensitiveQuery(query)
+        val isNewsQuery = isTimeSensitiveOverride ?: isTimeSensitiveQuery(query)
         val engineBuckets = mutableListOf<Pair<String, List<WebSource>>>()
         var ddgInstantPhoto: WebPhoto? = null
 
@@ -268,7 +285,7 @@ class WebSearchEngine(
             }
         }
 
-        val isPhotoReq = isPhotoQuery(query)
+        val isPhotoReq = isPhotoOverride ?: isPhotoQuery(query)
         val extraPhotos = mutableListOf<WebPhoto>()
 
         if (engineBuckets.isEmpty()) {
@@ -326,18 +343,40 @@ class WebSearchEngine(
 
         val queryTokens = cleanQuery.lowercase(Locale.US)
             .split(Regex("[^a-z0-9]+"))
-            .filter { it.length >= 3 && it !in leadingNoiseWords }
+            .filter { it.length >= 2 && it !in leadingNoiseWords }
             .toSet()
-        val rawInterleaved = interleaveDistinct(engineBuckets.map { it.second }, config.maxResults * 2)
-        val filtered = if (queryTokens.isNotEmpty()) {
-            rawInterleaved.filter { src ->
+        val phraseLower = cleanQuery.lowercase(Locale.US)
+        val rawInterleaved = interleaveDistinct(engineBuckets.map { it.second }, config.maxResults * 3)
+        val ranked = if (queryTokens.isNotEmpty()) {
+            rawInterleaved.mapNotNull { src ->
                 val haystack = "${src.title} ${src.snippet} ${src.domain}".lowercase(Locale.US)
-                queryTokens.any { tok -> haystack.contains(tok) }
-            }
+                val hits = queryTokens.count { tok -> haystack.contains(tok) }
+                if (hits == 0) return@mapNotNull null
+                val coverage = hits.toDouble() / queryTokens.size.toDouble()
+                val phraseBonus = if (phraseLower.length >= 6 && haystack.contains(phraseLower)) 0.5 else 0.0
+                val newsBonus = if (isNewsQuery && src.provider.contains("News", ignoreCase = true)) 0.4 else 0.0
+                src to (coverage + phraseBonus + newsBonus)
+            }.sortedByDescending { it.second }.map { it.first }
         } else {
             rawInterleaved
         }
-        val interleaved = (if (filtered.isNotEmpty()) filtered else rawInterleaved).take(config.maxResults)
+        val pool = if (ranked.isNotEmpty()) ranked else rawInterleaved
+        val interleaved = mutableListOf<WebSource>()
+        val domainCounts = HashMap<String, Int>()
+        for (src in pool) {
+            if (interleaved.size >= config.maxResults) break
+            val dom = src.domain.lowercase(Locale.US)
+            val cnt = domainCounts[dom] ?: 0
+            if (cnt >= 2) continue
+            interleaved += src
+            domainCounts[dom] = cnt + 1
+        }
+        if (interleaved.size < config.maxResults) {
+            for (src in pool) {
+                if (interleaved.size >= config.maxResults) break
+                if (src !in interleaved) interleaved += src
+            }
+        }
         val providersUsed = interleaved.map { it.provider }.distinct()
 
         if (interleaved.isEmpty()) {
@@ -356,15 +395,18 @@ class WebSearchEngine(
             )
         }
 
+        val fetchableIndices = interleaved.indices.filter { idx ->
+            val u = interleaved[idx].url
+            u.startsWith("https://") &&
+                !u.contains("news.google.com/rss/articles") &&
+                !u.contains("duckduckgo.com/l/") &&
+                !u.contains("en.wikipedia.org/wiki/")
+        }.take(3).toSet()
+
         val enriched = coroutineScope {
             interleaved.mapIndexed { idx, src ->
                 async {
-                    val canFetch = idx < 3 &&
-                        src.url.startsWith("https://") &&
-                        !src.url.contains("news.google.com/rss/articles") &&
-                        !src.url.contains("duckduckgo.com/l/") &&
-                        !src.url.contains("en.wikipedia.org/wiki/")
-                    if (canFetch) {
+                    if (idx in fetchableIndices) {
                         val fetched = withTimeoutOrNull(3_000L) { runCatching { fetchPageText(src.url) }.getOrNull() }
                         if (fetched != null) {
                             src.copy(
@@ -774,10 +816,10 @@ class WebSearchEngine(
 
     private fun extractXmlTag(block: String, tagName: String): String {
         val rx = Regex("<$tagName(?:\\s[^>]*)?>([\\s\\S]*?)</$tagName>", RegexOption.IGNORE_CASE)
-        val raw = rx.find(block)?.groupValues?.getOrNull(1).orEmpty()
+        val raw = rx.find(block)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         val unCdata = raw.removePrefix("<![CDATA[").removeSuffix("]]>")
-        val stripped = unCdata.replace(Regex("<[^>]+>"), " ")
-        return HtmlContentExtractor.decodeEntities(stripped).replace(Regex("\\s+"), " ").trim()
+        val decoded = HtmlContentExtractor.decodeEntities(unCdata)
+        return decoded.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
     }
 
     private fun unwrapQueryParamUrl(url: String, param: String): String? {
