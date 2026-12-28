@@ -125,7 +125,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
             track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -147,6 +147,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
 
             activeTrack = track
             track.play()
+            var totalFramesWritten = 0L
 
             engine.generateWithCallback(
                 text = text,
@@ -162,13 +163,31 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 }
                 val pcm16 = floatToPcm16(samples)
                 val written = track.write(pcm16, 0, pcm16.size, AudioTrack.WRITE_BLOCKING)
+                if (written > 0) totalFramesWritten += written
                 if (written < 0 || cancelled.get() || externalCancelled()) 0 else 1
             }
 
-            if (!cancelled.get() && !externalCancelled()) {
+            val wasCancelled = cancelled.get() || externalCancelled()
+            if (!wasCancelled) {
                 // Brief natural breath pause (~120 ms) between sentences for human cadence
                 val silenceSamples = ShortArray((sampleRate * 0.12f).toInt())
-                runCatching { track.write(silenceSamples, 0, silenceSamples.size, AudioTrack.WRITE_BLOCKING) }
+                val padWritten = runCatching {
+                    track.write(silenceSamples, 0, silenceSamples.size, AudioTrack.WRITE_BLOCKING)
+                }.getOrDefault(0)
+                if (padWritten > 0) totalFramesWritten += padWritten
+
+                // Drain buffered MODE_STREAM audio before stopping/releasing so tails never clip
+                val drainDeadlineMs = System.currentTimeMillis() + 1500L
+                while (!cancelled.get() && !externalCancelled() && System.currentTimeMillis() < drainDeadlineMs) {
+                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) break
+                    val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFramesWritten)
+                    if (head >= totalFramesWritten) break
+                    try {
+                        Thread.sleep(15L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
                 runCatching { track.stop() }
             }
             true
@@ -177,9 +196,12 @@ class KokoroOfflineTtsClient(private val context: Context) {
             false
         } finally {
             if (activeTrack === track) activeTrack = null
+            val wasCancelled = cancelled.get() || externalCancelled()
             runCatching {
-                track?.pause()
-                track?.flush()
+                if (wasCancelled) {
+                    track?.pause()
+                    track?.flush()
+                }
                 track?.stop()
                 track?.release()
             }

@@ -235,15 +235,17 @@ class VoiceEngine(private val context: Context) {
     @Volatile private var activePreset: FemaleVoicePreset = FemaleVoicePresets.byId(FemaleVoicePresets.DEFAULT_PRESET_ID)
 
     // Call / turn epoch & atomic utterance counters (eliminates stale callback races)
+    private val turnLock = Any()
     private val callEpoch = AtomicInteger(0)
     private val turnEpoch = AtomicInteger(0)
     private val activeUtteranceCount = AtomicInteger(0)
+    private val turnFinishedDispatched = AtomicBoolean(false)
     private val kokoroFailedForTurn = AtomicBoolean(false)
     @Volatile private var generationCompleteForCall = true
     private var pendingRearm: Runnable? = null
 
-    // Pre-init queue if sentences arrive before async fallback TTS init completes
-    private val pendingPreInitSentences = ArrayDeque<Pair<Int, String>>()
+    // Pre-init queue if sentences arrive before async fallback TTS init completes (turn, id, text)
+    private val pendingPreInitSentences = ArrayDeque<Triple<Int, String, String>>()
 
     // Spoken-prefix tracking for conversation truncation on barge-in
     private val utteranceTexts = ConcurrentHashMap<String, String>()
@@ -338,9 +340,9 @@ class VoiceEngine(private val context: Context) {
             copy
         }
         val currentTurn = turnEpoch.get()
-        for ((epoch, text) in items) {
+        for ((epoch, id, text) in items) {
             if (epoch == currentTurn) {
-                enqueueSentence(text)
+                speakViaLocalFallbackTts(text, id, epoch)
             }
         }
     }
@@ -351,7 +353,7 @@ class VoiceEngine(private val context: Context) {
         engine.language = Locale.US
         engine.setAudioAttributes(
             AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
         )
@@ -418,16 +420,15 @@ class VoiceEngine(private val context: Context) {
             override fun onDone(utteranceId: String?) {
                 val id = utteranceId ?: return
                 val uttTurn = parseTurnFromUtteranceId(id)
-                utteranceTexts.remove(id)?.let { text ->
-                    if (uttTurn == turnEpoch.get()) {
-                        synchronized(completedSpokenChunks) { completedSpokenChunks += text }
-                    }
+                val removed = utteranceTexts.remove(id)
+                if (removed != null && uttTurn == turnEpoch.get()) {
+                    synchronized(completedSpokenChunks) { completedSpokenChunks += removed }
                 }
                 if (currentUtteranceId == id) {
                     currentUtteranceId = null
                     currentUtteranceCharEnd = 0
                 }
-                if (uttTurn != turnEpoch.get()) return
+                if (removed == null || uttTurn != turnEpoch.get()) return
                 onUtteranceCompleted(uttTurn)
             }
 
@@ -443,35 +444,45 @@ class VoiceEngine(private val context: Context) {
     }
 
     private fun handleTtsError(utteranceId: String?) {
-        val id = utteranceId
-        val uttTurn = if (id != null) parseTurnFromUtteranceId(id) else turnEpoch.get()
-        if (id != null) utteranceTexts.remove(id)
+        val id = utteranceId ?: return
+        val uttTurn = parseTurnFromUtteranceId(id)
+        val removed = utteranceTexts.remove(id)
         if (currentUtteranceId == id) currentUtteranceId = null
-        if (uttTurn != turnEpoch.get()) return
+        if (removed == null || uttTurn != turnEpoch.get()) return
         onUtteranceCompleted(uttTurn)
     }
 
-    private fun onUtteranceCompleted(expectedTurn: Int) {
+    private fun dispatchTurnFinishedIfReady(expectedTurn: Int) {
         if (expectedTurn != turnEpoch.get()) return
-        val remaining = activeUtteranceCount.decrementAndGet().coerceAtLeast(0)
-        if (remaining == 0 && generationCompleteForCall && expectedTurn == turnEpoch.get()) {
-            stopBargeInMonitorAsync()
-            _state.update {
-                it.copy(
-                    isSpeaking = false,
-                    bargeInArmed = false,
-                    rmsNormalized = 0f,
-                    phase = if (it.isVoiceCallActive && !it.isMuted) VoiceCallPhase.LISTENING_STARTING else VoiceCallPhase.IDLE
-                )
-            }
-            val cb = onSpeakingFinishedCallback
-            if (cb != null && _state.value.isVoiceCallActive && !_state.value.isMuted) {
-                scheduleRearm(BargeInConfig.HANDOFF_DELAY_MS) {
-                    if (_state.value.isVoiceCallActive && !_state.value.isMuted && expectedTurn == turnEpoch.get()) {
-                        cb()
-                    }
+        if (!turnFinishedDispatched.compareAndSet(false, true)) return
+        stopBargeInMonitorAsync()
+        _state.update {
+            it.copy(
+                isSpeaking = false,
+                bargeInArmed = false,
+                rmsNormalized = 0f,
+                phase = if (it.isVoiceCallActive && !it.isMuted) VoiceCallPhase.LISTENING_STARTING else VoiceCallPhase.IDLE
+            )
+        }
+        val cb = onSpeakingFinishedCallback
+        if (cb != null && _state.value.isVoiceCallActive && !_state.value.isMuted) {
+            scheduleRearm(BargeInConfig.HANDOFF_DELAY_MS) {
+                if (_state.value.isVoiceCallActive && !_state.value.isMuted && expectedTurn == turnEpoch.get()) {
+                    cb()
                 }
             }
+        }
+    }
+
+    private fun onUtteranceCompleted(expectedTurn: Int) {
+        val ready = synchronized(turnLock) {
+            if (expectedTurn != turnEpoch.get()) return
+            val remaining = (activeUtteranceCount.decrementAndGet()).coerceAtLeast(0)
+            activeUtteranceCount.set(remaining)
+            remaining == 0 && generationCompleteForCall
+        }
+        if (ready) {
+            dispatchTurnFinishedIfReady(expectedTurn)
         }
     }
 
@@ -504,23 +515,33 @@ class VoiceEngine(private val context: Context) {
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(attrs)
                     .setAcceptsDelayedFocusGain(false)
                     .setOnAudioFocusChangeListener { change ->
-                        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        if (change == AudioManager.AUDIOFOCUS_LOSS) {
                             stopSpeaking()
+                        } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                            val cb = onSpeakingFinishedCallback
+                            stopSpeaking()
+                            if (cb != null && _state.value.isVoiceCallActive && !_state.value.isMuted) {
+                                scheduleRearm(BargeInConfig.HANDOFF_DELAY_MS) {
+                                    if (_state.value.isVoiceCallActive && !_state.value.isMuted) {
+                                        cb()
+                                    }
+                                }
+                            }
                         }
                     }
                     .build()
                 audioFocusRequest = req
                 am.requestAudioFocus(req)
             }
-            // Keep MODE_NORMAL so USAGE_ASSISTANT plays at full 24 kHz wideband audio (not tinny 8/16 kHz SCO)
-            am.mode = AudioManager.MODE_NORMAL
+            // MODE_IN_COMMUNICATION gives Snapdragon hardware AEC the downlink reference for speaker output
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val devices = am.availableCommunicationDevices
                 val preferred = devices.firstOrNull {
@@ -693,10 +714,14 @@ class VoiceEngine(private val context: Context) {
 
     /** Non-blocking async stop so we never stall main or TTS Binder threads. */
     private fun stopBargeInMonitorAsync() {
-        bargeInRunning.set(false)
+        val wasRunning = bargeInRunning.getAndSet(false)
         val rec = activeAudioRecord
         if (rec != null) {
             runCatching { rec.stop() }
+        }
+        if (wasRunning || rec != null) {
+            // Stamp now so startListening() always observes HANDOFF_DELAY_MS while the VAD thread releases AudioRecord
+            bargeInReleasedAtMs.set(SystemClock.elapsedRealtime())
         }
         _state.update { it.copy(bargeInArmed = false) }
     }
@@ -912,7 +937,7 @@ class VoiceEngine(private val context: Context) {
                 if (continuousForCall && (epoch != callEpoch.get() || !_state.value.isVoiceCallActive || _state.value.isMuted)) {
                     return
                 }
-                _state.update { it.copy(isListening = false, rmsNormalized = 0f) }
+                _state.update { it.copy(isListening = false, rmsNormalized = 0f, partialTranscript = "") }
 
                 if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                     _state.update { it.copy(statusText = "Microphone permission required") }
@@ -957,8 +982,9 @@ class VoiceEngine(private val context: Context) {
                     ?.firstOrNull()?.trim().orEmpty()
                 _state.update { it.copy(isListening = false, rmsNormalized = 0f, partialTranscript = "") }
                 if (text.isNotBlank()) {
+                    // Transition straight to THINKING without opening the barge-in mic before beginSpokenTurn()
                     if (continuousForCall) {
-                        armInterruptListeningForThinking()
+                        _state.update { it.copy(phase = VoiceCallPhase.THINKING, statusText = "Thinking…") }
                     }
                     onFinal(text)
                 } else if (continuousForCall && _state.value.isVoiceCallActive && !_state.value.isMuted) {
@@ -991,8 +1017,8 @@ class VoiceEngine(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             if (continuousForCall) {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1900L)
             }
         }
 
@@ -1037,13 +1063,16 @@ class VoiceEngine(private val context: Context) {
     }
 
     fun beginSpokenTurn(onFinished: (() -> Unit)? = null) {
-        turnEpoch.incrementAndGet()
-        kokoroFailedForTurn.set(false)
+        synchronized(turnLock) {
+            turnEpoch.incrementAndGet()
+            turnFinishedDispatched.set(false)
+            kokoroFailedForTurn.set(false)
+            onSpeakingFinishedCallback = onFinished
+            generationCompleteForCall = false
+            activeUtteranceCount.set(0)
+            utteranceTexts.clear()
+        }
         cancelPendingRearm()
-        onSpeakingFinishedCallback = onFinished
-        generationCompleteForCall = false
-        activeUtteranceCount.set(0)
-        utteranceTexts.clear()
         synchronized(completedSpokenChunks) { completedSpokenChunks.clear() }
         currentUtteranceId = null
         currentUtteranceCharEnd = 0
@@ -1063,11 +1092,14 @@ class VoiceEngine(private val context: Context) {
             .trim()
         if (clean.isBlank()) return
 
-        val myTurn = turnEpoch.get()
         val preset = activePreset
-        val id = "bo_t${myTurn}_${System.nanoTime()}"
-        utteranceTexts[id] = clean
-        activeUtteranceCount.incrementAndGet()
+        val (myTurn, id) = synchronized(turnLock) {
+            val t = turnEpoch.get()
+            val uid = "bo_t${t}_${System.nanoTime()}"
+            utteranceTexts[uid] = clean
+            activeUtteranceCount.incrementAndGet()
+            t to uid
+        }
 
         ttsExecutor.execute {
             if (myTurn != turnEpoch.get()) {
@@ -1124,10 +1156,7 @@ class VoiceEngine(private val context: Context) {
     private fun speakViaLocalFallbackTts(clean: String, id: String, myTurn: Int) {
         if (!ttsReady) {
             synchronized(pendingPreInitSentences) {
-                pendingPreInitSentences.addLast(myTurn to clean)
-            }
-            if (myTurn == turnEpoch.get()) {
-                activeUtteranceCount.decrementAndGet().coerceAtLeast(0)
+                pendingPreInitSentences.addLast(Triple(myTurn, id, clean))
             }
             return
         }
@@ -1136,40 +1165,37 @@ class VoiceEngine(private val context: Context) {
                 utteranceTexts.remove(id)
                 return@post
             }
-            tts?.speak(clean, TextToSpeech.QUEUE_ADD, null, id)
-        }
-    }
-
-    fun markSpokenTurnComplete() {
-        val myTurn = turnEpoch.get()
-        generationCompleteForCall = true
-        if (activeUtteranceCount.get() == 0) {
-            stopBargeInMonitorAsync()
-            _state.update {
-                it.copy(
-                    isSpeaking = false,
-                    bargeInArmed = false,
-                    phase = if (it.isVoiceCallActive && !it.isMuted) VoiceCallPhase.LISTENING_STARTING else VoiceCallPhase.IDLE
-                )
-            }
-            val cb = onSpeakingFinishedCallback
-            if (cb != null && _state.value.isVoiceCallActive && !_state.value.isMuted) {
-                scheduleRearm(BargeInConfig.HANDOFF_DELAY_MS) {
-                    if (_state.value.isVoiceCallActive && !_state.value.isMuted && myTurn == turnEpoch.get()) {
-                        cb()
-                    }
+            val result = tts?.speak(clean, TextToSpeech.QUEUE_ADD, null, id) ?: TextToSpeech.ERROR
+            if (result != TextToSpeech.SUCCESS) {
+                Log.w(TAG, "Fallback TTS speak() returned error ($result)")
+                if (utteranceTexts.remove(id) != null) {
+                    onUtteranceCompleted(myTurn)
                 }
             }
         }
     }
 
+    fun markSpokenTurnComplete() {
+        val (myTurn, ready) = synchronized(turnLock) {
+            val t = turnEpoch.get()
+            generationCompleteForCall = true
+            t to (activeUtteranceCount.get() == 0)
+        }
+        if (ready) {
+            dispatchTurnFinishedIfReady(myTurn)
+        }
+    }
+
     fun stopSpeaking() {
-        turnEpoch.incrementAndGet()
+        synchronized(turnLock) {
+            turnEpoch.incrementAndGet()
+            turnFinishedDispatched.set(true)
+            activeUtteranceCount.set(0)
+            generationCompleteForCall = true
+            utteranceTexts.clear()
+        }
         stopBargeInMonitorAsync()
         kokoroTts.stopPlayback()
-        activeUtteranceCount.set(0)
-        generationCompleteForCall = true
-        utteranceTexts.clear()
         currentUtteranceId = null
         mainHandler.post { runCatching { tts?.stop() } }
         _state.update { it.copy(isSpeaking = false, bargeInArmed = false) }

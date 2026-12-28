@@ -81,19 +81,24 @@ object BlueOceanCoreRuntime {
 
     /** Acquires inference lock for background agentic work, yielding cleanly whenever an interactive turn is queued. */
     suspend fun <T> withBackgroundLock(block: suspend () -> T): T {
-        while (waitingInteractiveCount.get() > 0 || preemptRequested.get()) {
+        while (true) {
+            while (waitingInteractiveCount.get() > 0 || preemptRequested.get()) {
+                delay(100L)
+            }
+            val acquired = inferenceMutex.withLock {
+                if (waitingInteractiveCount.get() > 0 || preemptRequested.get()) {
+                    activeInferenceOwner = InferenceOwner.NONE
+                    return@withLock null
+                }
+                activeInferenceOwner = InferenceOwner.BACKGROUND_PROJECT
+                try {
+                    block()
+                } finally {
+                    activeInferenceOwner = InferenceOwner.NONE
+                }
+            }
+            if (acquired != null) return acquired
             delay(100L)
-        }
-        return inferenceMutex.withLock {
-            if (waitingInteractiveCount.get() > 0 || preemptRequested.get()) {
-                activeInferenceOwner = InferenceOwner.NONE
-            }
-            activeInferenceOwner = InferenceOwner.BACKGROUND_PROJECT
-            try {
-                block()
-            } finally {
-                activeInferenceOwner = InferenceOwner.NONE
-            }
         }
     }
 

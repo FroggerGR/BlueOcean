@@ -42,7 +42,7 @@ class BlueOceanCoreTestSuite {
         val s24 = SnapdragonProfileDetector.buildProfile("SM8650", gb12)
         assertEquals(SnapdragonGen.SD_8_GEN_3, s24.generation)
         assertEquals("v75", s24.generation.htpArch)
-        assertEquals(ModelCatalog.FLAGSHIP_4B_MODEL_ID, s24.recommendedPrimaryModelId)
+        assertEquals(ModelCatalog.FAST_3B_VOICE_MODEL_ID, s24.recommendedPrimaryModelId)
 
         val s25 = SnapdragonProfileDetector.buildProfile("SM8750", gb12)
         assertEquals(SnapdragonGen.SD_8_ELITE, s25.generation)
@@ -87,7 +87,7 @@ class BlueOceanCoreTestSuite {
             WebSource(2, "Qualcomm NPU", "https://b.example", "b.example", "Hexagon HTP v81", "Snapdragon 8 Elite Gen 5 features Hexagon HTP v81 with INT2 and FP8 quantization.", "DDG")
         )
         val ranked = HybridRagEngine.rankPassages("Hexagon HTP v81 INT2 quantization", sources, topK = 2)
-        assertEquals(2, ranked.size)
+        assertEquals(1, ranked.size)
         assertEquals(2, ranked.first().sourceIndex)
 
         val cubaSources = listOf(

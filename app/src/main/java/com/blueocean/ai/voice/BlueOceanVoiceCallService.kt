@@ -59,6 +59,9 @@ class BlueOceanVoiceCallService : Service() {
             } else {
                 startForeground(NOTIF_ID, notification)
             }
+        }.onFailure { err ->
+            android.util.Log.e("BlueOceanVoiceCall", "startForeground failed: ${err.message}", err)
+            stopSelf()
         }
         acquireWakeLock()
         return START_NOT_STICKY

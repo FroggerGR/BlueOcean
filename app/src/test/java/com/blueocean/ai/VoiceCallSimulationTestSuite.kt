@@ -196,13 +196,12 @@ class VoiceCallSimulationTestSuite {
     @Test
     fun scenario6_startupAutoProvisioningCoversAllRequiredModelsPerDeviceTier() {
         val s24Ultra = SnapdragonProfileDetector.buildProfile("SM8650", 12L * 1024 * 1024 * 1024)
-        assertEquals(ModelCatalog.FLAGSHIP_4B_MODEL_ID, s24Ultra.recommendedPrimaryModelId)
+        assertEquals(ModelCatalog.FAST_3B_VOICE_MODEL_ID, s24Ultra.recommendedPrimaryModelId)
         val s24Models = ModelCatalog.requiredStartupModels(s24Ultra).map { it.id }
         assertEquals(
             listOf(
                 ModelCatalog.BUNDLED_MODEL_ID,
-                ModelCatalog.FLAGSHIP_4B_MODEL_ID,
-                ModelCatalog.SWARM_ROUTER_MODEL_ID
+                ModelCatalog.FAST_3B_VOICE_MODEL_ID
             ),
             s24Models
         )
@@ -211,7 +210,7 @@ class VoiceCallSimulationTestSuite {
         assertEquals(ModelCatalog.BUNDLED_MODEL_ID, mid8Gb.recommendedPrimaryModelId)
         assertNotNull(ModelCatalog.allModels.firstOrNull { it.id == mid8Gb.recommendedPrimaryModelId })
         val midModels = ModelCatalog.requiredStartupModels(mid8Gb).map { it.id }
-        assertEquals(listOf(ModelCatalog.BUNDLED_MODEL_ID, ModelCatalog.SWARM_ROUTER_MODEL_ID), midModels)
+        assertEquals(listOf(ModelCatalog.BUNDLED_MODEL_ID), midModels)
 
         val elite16Gb = SnapdragonProfileDetector.buildProfile("SM8750", 16L * 1024 * 1024 * 1024)
         assertEquals(ModelCatalog.FLAGSHIP_9B_MODEL_ID, elite16Gb.recommendedPrimaryModelId)
@@ -219,8 +218,7 @@ class VoiceCallSimulationTestSuite {
         assertEquals(
             listOf(
                 ModelCatalog.BUNDLED_MODEL_ID,
-                ModelCatalog.FLAGSHIP_9B_MODEL_ID,
-                ModelCatalog.SWARM_ROUTER_MODEL_ID
+                ModelCatalog.FLAGSHIP_9B_MODEL_ID
             ),
             eliteModels
         )

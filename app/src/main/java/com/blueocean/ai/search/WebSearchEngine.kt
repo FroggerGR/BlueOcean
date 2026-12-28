@@ -87,7 +87,7 @@ class WebSearchEngine(
         )
 
         private val nonSearchAckRegex = Regex(
-            "^(ok|okay|k|kk|yes|yeah|yep|yup|no|nope|nah|sure|thanks|thank you|thx|got it|cool|nice|alright|hmm|hi|hey|hello|yo|gm|gn|lol|haha|good morning|good afternoon|good evening|how are you|bye|goodbye|continue|go on|keep going)[.,!?;:\\s]*$",
+            "^(ok|okay|k|kk|yes|yeah|yep|yup|no|nope|nah|sure|thanks|thank you|thx|got it|cool|nice|alright|hmm|hi|hey|hello|yo|gm|gn|lol|haha|good morning|good afternoon|good evening|how are you(\\s+today)?|hey how'?s it going|what'?s up|ok cool thanks|bye|goodbye|continue|go on|keep going)[.,!?;:\\s]*$",
             RegexOption.IGNORE_CASE
         )
 
@@ -127,7 +127,7 @@ class WebSearchEngine(
         )
 
         private val timeSensitiveRegex = Regex(
-            "\\b(right now|live|today|tonight|yesterday|this week|this month|this year|latest|current|currently|breaking|news|happening|going on|update|updates|recent|recently|strikes|attack|conflict|war|score|scores|standings|weather|forecast|temperature|hurricane|storm|price|prices|stock|ticker|crypto|bitcoin|eth|exchange rate|release date|just announced|election|202[5-9])\\b",
+            "\\b(right now|today|tonight|yesterday|this week|this month|this year|latest|currently|breaking|news|happening|going on|recently|strikes|conflict|scores|standings|weather|forecast|hurricane|stock price|stock|ticker|crypto|bitcoin|eth|exchange rate|release date|just announced|election|202[5-9])\\b|\\b(current|live|recent|updated?)\\s+(price|prices|news|events|status|results|score|scores|weather|standings|version|release)\\b",
             RegexOption.IGNORE_CASE
         )
 
@@ -153,15 +153,19 @@ class WebSearchEngine(
             if (identityOrMetaRegex.containsMatchIn(trimmed)) return SearchDecision.NEVER_SEARCH
             if (pureMathRegex.matches(trimmed)) return SearchDecision.NEVER_SEARCH
 
-            val hasLiveOverride = explicitWebRegex.containsMatchIn(trimmed) ||
-                photoRequestRegex.containsMatchIn(trimmed) ||
-                timeSensitiveRegex.containsMatchIn(trimmed)
-
-            if (!hasLiveOverride) {
+            val hasExplicitWeb = explicitWebRegex.containsMatchIn(trimmed)
+            val isTimeSensitive = timeSensitiveRegex.containsMatchIn(trimmed)
+            if (!hasExplicitWeb) {
                 if (threadRecallOrEditRegex.containsMatchIn(trimmed)) return SearchDecision.NEVER_SEARCH
                 if (codingOrFileRegex.containsMatchIn(trimmed)) return SearchDecision.NEVER_SEARCH
-                if (creativeWritingRegex.containsMatchIn(trimmed)) return SearchDecision.NEVER_SEARCH
+                if (creativeWritingRegex.containsMatchIn(trimmed) && !(isTimeSensitive && trimmed.contains("essay", ignoreCase = true))) {
+                    return SearchDecision.NEVER_SEARCH
+                }
             }
+
+            val hasLiveOverride = hasExplicitWeb ||
+                photoRequestRegex.containsMatchIn(trimmed) ||
+                isTimeSensitive
 
             if (hasLiveOverride || realWorldFactualRegex.containsMatchIn(trimmed)) {
                 val keywords = extractSearchKeywords(trimmed)
@@ -288,7 +292,20 @@ class WebSearchEngine(
             }
         }
 
-        val interleaved = interleaveDistinct(engineBuckets.map { it.second }, config.maxResults)
+        val queryTokens = cleanQuery.lowercase(Locale.US)
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 3 && it !in leadingNoiseWords }
+            .toSet()
+        val rawInterleaved = interleaveDistinct(engineBuckets.map { it.second }, config.maxResults * 2)
+        val filtered = if (queryTokens.isNotEmpty()) {
+            rawInterleaved.filter { src ->
+                val haystack = "${src.title} ${src.snippet} ${src.domain}".lowercase(Locale.US)
+                queryTokens.any { tok -> haystack.contains(tok) }
+            }
+        } else {
+            rawInterleaved
+        }
+        val interleaved = (if (filtered.isNotEmpty()) filtered else rawInterleaved).take(config.maxResults)
         val providersUsed = interleaved.map { it.provider }.distinct()
 
         if (interleaved.isEmpty()) {
@@ -724,7 +741,7 @@ class WebSearchEngine(
     }
 
     private fun extractXmlTag(block: String, tagName: String): String {
-        val rx = Regex("<$tagName>([\\s\\S]*?)</$tagName>", RegexOption.IGNORE_CASE)
+        val rx = Regex("<$tagName(?:\\s[^>]*)?>([\\s\\S]*?)</$tagName>", RegexOption.IGNORE_CASE)
         val raw = rx.find(block)?.groupValues?.getOrNull(1).orEmpty()
         val unCdata = raw.removePrefix("<![CDATA[").removeSuffix("]]>")
         val stripped = unCdata.replace(Regex("<[^>]+>"), " ")
@@ -732,12 +749,8 @@ class WebSearchEngine(
     }
 
     private fun unwrapQueryParamUrl(url: String, param: String): String? {
-        val marker = "$param="
-        val idx = url.indexOf(marker)
-        if (idx < 0) return null
-        val start = idx + marker.length
-        val end = url.indexOf('&', start).let { if (it < 0) url.length else it }
-        val encoded = url.substring(start, end)
+        val rx = Regex("[?&]${Regex.escape(param)}=([^&]*)")
+        val encoded = rx.find(url)?.groupValues?.getOrNull(1) ?: return null
         return runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrNull()
     }
 
@@ -746,6 +759,7 @@ class WebSearchEngine(
         val encoded = URLEncoder.encode(query, "UTF-8")
         val req = Request.Builder()
             .url("$cleanBase/search?q=$encoded&format=json")
+            .header("User-Agent", BROWSER_UA)
             .header("Accept", "application/json")
             .build()
         client.newCall(req).execute().use { resp ->
@@ -758,6 +772,7 @@ class WebSearchEngine(
         val encoded = URLEncoder.encode(query, "UTF-8")
         val req = Request.Builder()
             .url("https://api.search.brave.com/res/v1/web/search?q=$encoded&count=$maxResults")
+            .header("User-Agent", BROWSER_UA)
             .header("Accept", "application/json")
             .header("X-Subscription-Token", apiKey.trim())
             .build()
@@ -791,6 +806,9 @@ class WebSearchEngine(
         val req = Request.Builder()
             .url("https://lite.duckduckgo.com/lite/?q=$encoded")
             .header("User-Agent", BROWSER_UA)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Referer", "https://lite.duckduckgo.com/")
             .build()
         client.newCall(req).execute().use { resp ->
             val html = resp.body?.string().orEmpty()
