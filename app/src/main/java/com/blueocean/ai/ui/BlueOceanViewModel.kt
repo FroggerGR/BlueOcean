@@ -122,7 +122,7 @@ data class BlueOceanUiState(
     val activeModelLabel: String = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID).displayName,
     val installedModelIds: Set<String> = emptySet(),
     val downloadProgress: ModelInstallProgress? = null,
-    val thinkingLevel: ThinkingLevel = ThinkingLevel.MED,
+    val thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
     val sessionMode: SessionMode = SessionMode.CHAT,
     val searxngUrl: String = "",
     val braveApiKey: String = "",
@@ -627,6 +627,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
             val projSummary = formatActiveProjectForPrompt(state.activeProject)
 
+            val voiceTemplate = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
             val prompt = PromptBuilder.buildChatPrompt(
                 userQuery = spokenQuery,
                 thinkingLevel = ThinkingLevel.LOW,
@@ -636,7 +637,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 historyTurns = historyTurns,
                 isVoiceCall = true,
                 searchFailed = webCtx.searchFailed,
-                activeProjectSummary = projSummary
+                activeProjectSummary = projSummary,
+                chatTemplate = voiceTemplate
             )
 
             val isMiniModel = _uiState.value.activeModelId == ModelCatalog.BUNDLED_MODEL_ID
@@ -644,7 +646,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val voiceTopP = 0.85f
             val voiceTopK = 24
             var activeWebCtx = webCtx
-            val voiceThinkPreOpened = activeWebCtx.sourcesBlock.isNotBlank()
+            val voiceThinkPreOpened = false
             val spokenCursor = AtomicInteger(0)
 
             fun enqueueReadySentences(visibleNow: String) {
@@ -666,20 +668,19 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
             var pass = streamSinglePass(
                 prompt = prompt,
-                maxTokens = 768,
+                maxTokens = 220,
                 temperature = voiceTemp,
                 topP = voiceTopP,
                 topK = voiceTopK,
                 thinkingPreOpened = voiceThinkPreOpened,
                 entryId = entryId,
                 statusPrefix = "Voice Call",
-                interceptSearchMarker = !activeWebCtx.searchAttempted &&
-                    WebSearchEngine.classifySearchNeed(spokenQuery) == SearchDecision.DEFER_TO_THINKING,
+                interceptSearchMarker = false,
                 isBackgroundProject = false,
                 onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
             )
 
-            // Tier 2 mid-thinking autonomous search inside Voice Call
+            // Tier 2 mid-thinking autonomous search inside Voice Call (when a reasoning model emits [SEARCH: ...])
             if (pass.triggeredSearchQuery != null && !interactiveCancelled) {
                 val requestedQ = pass.triggeredSearchQuery!!
                 updateEntry(entryId) { it.copy(statusLine = "Searching live web…") }
@@ -697,15 +698,16 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     historyTurns = historyTurns,
                     isVoiceCall = true,
                     searchFailed = activeWebCtx.searchFailed,
-                    activeProjectSummary = projSummary
+                    activeProjectSummary = projSummary,
+                    chatTemplate = voiceTemplate
                 )
                 pass = streamSinglePass(
                     prompt = rePrompt,
-                    maxTokens = 768,
+                    maxTokens = 220,
                     temperature = voiceTemp,
                     topP = voiceTopP,
                     topK = voiceTopK,
-                    thinkingPreOpened = activeWebCtx.sourcesBlock.isNotBlank(),
+                    thinkingPreOpened = false,
                     entryId = entryId,
                     statusPrefix = "Voice Call",
                     interceptSearchMarker = false,
@@ -727,7 +729,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 spokenCursor.set(0)
                 pass = streamSinglePass(
                     prompt = synthPrompt,
-                    maxTokens = 512,
+                    maxTokens = 220,
                     temperature = voiceTemp,
                     topP = voiceTopP,
                     topK = voiceTopK,
@@ -743,7 +745,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 CitationVerifier.verify(pass.frontendText, activeWebCtx.sources).sanitizedText
             } else {
                 pass.frontendText
-            }.ifBlank { "Sorry, I missed that — could you say it again?" }
+            }.ifBlank { "Sorry, I didn't quite catch that. Could you say it again?" }
 
             // Guarantee user is informed naturally by voice if live web search failed
             val cleanFinal = appendSearchFailureNoticeIfNeeded(
@@ -1948,7 +1950,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             learnedSkillsBlock = learnedSkills,
             historyTurns = historyTurns,
             searchFailed = webCtx.searchFailed,
-            activeProjectSummary = projSummary
+            activeProjectSummary = projSummary,
+            chatTemplate = PromptBuilder.chatTemplateForModel(state.activeModelId)
         )
 
         val allowTier2Search = !webCtx.searchAttempted &&

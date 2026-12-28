@@ -47,6 +47,11 @@ class BlueOceanVoiceInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
     }
+
+    override fun onLaunchVoiceAssistFromKeyguard() {
+        val args = Bundle().apply { putBoolean("from_keyguard", true) }
+        showSession(args, VoiceInteractionSession.SHOW_WITH_ASSIST)
+    }
 }
 
 /**
@@ -54,7 +59,7 @@ class BlueOceanVoiceInteractionService : VoiceInteractionService() {
  */
 class BlueOceanRecognitionService : RecognitionService() {
     override fun onStartListening(recognizerIntent: Intent?, listener: Callback?) {
-        listener?.readyForSpeech(Bundle())
+        listener?.error(android.speech.SpeechRecognizer.ERROR_CLIENT)
     }
 
     override fun onCancel(listener: Callback?) = Unit
@@ -109,13 +114,33 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         voiceEngine = VoiceEngine(context)
     }
 
+    private fun dismissWithAnimation() {
+        val sheet = sheetContainerView
+        if (sheet == null) {
+            finish()
+            return
+        }
+        sheet.animate().cancel()
+        sheet.animate()
+            .translationY(dp(180).toFloat())
+            .alpha(0f)
+            .setDuration(180L)
+            .setInterpolator(android.view.animation.AccelerateInterpolator())
+            .withEndAction { finish() }
+            .start()
+    }
+
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
+        val fromKeyguard = args?.getBoolean("from_keyguard", false) == true
         window?.window?.let { w ->
             w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             androidx.core.view.WindowCompat.setDecorFitsSystemWindows(w, false)
-            @Suppress("DEPRECATION")
-            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            w.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            if (fromKeyguard) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            }
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         }
         sheetContainerView?.let { sheet ->
             sheet.animate().cancel()
@@ -200,7 +225,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(Color.TRANSPARENT)
-            setOnClickListener { finish() }
+            setOnClickListener { dismissWithAnimation() }
         }
 
         val sheetContainer = FrameLayout(context).apply {
@@ -267,7 +292,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
         topRow.addView(openAppBtn)
 
-        val closeBtn = makePillButton("✕", "#1E293B") { finish() }.apply {
+        val closeBtn = makePillButton("✕", "#1E293B") { dismissWithAnimation() }.apply {
             (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
         }
         topRow.addView(closeBtn)

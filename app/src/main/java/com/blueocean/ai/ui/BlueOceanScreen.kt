@@ -509,14 +509,30 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                     githubUpdateRepo = state.githubUpdateRepo,
                     githubUpdateToken = state.githubUpdateToken,
                     updateStatusText = updateState.statusText,
-                    isScreenAgentEnabled = ScreenInteractionBridge.isConnected(),
+                    isScreenAgentEnabled = ScreenInteractionBridge.isConnectedFlow.collectAsState().value,
                     onSelectThinking = viewModel::setThinkingLevel,
                     onSelectVoicePreset = viewModel::selectVoicePreset,
                     onOpenAssistantSettings = {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        }.onFailure {
-                            runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                        val launchedRole = runCatching {
+                            val rm = context.getSystemService(android.app.role.RoleManager::class.java)
+                            if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_ASSISTANT) &&
+                                !rm.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT)
+                            ) {
+                                context.startActivity(
+                                    rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_ASSISTANT)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                                true
+                            } else {
+                                false
+                            }
+                        }.getOrDefault(false)
+                        if (!launchedRole) {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            }.onFailure {
+                                runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                            }
                         }
                     },
                     onOpenAccessibilitySettings = {

@@ -25,13 +25,17 @@ class KokoroOfflineTtsClient(private val context: Context) {
     companion object {
         private const val TAG = "BlueOceanKokoroTTS"
         private const val DEFAULT_SAMPLE_RATE = 24_000
-        private const val NUM_THREADS = 4
+        // Keep at 2 threads so Kokoro doesn't oversubscribe Snapdragon big cores while llama.cpp decodes
+        private const val NUM_THREADS = 2
+        private const val INTER_SENTENCE_PAD_SEC = 0.035f
     }
 
     private val installer = KokoroModelInstaller(context)
     private val initLock = Any()
+    private val trackLock = Any()
     @Volatile private var offlineTts: OfflineTts? = null
     @Volatile private var activeTrack: AudioTrack? = null
+    @Volatile private var activeTrackSampleRate: Int = 0
     private val cancelled = AtomicBoolean(false)
 
     fun isModelInstalled(): Boolean = installer.isInstalled()
@@ -65,8 +69,8 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 )
                 val config = OfflineTtsConfig(
                     model = modelConfig,
-                    maxNumSentences = 1,
-                    silenceScale = 0.25f
+                    maxNumSentences = 2,
+                    silenceScale = 0.14f
                 )
                 val engine = OfflineTts(assetManager = null, config = config)
                 offlineTts = engine
@@ -78,51 +82,29 @@ class KokoroOfflineTtsClient(private val context: Context) {
         }
     }
 
-    fun stopPlayback() {
-        cancelled.set(true)
-        val track = activeTrack
-        if (track != null) {
-            runCatching {
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    track.pause()
-                    track.flush()
+    private fun obtainOrCreateTrack(sampleRate: Int): AudioTrack? {
+        synchronized(trackLock) {
+            val existing = activeTrack
+            if (existing != null &&
+                existing.state == AudioTrack.STATE_INITIALIZED &&
+                activeTrackSampleRate == sampleRate
+            ) {
+                if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    runCatching { existing.play() }
                 }
-                track.stop()
+                return existing
             }
-        }
-    }
+            runCatching { existing?.release() }
+            activeTrack = null
+            activeTrackSampleRate = 0
 
-    /**
-     * Synthesizes and streams [text] on the calling background thread using [speakerId] and [speed].
-     * Returns true if playback completed (or was cleanly interrupted by barge-in), false if Kokoro
-     * is not ready or failed so caller can fall back to local offline Google TTS.
-     */
-    fun speakBlocking(
-        text: String,
-        speakerId: Int,
-        speed: Float,
-        onPlaybackStarted: () -> Unit,
-        externalCancelled: () -> Boolean = { false }
-    ): Boolean {
-        if (!ensureLoaded()) return false
-        val engine = offlineTts ?: return false
-        cancelled.set(false)
-        if (externalCancelled()) return true
-
-        val sampleRate = runCatching { engine.sampleRate() }.getOrDefault(DEFAULT_SAMPLE_RATE)
-            .takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
-
-        var track: AudioTrack? = null
-        val playbackNotified = AtomicBoolean(false)
-
-        return try {
             val minBuf = AudioTrack.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(sampleRate / 5) // >= 100ms buffer
+            ).coerceAtLeast(sampleRate / 5)
 
-            track = AudioTrack.Builder()
+            val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -141,18 +123,78 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 .build()
 
             if (track.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { track.release() }
                 Log.w(TAG, "AudioTrack failed to initialize for Kokoro playback")
-                return false
+                return null
             }
-
-            activeTrack = track
             track.play()
+            activeTrack = track
+            activeTrackSampleRate = sampleRate
+            return track
+        }
+    }
+
+    private fun releaseTrack() {
+        synchronized(trackLock) {
+            val track = activeTrack
+            activeTrack = null
+            activeTrackSampleRate = 0
+            runCatching {
+                track?.pause()
+                track?.flush()
+                track?.stop()
+                track?.release()
+            }
+        }
+    }
+
+    fun stopPlayback() {
+        cancelled.set(true)
+        synchronized(trackLock) {
+            val track = activeTrack
+            if (track != null) {
+                runCatching {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause()
+                        track.flush()
+                    }
+                    track.stop()
+                }
+            }
+        }
+    }
+
+    /**
+     * Synthesizes and streams [text] on the calling background thread using [speakerId] and [speed].
+     * Reuses a persistent AudioTrack across sentences for near-zero inter-sentence gaps.
+     * Returns true if playback completed (or was cleanly interrupted by barge-in), false if Kokoro
+     * is not ready or failed so caller can fall back to local offline Google TTS.
+     */
+    fun speakBlocking(
+        text: String,
+        speakerId: Int,
+        speed: Float,
+        onPlaybackStarted: () -> Unit,
+        externalCancelled: () -> Boolean = { false }
+    ): Boolean {
+        if (!ensureLoaded()) return false
+        val engine = offlineTts ?: return false
+        cancelled.set(false)
+        if (externalCancelled()) return true
+
+        val sampleRate = runCatching { engine.sampleRate() }.getOrDefault(DEFAULT_SAMPLE_RATE)
+            .takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
+
+        val track = obtainOrCreateTrack(sampleRate) ?: return false
+        val playbackNotified = AtomicBoolean(false)
+
+        return try {
             var totalFramesWritten = 0L
 
             engine.generateWithCallback(
                 text = text,
                 sid = speakerId,
-                speed = speed.coerceIn(0.75f, 1.35f)
+                speed = speed.coerceIn(0.80f, 1.35f)
             ) { samples ->
                 if (cancelled.get() || externalCancelled()) {
                     return@generateWithCallback 0
@@ -168,48 +210,29 @@ class KokoroOfflineTtsClient(private val context: Context) {
             }
 
             val wasCancelled = cancelled.get() || externalCancelled()
-            if (!wasCancelled) {
-                // Brief natural breath pause (~120 ms) between sentences for human cadence
-                val silenceSamples = ShortArray((sampleRate * 0.12f).toInt())
-                val padWritten = runCatching {
+            if (!wasCancelled && totalFramesWritten > 0L) {
+                // Tight micro-breath (~35 ms) keeps human cadence without robotic pauses
+                val silenceSamples = ShortArray((sampleRate * INTER_SENTENCE_PAD_SEC).toInt())
+                runCatching {
                     track.write(silenceSamples, 0, silenceSamples.size, AudioTrack.WRITE_BLOCKING)
-                }.getOrDefault(0)
-                if (padWritten > 0) totalFramesWritten += padWritten
-
-                // Drain buffered MODE_STREAM audio before stopping/releasing so tails never clip
-                val drainDeadlineMs = System.currentTimeMillis() + 1500L
-                while (!cancelled.get() && !externalCancelled() && System.currentTimeMillis() < drainDeadlineMs) {
-                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) break
-                    val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFramesWritten)
-                    if (head >= totalFramesWritten) break
-                    try {
-                        Thread.sleep(15L)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
                 }
-                runCatching { track.stop() }
+            } else if (wasCancelled) {
+                runCatching {
+                    track.pause()
+                    track.flush()
+                }
             }
             true
         } catch (t: Throwable) {
             Log.e(TAG, "Kokoro synthesis/playback error: ${t.message}", t)
+            releaseTrack()
             false
-        } finally {
-            if (activeTrack === track) activeTrack = null
-            val wasCancelled = cancelled.get() || externalCancelled()
-            runCatching {
-                if (wasCancelled) {
-                    track?.pause()
-                    track?.flush()
-                }
-                track?.stop()
-                track?.release()
-            }
         }
     }
 
     fun release() {
         stopPlayback()
+        releaseTrack()
         synchronized(initLock) {
             runCatching { offlineTts?.release() }
             offlineTts = null

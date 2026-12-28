@@ -22,16 +22,21 @@ sealed class ScreenAction {
  * and performing user-confirmed UI interactions on any screen.
  */
 object ScreenInteractionBridge {
+    private val _connected = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val isConnectedFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _connected
+
     @Volatile
     private var serviceRef: WeakReference<BlueOceanAccessibilityService>? = null
 
     fun attach(service: BlueOceanAccessibilityService) {
         serviceRef = WeakReference(service)
+        _connected.value = true
     }
 
     fun detach(service: BlueOceanAccessibilityService? = null) {
         if (service == null || serviceRef?.get() === service) {
             serviceRef = null
+            _connected.value = false
         }
     }
 
@@ -108,15 +113,19 @@ class BlueOceanAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /** Picks the topmost non-BlueOcean application window so reads/actions target the app underneath the overlay. */
+    /** Picks the focused/active (or highest-layer) non-BlueOcean app window underneath the overlay. */
     private fun findTargetAppRoot(): AccessibilityNodeInfo? {
         val winList = runCatching { windows }.getOrNull().orEmpty()
+            .filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedWith(
+                compareByDescending<android.view.accessibility.AccessibilityWindowInfo> { it.isFocused }
+                    .thenByDescending { it.isActive }
+                    .thenByDescending { it.layer }
+            )
         for (win in winList) {
-            if (win.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) {
-                val r = win.root
-                if (r != null && r.packageName?.toString() != packageName) {
-                    return r
-                }
+            val r = win.root
+            if (r != null && r.packageName?.toString() != packageName) {
+                return r
             }
         }
         return rootInActiveWindow?.takeIf { it.packageName?.toString() != packageName }
@@ -182,7 +191,32 @@ class BlueOceanAccessibilityService : AccessibilityService() {
                 cur = cur.parent
             }
         }
+        // Fallback: match icon-only buttons by contentDescription (Chrome, YouTube, Compose apps)
+        val descNode = findClickableByContentDescription(root, label)
+        if (descNode != null && descNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true to "Tapped “$label”."
+        }
         return false to "Could not find a clickable control matching “$label” on screen."
+    }
+
+    private fun findClickableByContentDescription(
+        node: AccessibilityNodeInfo?,
+        label: String
+    ): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        if (desc.contains(label, ignoreCase = true) && node.isEnabled && node.isVisibleToUser) {
+            var cur: AccessibilityNodeInfo? = node
+            while (cur != null) {
+                if (cur.isClickable && cur.isEnabled && cur.isVisibleToUser) return cur
+                cur = cur.parent
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val found = findClickableByContentDescription(node.getChild(i), label)
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun performSetText(text: String): Pair<Boolean, String> {
@@ -191,6 +225,9 @@ class BlueOceanAccessibilityService : AccessibilityService() {
             ?.takeIf { !it.isPassword && it.isEditable }
             ?: findFirstEditable(root)
             ?: return false to "No editable text field found on screen."
+        if (!target.isFocused) {
+            runCatching { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }

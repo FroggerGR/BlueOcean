@@ -78,8 +78,8 @@ object BargeInConfig {
     const val NOISE_FLOOR_MULTIPLIER = 3.2f
     const val MIN_SPEECH_FRAMES = 10              // 200 ms sustained speech rejects coughs/clicks
     const val MAX_FRAME_DROPS = 2                 // Tolerate 40 ms brief syllable dip
-    const val HANDOFF_DELAY_MS = 200L             // AudioRecord.release() -> SpeechRecognizer.startListening()
-    const val NO_MATCH_REARM_MS = 150L
+    const val HANDOFF_DELAY_MS = 120L             // AudioRecord.release() -> SpeechRecognizer.startListening()
+    const val NO_MATCH_REARM_MS = 450L
     const val BUSY_OR_AUDIO_REARM_MS = 300L
     const val HARD_ERROR_BACKOFF_MAX_MS = 2000L
 }
@@ -755,6 +755,7 @@ class VoiceEngine(private val context: Context) {
         if (active) {
             warmUpKokoroAsync()
             acquireAssistantAudioRoute()
+            muteSttChimes()
             _state.update {
                 it.copy(
                     isVoiceCallActive = true,
@@ -768,6 +769,7 @@ class VoiceEngine(private val context: Context) {
             stopBargeInMonitorAsync()
             stopListeningInternal(destroyRecognizer = true)
             stopSpeaking()
+            restoreSttChimes()
             releaseAssistantAudioRoute()
             _state.update {
                 it.copy(
@@ -782,6 +784,37 @@ class VoiceEngine(private val context: Context) {
                     statusText = ""
                 )
             }
+        }
+    }
+
+    private val mutedChimeStreams = mutableSetOf<Int>()
+
+    /** Mutes notification/system streams so SpeechRecognizer stops beeping between conversational turns. */
+    private fun muteSttChimes() {
+        val am = audioManager ?: return
+        synchronized(mutedChimeStreams) {
+            for (stream in listOf(AudioManager.STREAM_NOTIFICATION, AudioManager.STREAM_SYSTEM)) {
+                if (stream !in mutedChimeStreams) {
+                    runCatching {
+                        if (!am.isStreamMute(stream)) {
+                            am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                            mutedChimeStreams += stream
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun restoreSttChimes() {
+        val am = audioManager ?: return
+        synchronized(mutedChimeStreams) {
+            for (stream in mutedChimeStreams) {
+                runCatching {
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+                }
+            }
+            mutedChimeStreams.clear()
         }
     }
 
@@ -1017,8 +1050,8 @@ class VoiceEngine(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             if (continuousForCall) {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1900L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1150L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 850L)
             }
         }
 
@@ -1207,6 +1240,7 @@ class VoiceEngine(private val context: Context) {
         cancelPendingRearm()
         stopBargeInMonitorAsync()
         kokoroTts.release()
+        restoreSttChimes()
         releaseAssistantAudioRoute()
         mainHandler.post {
             destroyRecognizerOnMain()
