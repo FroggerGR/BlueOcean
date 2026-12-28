@@ -89,10 +89,10 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 existing.state == AudioTrack.STATE_INITIALIZED &&
                 activeTrackSampleRate == sampleRate
             ) {
-                if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    runCatching { existing.play() }
-                }
-                return existing
+                val playing = existing.playState == AudioTrack.PLAYSTATE_PLAYING ||
+                    (runCatching { existing.play() }.isSuccess &&
+                        existing.playState == AudioTrack.PLAYSTATE_PLAYING)
+                if (playing) return existing
             }
             runCatching { existing?.release() }
             activeTrack = null
@@ -190,6 +190,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
 
         return try {
             var totalFramesWritten = 0L
+            var writeFailed = false
 
             engine.generateWithCallback(
                 text = text,
@@ -205,8 +206,19 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 }
                 val pcm16 = floatToPcm16(samples)
                 val written = track.write(pcm16, 0, pcm16.size, AudioTrack.WRITE_BLOCKING)
-                if (written > 0) totalFramesWritten += written
-                if (written < 0 || cancelled.get() || externalCancelled()) 0 else 1
+                if (written > 0) {
+                    totalFramesWritten += written
+                } else if (written < 0 && !cancelled.get() && !externalCancelled()) {
+                    writeFailed = true
+                    Log.w(TAG, "AudioTrack.write failed with code $written — releasing track")
+                    return@generateWithCallback 0
+                }
+                if (cancelled.get() || externalCancelled()) 0 else 1
+            }
+
+            if (writeFailed) {
+                releaseTrack()
+                return false
             }
 
             val wasCancelled = cancelled.get() || externalCancelled()

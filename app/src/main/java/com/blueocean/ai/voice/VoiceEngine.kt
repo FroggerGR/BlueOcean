@@ -657,8 +657,14 @@ class VoiceEngine(private val context: Context) {
                         if (vad.processFrame(rms, elapsed)) {
                             // Confirmed hands-free user voice barge-in!
                             bargeInRunning.set(false)
-                            turnEpoch.incrementAndGet()
                             val spokenSoFar = captureSpokenPrefix()
+                            synchronized(turnLock) {
+                                turnEpoch.incrementAndGet()
+                                turnFinishedDispatched.set(true)
+                                activeUtteranceCount.set(0)
+                                generationCompleteForCall = true
+                                utteranceTexts.clear()
+                            }
                             kokoroTts.stopPlayback()
                             runCatching { activeRec.stop() }
                             runCatching { aec?.release() }
@@ -679,9 +685,6 @@ class VoiceEngine(private val context: Context) {
                             }
                             mainHandler.post {
                                 runCatching { tts?.stop() }
-                                activeUtteranceCount.set(0)
-                                generationCompleteForCall = true
-                                utteranceTexts.clear()
                             }
                             scheduleRearm(BargeInConfig.HANDOFF_DELAY_MS) {
                                 if (epoch == callEpoch.get() && _state.value.isVoiceCallActive && !_state.value.isMuted) {
