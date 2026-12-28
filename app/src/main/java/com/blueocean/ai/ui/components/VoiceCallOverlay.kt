@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.blueocean.ai.engine.GeneratedArtifact
 import com.blueocean.ai.search.WebPhoto
+import com.blueocean.ai.search.WebSource
 import com.blueocean.ai.ui.ActiveProjectState
 import com.blueocean.ai.ui.motion.GyroParallax
 import com.blueocean.ai.ui.theme.BlueOceanColors
@@ -79,6 +80,7 @@ fun VoiceCallOverlay(
     activeProject: ActiveProjectState? = null,
     showWorkspacePreview: Boolean = false,
     previewPhotos: List<WebPhoto> = emptyList(),
+    previewSources: List<WebSource> = emptyList(),
     gyro: GyroParallax = GyroParallax(),
     savedArtifactPaths: Set<String> = emptySet(),
     onMinimizeCall: () -> Unit = {},
@@ -86,6 +88,7 @@ fun VoiceCallOverlay(
     onEndCall: () -> Unit,
     onDismissPreview: () -> Unit = {},
     onTapPhoto: (WebPhoto) -> Unit = {},
+    onSelectSource: (WebSource) -> Unit = {},
     onSaveArtifact: (GeneratedArtifact) -> Unit = {},
     onOpenArtifact: (GeneratedArtifact) -> Unit = {},
     modifier: Modifier = Modifier
@@ -245,7 +248,7 @@ fun VoiceCallOverlay(
             activeProject?.latestPhotos?.takeIf { it.isNotEmpty() }
                 ?: listOfNotNull(activeProject?.latestHeroPhoto)
         }
-        val hasPreviewContent = activeProject != null || resolvedPhotos.isNotEmpty()
+        val hasPreviewContent = activeProject != null || resolvedPhotos.isNotEmpty() || previewSources.isNotEmpty()
         AnimatedVisibility(
             visible = showWorkspacePreview && hasPreviewContent,
             enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
@@ -257,10 +260,12 @@ fun VoiceCallOverlay(
             LiveWorkspacePreviewSheet(
                 activeProject = activeProject,
                 previewPhotos = resolvedPhotos,
+                previewSources = previewSources,
                 gyro = gyro,
                 savedArtifactPaths = savedArtifactPaths,
                 onDismiss = onDismissPreview,
                 onTapPhoto = onTapPhoto,
+                onSelectSource = onSelectSource,
                 onSaveArtifact = onSaveArtifact,
                 onOpenArtifact = onOpenArtifact
             )
@@ -517,10 +522,12 @@ private fun AppIconVoiceWave(
 private fun LiveWorkspacePreviewSheet(
     activeProject: ActiveProjectState?,
     previewPhotos: List<WebPhoto>,
+    previewSources: List<WebSource>,
     gyro: GyroParallax,
     savedArtifactPaths: Set<String>,
     onDismiss: () -> Unit,
     onTapPhoto: (WebPhoto) -> Unit,
+    onSelectSource: (WebSource) -> Unit,
     onSaveArtifact: (GeneratedArtifact) -> Unit,
     onOpenArtifact: (GeneratedArtifact) -> Unit
 ) {
@@ -543,6 +550,7 @@ private fun LiveWorkspacePreviewSheet(
                 val sheetTitle = activeProject?.latestPreviewTitle?.takeIf { it.isNotBlank() }
                     ?: activeProject?.objective?.takeIf { it.isNotBlank() }
                     ?: previewPhotos.firstOrNull()?.caption?.takeIf { it.isNotBlank() }
+                    ?: previewSources.firstOrNull()?.title?.takeIf { it.isNotBlank() }
                     ?: "Live Preview"
                 Text(
                     text = sheetTitle,
@@ -563,9 +571,13 @@ private fun LiveWorkspacePreviewSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                } else if (previewPhotos.isNotEmpty()) {
+                } else if (previewPhotos.isNotEmpty() || previewSources.isNotEmpty()) {
+                    val subtitle = buildList {
+                        if (previewPhotos.isNotEmpty()) add(if (previewPhotos.size == 1) "1 Photo" else "${previewPhotos.size} Photos")
+                        if (previewSources.isNotEmpty()) add(if (previewSources.size == 1) "1 Article" else "${previewSources.size} Articles")
+                    }.joinToString(" · ")
                     Text(
-                        text = if (previewPhotos.size == 1) "Live Event Photo" else "${previewPhotos.size} Live Event Photos",
+                        text = subtitle,
                         color = BlueOceanColors.StarlightCyan,
                         fontSize = 11.sp
                     )
@@ -613,6 +625,14 @@ private fun LiveWorkspacePreviewSheet(
                     photos = previewPhotos,
                     gyro = gyro,
                     onTapPhoto = onTapPhoto
+                )
+            }
+
+            if (previewSources.isNotEmpty()) {
+                SourceCardStrip(
+                    sources = previewSources,
+                    gyro = gyro,
+                    onSelectSource = onSelectSource
                 )
             }
 

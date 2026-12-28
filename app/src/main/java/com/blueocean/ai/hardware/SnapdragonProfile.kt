@@ -121,7 +121,7 @@ object SnapdragonProfileDetector {
         }
         val recommendedPrimary = when {
             is16Gb && gen != SnapdragonGen.SD_8_GEN_3 -> ModelCatalog.FLAGSHIP_9B_MODEL_ID
-            totalRamGb >= 10.5 -> ModelCatalog.FAST_3B_VOICE_MODEL_ID
+            totalRamGb >= 10.5 -> ModelCatalog.FAST_2B_VOICE_MODEL_ID
             else -> ModelCatalog.BUNDLED_MODEL_ID
         }
         return DeviceHardwareProfile(

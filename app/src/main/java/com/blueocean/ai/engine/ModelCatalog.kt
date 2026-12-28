@@ -18,6 +18,7 @@ data class ModelSpec(
 object ModelCatalog {
     const val BUNDLED_MODEL_ID = "huihui-qwen3.5-0.8b-abliterated-q4_k_m"
     const val SWARM_ROUTER_MODEL_ID = "lfm3-1.7b-q4_k_m"
+    const val FAST_2B_VOICE_MODEL_ID = "huihui-qwen3.5-2b-abliterated-q4_k_m"
     const val FLAGSHIP_4B_MODEL_ID = "huihui-qwen3.5-4b-opus-abliterated-q3_k_m"
     const val ALT_4B_ABLITERATED_Q4_MODEL_ID = "huihui-qwen3.5-4b-abliterated-q4_0"
     const val FAST_3B_VOICE_MODEL_ID = "llama-3.2-3b-instruct-abliterated-q4_0"
@@ -46,6 +47,17 @@ object ModelCatalog {
             bundledInApk = false,
             downloadUrl = "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf",
             summary = "#1 mobile tool-calling (BFCL-V4 71.4), 92.9% non-hallucination, tri-hybrid ultra-low KV."
+        ),
+        ModelSpec(
+            id = FAST_2B_VOICE_MODEL_ID,
+            displayName = "Qwen3.5-2B Abliterated · Q4_K_M",
+            fileName = "Huihui-Qwen3.5-2B-abliterated.Q4_K_M.gguf",
+            role = "Ultra-Fast Primary & Voice (Abliterated)",
+            sizeMb = 1212,
+            minRamGb = 8,
+            bundledInApk = false,
+            downloadUrl = "https://huggingface.co/mradermacher/Huihui-Qwen3.5-2B-abliterated-GGUF/resolve/main/Huihui-Qwen3.5-2B-abliterated.Q4_K_M.gguf",
+            summary = "2026-gen abliterated Qwen3.5 2B (Q4_K_M): 616 MB smaller and far faster than 3B Llama with native ChatML."
         ),
         ModelSpec(
             id = FLAGSHIP_4B_MODEL_ID,

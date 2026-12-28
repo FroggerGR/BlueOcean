@@ -170,7 +170,7 @@ object ResponseCleaner {
     // Detects untagged internal monologue lines that small local models occasionally leak outside <think>
     private val monologueLineStartRegex = Regex(
         "^(?:" +
-            "(?:okay|alright|hmm|wait|so|first|now|next|let'?s\\s+see|let\\s+me\\s+(?:think|check|analyze|break|figure|review|look|consider|make\\s+sure))[,:\\s]+" +
+            "(?:(?:(?:okay|alright|hmm|wait)[,:\\s]+)?let'?s\\s+see|(?:(?:okay|alright|hmm|wait)[,:\\s]+)?let\\s+me\\s+(?:think|analyze|break\\s+down|figure\\s+out|review|consider|make\\s+sure))[,:.\\s]*" +
             "|(?:the\\s+user\\s+(?:is\\s+asking|asked|wants|said|just\\s+said|needs|mentioned|is\\s+looking))" +
             "|(?:user\\s*(?:'s)?\\s*(?:query|request|question|prompt|input|message)\\s*[:\\-])" +
             "|(?:i\\s+(?:need\\s+to|should|will|must|want\\s+to)\\s+(?:answer|respond|reply|provide|explain|keep\\s+it|keep\\s+this|sound|make\\s+sure|check|search|summarize|give\\s+a))" +
@@ -181,7 +181,7 @@ object ResponseCleaner {
     )
 
     private val finalAnswerSplitRegex = Regex(
-        "(?:^|\\n)\\s*(?:final\\s*answer|final\\s*response|spoken\\s*response|response\\s*to\\s*user|answer)\\s*:\\s*",
+        "(?:^|\\n)\\s*(?:final\\s*answer|final\\s*response|spoken\\s*response|response\\s*to\\s*user)\\s*:\\s*",
         RegexOption.IGNORE_CASE
     )
 

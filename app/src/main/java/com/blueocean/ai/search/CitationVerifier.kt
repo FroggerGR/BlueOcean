@@ -18,8 +18,15 @@ object CitationVerifier {
         val foundValid = linkedSetOf<Int>()
         var stripped = 0
 
+        val codeRanges = buildList {
+            Regex("```[\\s\\S]*?```|`[^`\\n]+`").findAll(rawAnswer).forEach { add(it.range) }
+        }
         val cleaned = CITATION_REGEX.replace(rawAnswer) { match ->
+            if (codeRanges.any { match.range.first in it }) return@replace match.value
+            val prevChar = if (match.range.first > 0) rawAnswer.substring(0, match.range.first).trimEnd().lastOrNull() else null
+            if (prevChar == '=' || prevChar == ':') return@replace match.value
             val rawGroup = match.groupValues[1]
+            if (rawGroup.trim() == "0") return@replace match.value
             val kept = mutableListOf<Int>()
             for (part in rawGroup.split(",")) {
                 val p = part.trim()

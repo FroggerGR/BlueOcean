@@ -61,7 +61,7 @@ object RepetitionGuard {
 
             // Consecutive exact or near-identical line repeat
             val prevNorm = normLines.lastOrNull()
-            if (prevNorm != null && jaccardSimilarity(norm, prevNorm) >= 0.78) {
+            if (prevNorm != null && jaccardSimilarity(norm, prevNorm) >= 0.90) {
                 val truncated = rawLines.take(idx).joinToString("\n").trimEnd()
                 return RepetitionCheckResult(true, truncated, "consecutive_line_repeat")
             }
@@ -79,7 +79,7 @@ object RepetitionGuard {
             if (n >= 3) {
                 val simA = jaccardSimilarity(norm, normLines[n - 2])
                 val simB = jaccardSimilarity(normLines[n - 1], normLines[n - 3])
-                if (simA >= 0.70 && simB >= 0.70) {
+                if (simA >= 0.88 && simB >= 0.88) {
                     val cutIdx = nonBlankIndices[n - 1]
                     val truncated = rawLines.take(cutIdx).joinToString("\n").trimEnd()
                     return RepetitionCheckResult(true, truncated, "ab_cycle_repeat")
@@ -125,7 +125,7 @@ object RepetitionGuard {
             }
             val norm = normalizeUnit(trimmed)
             if (norm.length >= 20) {
-                val isDup = seenNorms.any { jaccardSimilarity(norm, it) >= 0.78 }
+                val isDup = seenNorms.any { jaccardSimilarity(norm, it) >= 0.92 }
                 if (isDup) continue
                 seenNorms += norm
             }

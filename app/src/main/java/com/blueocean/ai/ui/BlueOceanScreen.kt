@@ -624,6 +624,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
             val latestEntry = state.entries.lastOrNull()
             val latestPhotos = latestEntry?.photos?.ifEmpty { listOfNotNull(latestEntry.heroPhoto) }.orEmpty()
                 .ifEmpty { state.activeProject?.latestPhotos.orEmpty() }
+            val latestSources = latestEntry?.sources.orEmpty()
             VoiceCallOverlay(
                 voiceState = voiceState,
                 isGenerating = state.isGenerating,
@@ -632,6 +633,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 activeProject = state.activeProject,
                 showWorkspacePreview = state.showVoiceWorkspacePreview,
                 previewPhotos = latestPhotos,
+                previewSources = latestSources,
                 gyro = gyro,
                 savedArtifactPaths = state.savedArtifactPaths,
                 onMinimizeCall = viewModel::minimizeVoiceCall,
@@ -639,6 +641,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 onEndCall = viewModel::endVoiceCall,
                 onDismissPreview = viewModel::dismissVoiceWorkspacePreview,
                 onTapPhoto = { viewModel.peekPhoto(it) },
+                onSelectSource = { viewModel.peekSource(it) },
                 onSaveArtifact = viewModel::saveArtifactToDownloads,
                 onOpenArtifact = viewModel::openArtifact
             )

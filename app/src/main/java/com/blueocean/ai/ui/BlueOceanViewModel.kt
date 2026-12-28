@@ -543,7 +543,11 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         // 1. Check natural voice steering commands for active background projects & live workspace preview
         val proj = _uiState.value.activeProject
         val hasActiveProj = proj != null && (proj.isRunning || proj.isPaused)
-        val hasPreviewable = proj != null || _uiState.value.entries.lastOrNull()?.heroPhoto != null
+        val latestEntry = _uiState.value.entries.lastOrNull()
+        val hasPreviewable = proj != null ||
+            latestEntry?.heroPhoto != null ||
+            latestEntry?.photos?.isNotEmpty() == true ||
+            latestEntry?.sources?.isNotEmpty() == true
         val steering = NeonAgentOrchestrator.parseSteeringIntent(spokenQuery, hasActiveProj, hasPreviewable)
         if (steering != null) {
             val reply = applySteeringIntent(steering)
@@ -610,39 +614,31 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val historyTurns = state.entries
                 .filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
                 .map { ThreadTurn(user = it.question, assistant = it.answer) }
-            val isPhotoLookup = NeonAgentOrchestrator.isPhotoLookupIntent(spokenQuery)
+            val isPhotoLookup = NeonAgentOrchestrator.isPhotoLookupIntent(spokenQuery) ||
+                WebSearchEngine.isPhotoQuery(spokenQuery)
             val isTimeSensitiveOrig = WebSearchEngine.isTimeSensitiveQuery(spokenQuery)
-            val webCtx = if (isPhotoLookup) {
-                updateEntry(entryId) { it.copy(statusLine = "Finding live photos…") }
+            val searchNeed = WebSearchEngine.classifySearchNeed(spokenQuery)
+            // Keep Voice Call ultra-fast (1 LLM pass, warm KV cache): use deterministic AUTO_SEARCH
+            // rather than running a separate planner LLM pass that busts the KV cache before speech.
+            val webCtx = if (isPhotoLookup || searchNeed == SearchDecision.AUTO_SEARCH) {
+                val searchQ = WebSearchEngine.extractSearchKeywords(spokenQuery).ifBlank { spokenQuery }
+                updateEntry(entryId) {
+                    it.copy(statusLine = if (isPhotoLookup) "Finding live photos…" else "Searching “${searchQ.take(36)}”…")
+                }
                 fetchWebContextIfNeeded(
                     entryId = entryId,
-                    query = spokenQuery,
+                    query = searchQ,
                     multiHopSwarm = false,
                     forceSearch = true,
+                    prePlanned = true,
                     isTimeSensitiveOverride = isTimeSensitiveOrig,
-                    isPhotoOverride = true
+                    isPhotoOverride = isPhotoLookup,
+                    plannedSubQueries = listOf(searchQ)
                 )
             } else {
-                updateEntry(entryId) { it.copy(statusLine = "Thinking about what to search…") }
-                val plannedQueries = planSearchQueriesWithAi(spokenQuery, historyTurns, isVoiceCall = true)
-                if (plannedQueries.isNotEmpty()) {
-                    val primaryQ = plannedQueries.first()
-                    updateEntry(entryId) { it.copy(statusLine = "Searching “${primaryQ.take(36)}”…") }
-                    fetchWebContextIfNeeded(
-                        entryId = entryId,
-                        query = primaryQ,
-                        multiHopSwarm = plannedQueries.size > 1,
-                        forceSearch = true,
-                        prePlanned = true,
-                        isTimeSensitiveOverride = isTimeSensitiveOrig || plannedQueries.any(WebSearchEngine::isTimeSensitiveQuery),
-                        isPhotoOverride = false,
-                        plannedSubQueries = plannedQueries
-                    )
-                } else {
-                    WebContextResult(emptyList(), null, emptyList(), "", searchAttempted = false, searchFailed = false)
-                }
+                WebContextResult(emptyList(), null, emptyList(), "", searchAttempted = false, searchFailed = false)
             }
-            if (webCtx.photos.isNotEmpty() && voiceState.value.isVoiceCallActive) {
+            if ((webCtx.photos.isNotEmpty() || webCtx.sources.isNotEmpty()) && voiceState.value.isVoiceCallActive) {
                 _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
             }
             val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
@@ -705,8 +701,15 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             if (pass.triggeredSearchQuery != null && !interactiveCancelled) {
                 val requestedQ = pass.triggeredSearchQuery!!
                 updateEntry(entryId) { it.copy(statusLine = "Searching live web…") }
-                activeWebCtx = fetchWebContextIfNeeded(entryId, requestedQ, multiHopSwarm = false, forceSearch = true)
-                if (activeWebCtx.photos.isNotEmpty() && voiceState.value.isVoiceCallActive) {
+                activeWebCtx = fetchWebContextIfNeeded(
+                    entryId = entryId,
+                    query = requestedQ,
+                    multiHopSwarm = false,
+                    forceSearch = true,
+                    isTimeSensitiveOverride = WebSearchEngine.isTimeSensitiveQuery(requestedQ),
+                    isPhotoOverride = WebSearchEngine.isPhotoQuery(requestedQ)
+                )
+                if ((activeWebCtx.photos.isNotEmpty() || activeWebCtx.sources.isNotEmpty()) && voiceState.value.isVoiceCallActive) {
                     _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
                 }
                 spokenCursor.set(0)
@@ -1275,7 +1278,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var preempted = false
         var triggeredSearch: String? = null
         var lastUiEmitMs = 0L
-        val thermalDelay = thermalController.band.value.cooldownDelayMs
+        val thermalDelay = if (statusPrefix == "Voice Call") 0L else thermalController.band.value.cooldownDelayMs
         val activeModelId = _uiState.value.activeModelId
 
         val lockRunner: suspend (suspend () -> Unit) -> Unit = if (isBackgroundProject) {
