@@ -566,6 +566,45 @@ object PromptBuilder {
         return sb.toString()
     }
 
+    /**
+     * Ultra-compact planner prompt: the AI reads the user's entire request (plus brief recent context),
+     * decides if live web info is genuinely needed, and emits either `NO_SEARCH` or `SEARCH: <3-7 keywords>`.
+     */
+    fun buildSearchQueryPlanPrompt(
+        userQuery: String,
+        historyTurns: List<ThreadTurn> = emptyList(),
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML,
+        isVoiceCall: Boolean = false
+    ): String {
+        val sb = StringBuilder()
+        val sys = "You are BlueOcean's search planner. Read the user's ENTIRE request carefully and decide if live web search is genuinely needed to answer accurately.\n" +
+            "- Output NO_SEARCH for casual chat, greetings, math, coding, creative writing, opinions, or timeless facts you already know.\n" +
+            "- Output SEARCH: <concise 3 to 7 word query> ONLY when you need current events, live prices/weather/scores, recent releases, verifiable specific facts, or explicit web lookup.\n" +
+            "- Capture the real core topic and resolve pronouns from recent context. Drop filler words like 'ok', 'write me an essay', 'tell me about'.\n" +
+            "- Reply with EXACTLY ONE line: either `NO_SEARCH` or `SEARCH: <keywords>`."
+        appendMessage(sb, chatTemplate, "system", sys)
+
+        val userMsg = StringBuilder()
+        val recent = historyTurns.takeLast(if (isVoiceCall) 2 else 3)
+        if (recent.isNotEmpty()) {
+            userMsg.append("Recent context:\n")
+            for (t in recent) {
+                userMsg.append("User: ").append(t.user.take(140)).append("\n")
+                userMsg.append("Assistant: ").append(t.assistant.take(140)).append("\n")
+            }
+            userMsg.append("\n")
+        }
+        userMsg.append("Full user request:\n").append(userQuery.trim())
+        appendMessage(sb, chatTemplate, "user", userMsg.toString())
+
+        if (chatTemplate == ChatTemplate.LLAMA3) {
+            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+        } else {
+            sb.append("<|im_start|>assistant\n<think>\n</think>\n")
+        }
+        return sb.toString()
+    }
+
     fun buildThinkingToAnswerPrompt(
         userQuery: String,
         thinkingNotes: String,

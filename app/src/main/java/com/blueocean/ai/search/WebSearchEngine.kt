@@ -204,6 +204,38 @@ class WebSearchEngine(
                 .dropWhile { it.lowercase(Locale.US) in leadingNoiseWords }
             return if (words.size > 10) words.take(10).joinToString(" ") else words.joinToString(" ")
         }
+
+        /**
+         * Parses output from PromptBuilder.buildSearchQueryPlanPrompt().
+         * Returns null if the model chose NO_SEARCH (or output was invalid/blank),
+         * otherwise returns a cleaned, concise search query string.
+         */
+        fun parsePlannedSearchDecision(modelOutput: String): String? {
+            val cleaned = modelOutput
+                .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("<\\|[^>]+\\|>"), "")
+                .trim()
+            if (cleaned.isBlank()) return null
+
+            val lines = cleaned.lines().map { it.trim() }.filter { it.isNotBlank() }
+            if (lines.any { Regex("^`?NO_SEARCH`?\\b", RegexOption.IGNORE_CASE).containsMatchIn(it) } &&
+                lines.none { Regex("\\[?SEARCH\\s*:", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+            ) {
+                return null
+            }
+
+            val searchRx = Regex("\\[?SEARCH\\s*:\\s*([^\\]\\n]+)\\]?", RegexOption.IGNORE_CASE)
+            val match = lines.firstNotNullOfOrNull { searchRx.find(it) } ?: return null
+            val candidate = match.groupValues[1]
+                .trim()
+                .trim('`', '"', '\'', ']', ' ', '.', ',', ';', ':')
+                .replace(Regex("\\s+"), " ")
+                .take(120)
+            if (candidate.length < 2 || candidate.equals("NO_SEARCH", ignoreCase = true) || candidate.equals("none", ignoreCase = true)) {
+                return null
+            }
+            return candidate
+        }
     }
 
     suspend fun searchAndFetch(query: String, config: SearchConfig): SearchOutcome = withContext(Dispatchers.IO) {

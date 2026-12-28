@@ -632,7 +632,42 @@ class BlueOceanCoreTestSuite {
         assertEquals("https://news.example.com/img/event.jpg", HtmlContentExtractor.resolveImageUrl("/img/event.jpg", "https://news.example.com/story"))
         assertNull(HtmlContentExtractor.resolveImageUrl("https://example.com/site-logo.png", "https://example.com"))
         assertEquals("a/b'c", HtmlContentExtractor.decodeEntities("a&#x2F;b&#x27;c"))
+    }
 
+    @Test
+    fun aiSearchPlannerPromptAndParserWorkForLlama3AndChatMl() {
+        val history = listOf(
+            ThreadTurn("Tell me about SpaceX Starship", "Starship is SpaceX's heavy-lift rocket.")
+        )
+        val llamaPrompt = PromptBuilder.buildSearchQueryPlanPrompt(
+            userQuery = "Did it catch the booster on the latest launch?",
+            historyTurns = history,
+            chatTemplate = com.blueocean.ai.engine.ChatTemplate.LLAMA3,
+            isVoiceCall = true
+        )
+        assertTrue(llamaPrompt.contains("<|start_header_id|>system<|end_header_id|>"))
+        assertTrue(llamaPrompt.contains("Recent context:"))
+        assertTrue(llamaPrompt.contains("Did it catch the booster on the latest launch?"))
+        assertTrue(llamaPrompt.endsWith("<|start_header_id|>assistant<|end_header_id|>\n\n"))
 
+        val chatMlPrompt = PromptBuilder.buildSearchQueryPlanPrompt(
+            userQuery = "What is the price of Bitcoin right now?",
+            chatTemplate = com.blueocean.ai.engine.ChatTemplate.CHATML
+        )
+        assertTrue(chatMlPrompt.contains("<|im_start|>system"))
+        assertTrue(chatMlPrompt.endsWith("<|im_start|>assistant\n<think>\n</think>\n"))
+
+        assertNull(WebSearchEngine.parsePlannedSearchDecision("NO_SEARCH"))
+        assertNull(WebSearchEngine.parsePlannedSearchDecision("`NO_SEARCH`"))
+        assertNull(WebSearchEngine.parsePlannedSearchDecision("   "))
+        assertNull(WebSearchEngine.parsePlannedSearchDecision("Just answer from memory."))
+        assertEquals(
+            "SpaceX Starship latest booster catch",
+            WebSearchEngine.parsePlannedSearchDecision("SEARCH: \"SpaceX Starship latest booster catch\".")
+        )
+        assertEquals(
+            "Bitcoin USD price today",
+            WebSearchEngine.parsePlannedSearchDecision("<think>Need live price.</think>\n[SEARCH: Bitcoin USD price today]<|eot_id|>")
+        )
     }
 }

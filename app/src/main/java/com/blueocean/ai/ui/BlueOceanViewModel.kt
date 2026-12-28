@@ -607,23 +607,25 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update { it.copy(activeThreadId = newId) }
             }
             val state = _uiState.value
-            val isPhotoLookup = NeonAgentOrchestrator.isPhotoLookupIntent(spokenQuery)
-            if (isPhotoLookup) {
-                updateEntry(entryId) { it.copy(statusLine = "Finding live photos…") }
-            }
-            val webCtx = fetchWebContextIfNeeded(
-                entryId = entryId,
-                query = spokenQuery,
-                multiHopSwarm = false,
-                forceSearch = isPhotoLookup
-            )
-            if (webCtx.photos.isNotEmpty() && voiceState.value.isVoiceCallActive) {
-                _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
-            }
-
             val historyTurns = state.entries
                 .filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
                 .map { ThreadTurn(user = it.question, assistant = it.answer) }
+            val isPhotoLookup = NeonAgentOrchestrator.isPhotoLookupIntent(spokenQuery)
+            val webCtx = if (isPhotoLookup) {
+                updateEntry(entryId) { it.copy(statusLine = "Finding live photos…") }
+                fetchWebContextIfNeeded(entryId, spokenQuery, multiHopSwarm = false, forceSearch = true)
+            } else {
+                val plannedQuery = planSearchQueryWithAi(spokenQuery, historyTurns, isVoiceCall = true)
+                if (plannedQuery != null) {
+                    updateEntry(entryId) { it.copy(statusLine = "Searching “${plannedQuery.take(36)}”…") }
+                    fetchWebContextIfNeeded(entryId, plannedQuery, multiHopSwarm = false, forceSearch = true)
+                } else {
+                    WebContextResult(emptyList(), null, emptyList(), "", searchAttempted = false, searchFailed = false)
+                }
+            }
+            if (webCtx.photos.isNotEmpty() && voiceState.value.isVoiceCallActive) {
+                _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
+            }
             val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
             val projSummary = formatActiveProjectForPrompt(state.activeProject)
 
@@ -1920,6 +1922,69 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /**
+     * Runs a fast greedy single-line planner pass using the loaded local model so the AI thinks
+     * through the user's entire request + recent context and crafts the exact search query it needs
+     * (or returns null when no web search is necessary).
+     */
+    private suspend fun planSearchQueryWithAi(
+        userQuery: String,
+        historyTurns: List<ThreadTurn>,
+        isVoiceCall: Boolean
+    ): String? {
+        val tier1 = WebSearchEngine.classifySearchNeed(userQuery)
+        if (tier1 == SearchDecision.NEVER_SEARCH) return null
+
+        val activeModel = _uiState.value.activeModelId
+        val template = PromptBuilder.chatTemplateForModel(activeModel)
+        val planPrompt = PromptBuilder.buildSearchQueryPlanPrompt(
+            userQuery = userQuery,
+            historyTurns = historyTurns,
+            chatTemplate = template,
+            isVoiceCall = isVoiceCall
+        )
+
+        val rawDecision = runCatching {
+            BlueOceanCoreRuntime.ensureModelLoaded(appContext)
+            BlueOceanCoreRuntime.withInteractivePriority {
+                val sb = StringBuilder()
+                llamaBridge.generateStream(
+                    prompt = planPrompt,
+                    maxTokens = 32,
+                    temperature = 0.0f,
+                    topP = 1.0f,
+                    topK = 1
+                ).collect { ev ->
+                    if (ev.piece.isNotEmpty()) {
+                        sb.append(ev.piece)
+                        if (sb.length >= 160) llamaBridge.cancel()
+                    }
+                }
+                sb.toString()
+            }
+        }.getOrNull()
+
+        if (!rawDecision.isNullOrBlank()) {
+            val planned = WebSearchEngine.parsePlannedSearchDecision(rawDecision)
+            // Trust explicit NO_SEARCH unless the user explicitly asked to search the web
+            if (planned != null) return planned
+            if (tier1 == SearchDecision.AUTO_SEARCH &&
+                Regex("\\b(search the web|search online|look up|google|web search|check online|fact[- ]check)\\b", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(userQuery)
+            ) {
+                return WebSearchEngine.extractSearchKeywords(userQuery).ifBlank { null }
+            }
+            return null
+        }
+
+        // Fallback when model wasn't ready yet: only search if Tier 1 explicitly marked AUTO_SEARCH
+        return if (tier1 == SearchDecision.AUTO_SEARCH) {
+            WebSearchEngine.extractSearchKeywords(userQuery).ifBlank { null }
+        } else {
+            null
+        }
+    }
+
     private suspend fun runInferencePipeline(
         threadId: Long,
         entryId: Long,
@@ -1930,7 +1995,21 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         val state = _uiState.value
         val isTaskMode = state.sessionMode == SessionMode.TASK
-        var webCtx = fetchWebContextIfNeeded(entryId, query, multiHopSwarm, swarmTaskIds)
+        val historyTurns = state.entries
+            .filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
+            .map { ThreadTurn(user = it.question, assistant = it.answer) }
+
+        val plannedQuery = if (multiHopSwarm) {
+            planSearchQueryWithAi(query, historyTurns, isVoiceCall = false) ?: WebSearchEngine.extractSearchKeywords(query).ifBlank { query }
+        } else {
+            updateEntry(entryId) { it.copy(statusLine = "Thinking about what to search…") }
+            planSearchQueryWithAi(query, historyTurns, isVoiceCall = false)
+        }
+        var webCtx = if (plannedQuery != null) {
+            fetchWebContextIfNeeded(entryId, plannedQuery, multiHopSwarm, swarmTaskIds, forceSearch = true)
+        } else {
+            WebContextResult(emptyList(), null, emptyList(), "", searchAttempted = false, searchFailed = false)
+        }
 
         if (!multiHopSwarm) {
             swarmTaskIds.forEachIndexed { i, id ->
@@ -1938,10 +2017,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             }
             refreshStateFromDb()
         }
-
-        val historyTurns = state.entries
-            .filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
-            .map { ThreadTurn(user = it.question, assistant = it.answer) }
 
         val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
         val projSummary = formatActiveProjectForPrompt(state.activeProject)
