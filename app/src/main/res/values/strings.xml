@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BlueOcean</string>
+    <string name="accessibility_service_label">BlueOcean Screen Agent</string>
+    <string name="accessibility_service_description">Lets BlueOcean read visible on-screen context and perform taps, scrolling, or typing that you explicitly request from the BlueOcean overlay.</string>
+</resources>

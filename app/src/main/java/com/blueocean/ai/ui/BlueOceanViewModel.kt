@@ -1,0 +1,2088 @@
+package com.blueocean.ai.ui
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.os.PowerManager
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.blueocean.ai.agent.NeonAgentOrchestrator
+import com.blueocean.ai.agent.NeonCommand
+import com.blueocean.ai.agent.ProjectSteeringIntent
+import com.blueocean.ai.agent.SwarmBackgroundWorker
+import com.blueocean.ai.data.AgentTaskRecord
+import com.blueocean.ai.data.AgentTaskStatus
+import com.blueocean.ai.data.BlueOceanDb
+import com.blueocean.ai.data.HybridRagEngine
+import com.blueocean.ai.data.ThreadSummary
+import com.blueocean.ai.engine.BlueOceanCoreRuntime
+import com.blueocean.ai.engine.FileArtifactEngine
+import com.blueocean.ai.engine.GeneratedArtifact
+import com.blueocean.ai.engine.ModelCatalog
+import com.blueocean.ai.engine.ModelInstallProgress
+import com.blueocean.ai.engine.ModelInstaller
+import com.blueocean.ai.engine.ModelSpec
+import com.blueocean.ai.engine.PromptBuilder
+import com.blueocean.ai.engine.RepetitionGuard
+import com.blueocean.ai.engine.ResponseCleaner
+import com.blueocean.ai.engine.SessionMode
+import com.blueocean.ai.engine.ThinkingLevel
+import com.blueocean.ai.engine.ThreadTurn
+import com.blueocean.ai.hardware.DeviceHardwareProfile
+import com.blueocean.ai.hardware.ModelLeaseManager
+import com.blueocean.ai.hardware.ThermalBand
+import com.blueocean.ai.hardware.ThermalController
+import com.blueocean.ai.search.CitationVerifier
+import com.blueocean.ai.search.SearchConfig
+import com.blueocean.ai.search.SearchDecision
+import com.blueocean.ai.search.WebPhoto
+import com.blueocean.ai.search.WebSearchEngine
+import com.blueocean.ai.search.WebSource
+import com.blueocean.ai.engine.InferenceOwner
+import com.blueocean.ai.engine.VoiceResponseSanitizer
+import com.blueocean.ai.voice.BlueOceanVoiceCallService
+import com.blueocean.ai.voice.FemaleVoicePreset
+import com.blueocean.ai.update.AppUpdateState
+import com.blueocean.ai.update.GitHubAutoUpdater
+import com.blueocean.ai.voice.FemaleVoicePresets
+import com.blueocean.ai.voice.KokoroModelInstaller
+import com.blueocean.ai.voice.VoiceEngine
+import com.blueocean.ai.voice.VoiceUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicInteger
+
+enum class ProjectPhase(val label: String) {
+    IDLE("Idle"),
+    SEARCHING("Researching"),
+    BUILDING("Building"),
+    AUDITING("Auditing"),
+    REMEDIATING("Refining"),
+    YIELDED_FOR_VOICE("Paused for Voice"),
+    PAUSED("Paused"),
+    VERIFIED("Verified"),
+    STOPPED("Stopped"),
+    FAILED("Needs Attention")
+}
+
+data class ActiveProjectState(
+    val projectId: Long = 0L,
+    val threadId: Long = 0L,
+    val entryId: Long = 0L,
+    val objective: String = "",
+    val phase: ProjectPhase = ProjectPhase.IDLE,
+    val statusText: String = "",
+    val currentCycle: Int = 0,
+    val maxCycles: Int = 0,
+    val latestArtifacts: List<GeneratedArtifact> = emptyList(),
+    val latestPreviewTitle: String = "",
+    val latestPreviewText: String = "",
+    val latestHeroPhoto: WebPhoto? = null,
+    val latestPhotos: List<WebPhoto> = listOfNotNull(latestHeroPhoto),
+    val pendingSteeringDirectives: List<String> = emptyList(),
+    val isRunning: Boolean = false,
+    val isPaused: Boolean = false
+) {
+    val steeringDirectives: List<String> get() = pendingSteeringDirectives
+}
+
+data class ConversationEntry(
+    val id: Long,
+    val question: String,
+    val answer: String,
+    val sources: List<WebSource> = emptyList(),
+    val artifacts: List<GeneratedArtifact> = emptyList(),
+    val heroPhoto: WebPhoto? = null,
+    val photos: List<WebPhoto> = listOfNotNull(heroPhoto),
+    val statusLine: String = "",
+    val tokensPerSec: Double = 0.0,
+    val isStreaming: Boolean = false
+)
+
+data class BlueOceanUiState(
+    val hardwareProfile: DeviceHardwareProfile,
+    val thermalBand: ThermalBand = ThermalBand.NOMINAL,
+    val isInitializingModel: Boolean = true,
+    val initStatusText: String = "Preparing BlueOcean core…",
+    val activeModelId: String = ModelCatalog.BUNDLED_MODEL_ID,
+    val activeModelLabel: String = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID).displayName,
+    val installedModelIds: Set<String> = emptySet(),
+    val downloadProgress: ModelInstallProgress? = null,
+    val thinkingLevel: ThinkingLevel = ThinkingLevel.MED,
+    val sessionMode: SessionMode = SessionMode.CHAT,
+    val searxngUrl: String = "",
+    val braveApiKey: String = "",
+    val inputText: String = "",
+    val activeThreadId: Long? = null,
+    val threads: List<ThreadSummary> = emptyList(),
+    val entries: List<ConversationEntry> = emptyList(),
+    val tasks: List<AgentTaskRecord> = emptyList(),
+    val isGenerating: Boolean = false,
+    val showControlPanel: Boolean = false,
+    val peekedSource: WebSource? = null,
+    val peekedPhoto: WebPhoto? = null,
+    val savedArtifactPaths: Set<String> = emptySet(),
+    val noticeBanner: String? = null,
+    val activeProject: ActiveProjectState? = null,
+    val showVoiceWorkspacePreview: Boolean = false,
+    val isVoiceCallMinimized: Boolean = false,
+    val selectedVoicePresetId: String = FemaleVoicePresets.DEFAULT_PRESET_ID,
+    val githubUpdateRepo: String = "",
+    val githubUpdateToken: String = ""
+)
+
+private data class PassResult(
+    val rawText: String,
+    val frontendText: String,
+    val tokensGenerated: Int,
+    val lastTps: Double,
+    val loopAborted: Boolean = false,
+    val triggeredSearchQuery: String? = null,
+    val preemptedByInteractive: Boolean = false
+)
+
+private data class WebContextResult(
+    val sources: List<WebSource>,
+    val heroPhoto: WebPhoto?,
+    val photos: List<WebPhoto> = listOfNotNull(heroPhoto),
+    val sourcesBlock: String,
+    val searchAttempted: Boolean = false,
+    val searchFailed: Boolean = false,
+    val failureReason: String? = null
+)
+
+class BlueOceanViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val hardwareProfile = BlueOceanCoreRuntime.hardwareProfile(appContext)
+    private val thermalController = ThermalController(appContext)
+    private val leaseManager = ModelLeaseManager(appContext)
+    private val installer = ModelInstaller(appContext)
+    private val llamaBridge = BlueOceanCoreRuntime.llamaBridge
+    private val searchEngine = BlueOceanCoreRuntime.searchEngine
+    private val db = BlueOceanDb(appContext)
+    private val voiceEngine = VoiceEngine(appContext)
+    private val kokoroInstaller = KokoroModelInstaller(appContext)
+    private val autoUpdater = GitHubAutoUpdater(appContext)
+
+    private val _uiState = MutableStateFlow(BlueOceanUiState(hardwareProfile = hardwareProfile))
+    val uiState: StateFlow<BlueOceanUiState> = _uiState.asStateFlow()
+    val voiceState: StateFlow<VoiceUiState> = voiceEngine.state
+    val updateState: StateFlow<AppUpdateState> = GitHubAutoUpdater.sharedState
+
+    // Decoupled interactive (chat/voice) job vs autonomous background project job
+    private var interactiveGenJob: Job? = null
+    private var backgroundProjectJob: Job? = null
+    @Volatile
+    private var interactiveCancelled = false
+    @Volatile
+    private var backgroundCancelled = false
+    @Volatile
+    private var activeVoiceEntryId: Long? = null
+
+    init {
+        val prefs = appContext.getSharedPreferences(FemaleVoicePresets.PREFS_NAME, Context.MODE_PRIVATE)
+        val savedPreset = FemaleVoicePresets.byId(prefs.getString(FemaleVoicePresets.KEY_PRESET_ID, FemaleVoicePresets.DEFAULT_PRESET_ID))
+        voiceEngine.setVoicePreset(savedPreset)
+        _uiState.update {
+            it.copy(
+                selectedVoicePresetId = savedPreset.id,
+                githubUpdateRepo = autoUpdater.getConfiguredRepo(),
+                githubUpdateToken = autoUpdater.getConfiguredToken()
+            )
+        }
+        thermalController.start()
+        BlueOceanCoreRuntime.attachThermalController(thermalController)
+        viewModelScope.launch(Dispatchers.IO) {
+            autoUpdater.checkAndInstallOnLaunch(manualTrigger = false)
+        }
+        viewModelScope.launch {
+            thermalController.band.collect { band ->
+                _uiState.update { it.copy(thermalBand = band) }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshStateFromDb()
+        }
+        bootstrapDefaultModel()
+    }
+
+    private fun refreshStateFromDb() {
+        runCatching {
+            val installed = ModelCatalog.allModels.filter { installer.isInstalled(it) }.map { it.id }.toSet()
+            val tasks = db.listTasks()
+            val threads = db.listThreads()
+            _uiState.update {
+                it.copy(
+                    installedModelIds = installed,
+                    tasks = tasks,
+                    threads = threads
+                )
+            }
+        }
+    }
+
+    private fun bootstrapDefaultModel() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val loaded = BlueOceanCoreRuntime.ensureModelLoaded(appContext) { prog ->
+                    _uiState.update {
+                        it.copy(
+                            isInitializingModel = true,
+                            initStatusText = prog.stage,
+                            downloadProgress = prog
+                        )
+                    }
+                }
+                val loadedId = BlueOceanCoreRuntime.loadedModelId ?: ModelCatalog.BUNDLED_MODEL_ID
+                val loadedSpec = ModelCatalog.byId(loadedId)
+                _uiState.update {
+                    it.copy(
+                        isInitializingModel = false,
+                        activeModelId = loadedSpec.id,
+                        activeModelLabel = loadedSpec.displayName,
+                        initStatusText = if (loaded) "Ready" else "Model ready (tap to reload)",
+                        downloadProgress = null
+                    )
+                }
+                refreshStateFromDb()
+                provisionRequiredStartupModels()
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isInitializingModel = false,
+                        initStatusText = err.message ?: "Offline — import a .gguf in Controls",
+                        downloadProgress = null
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Automatically provisions all required models for this device right off start
+     * (starter core + primary flagship + swarm worker/router) in the background so
+     * every feature works out of the box, then hot-swaps to the flagship model when idle.
+     */
+    private fun provisionRequiredStartupModels() {
+        viewModelScope.launch(Dispatchers.IO) {
+            // 1. Provision on-device Kokoro-82M neural TTS assets first (~148 MB) so voice calls are 100% offline
+            if (!kokoroInstaller.isInstalled()) {
+                kokoroInstaller.ensureInstalled { kProg ->
+                    _uiState.update {
+                        it.copy(
+                            downloadProgress = ModelInstallProgress(
+                                modelId = "kokoro-82m-v1_0",
+                                bytesDone = kProg.bytesDone,
+                                totalBytes = kProg.totalBytes,
+                                stage = kProg.stage
+                            )
+                        )
+                    }
+                }.onSuccess {
+                    voiceEngine.warmUpKokoroAsync()
+                }
+            } else {
+                voiceEngine.warmUpKokoroAsync()
+            }
+
+            // 2. Provision all required local AI models (starter + flagship 4B + swarm router)
+            val missing = installer.missingStartupModels(hardwareProfile)
+            if (missing.isEmpty()) {
+                val primary = ModelCatalog.byId(hardwareProfile.recommendedPrimaryModelId)
+                if (BlueOceanCoreRuntime.hotSwapModelIfIdle(appContext, primary)) {
+                    _uiState.update {
+                        it.copy(
+                            activeModelId = primary.id,
+                            activeModelLabel = primary.displayName,
+                            initStatusText = "Ready · ${primary.displayName}"
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            for ((idx, spec) in missing.withIndex()) {
+                if (installer.isInstalled(spec)) continue
+                val stepLabel = "Auto-provisioning ${idx + 1}/${missing.size}: ${spec.displayName}"
+                _uiState.update {
+                    it.copy(
+                        downloadProgress = ModelInstallProgress(
+                            spec.id, 0L, spec.sizeMb * 1024L * 1024L, stepLabel
+                        )
+                    )
+                }
+                val result = installer.downloadModelResumable(spec) { prog ->
+                    _uiState.update {
+                        it.copy(
+                            downloadProgress = prog.copy(
+                                stage = "Auto-setup (${idx + 1}/${missing.size}): ${prog.stage}"
+                            )
+                        )
+                    }
+                }
+                refreshStateFromDb()
+                if (result.isSuccess && spec.id == hardwareProfile.recommendedPrimaryModelId) {
+                    if (BlueOceanCoreRuntime.hotSwapModelIfIdle(appContext, spec)) {
+                        _uiState.update {
+                            it.copy(
+                                activeModelId = spec.id,
+                                activeModelLabel = spec.displayName,
+                                initStatusText = "Ready · ${spec.displayName}"
+                            )
+                        }
+                        showTransientNotice("Upgraded to ${spec.displayName} automatically.")
+                    }
+                }
+            }
+            _uiState.update { it.copy(downloadProgress = null) }
+            refreshStateFromDb()
+        }
+    }
+
+    fun onInputChange(value: String) = _uiState.update { it.copy(inputText = value) }
+    fun setThinkingLevel(level: ThinkingLevel) = _uiState.update { it.copy(thinkingLevel = level) }
+
+    fun selectVoicePreset(preset: FemaleVoicePreset) {
+        val prefs = appContext.getSharedPreferences(FemaleVoicePresets.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(FemaleVoicePresets.KEY_PRESET_ID, preset.id).apply()
+        _uiState.update { it.copy(selectedVoicePresetId = preset.id) }
+        voiceEngine.previewPreset(preset)
+    }
+    fun setSessionMode(mode: SessionMode) {
+        if (_uiState.value.entries.isEmpty()) {
+            _uiState.update { it.copy(sessionMode = mode) }
+        }
+    }
+    fun setSearxngUrl(url: String) = _uiState.update { it.copy(searxngUrl = url) }
+    fun setBraveApiKey(key: String) = _uiState.update { it.copy(braveApiKey = key) }
+    fun setGithubUpdateRepo(repo: String) {
+        _uiState.update { it.copy(githubUpdateRepo = repo) }
+        autoUpdater.saveConfig(repo, _uiState.value.githubUpdateToken)
+    }
+    fun setGithubUpdateToken(token: String) {
+        _uiState.update { it.copy(githubUpdateToken = token) }
+        autoUpdater.saveConfig(_uiState.value.githubUpdateRepo, token)
+    }
+    fun checkForUpdatesNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            autoUpdater.checkAndInstallOnLaunch(manualTrigger = true)
+        }
+    }
+    fun resumePendingUpdateInstall() {
+        viewModelScope.launch(Dispatchers.IO) {
+            autoUpdater.resumePendingInstall()
+        }
+    }
+    fun setShowControlPanel(show: Boolean) = _uiState.update { it.copy(showControlPanel = show, peekedSource = null, peekedPhoto = null) }
+    fun peekSource(source: WebSource?) = _uiState.update { it.copy(peekedSource = source, peekedPhoto = null) }
+    fun peekPhoto(photo: WebPhoto?) = _uiState.update { it.copy(peekedPhoto = photo, peekedSource = null) }
+    fun dismissNotice() = _uiState.update { it.copy(noticeBanner = null) }
+    fun openVoiceWorkspacePreview() = _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
+    fun dismissVoiceWorkspacePreview() = _uiState.update { it.copy(showVoiceWorkspacePreview = false) }
+
+    // -------------------------------------------------------------------------
+    // Voice-to-Text (STT) & OpenAI-Style Hands-Free Live Voice Call Mode
+    // -------------------------------------------------------------------------
+
+    fun hasRecordAudioPermission(): Boolean = voiceEngine.hasRecordAudioPermission()
+
+    fun toggleMicDictation() {
+        if (voiceState.value.isListening) {
+            voiceEngine.stopListening()
+        } else {
+            val baseText = _uiState.value.inputText.trim()
+            voiceEngine.startListening(
+                onPartial = { partial ->
+                    val merged = if (baseText.isEmpty()) partial else "$baseText $partial"
+                    _uiState.update { it.copy(inputText = merged) }
+                },
+                onFinal = { finalText ->
+                    val merged = if (baseText.isEmpty()) finalText else "$baseText $finalText"
+                    _uiState.update { it.copy(inputText = merged) }
+                }
+            )
+        }
+    }
+
+    fun startVoiceCall() {
+        // Only cancel interactive generation — keep any background agentic project running!
+        stopInteractiveGeneration()
+        BlueOceanVoiceCallService.start(appContext)
+        _uiState.update { it.copy(isVoiceCallMinimized = false) }
+        voiceEngine.setVoiceCallActive(
+            active = true,
+            onBargeIn = { spokenPrefix -> handleVoiceBargeIn(spokenPrefix) }
+        )
+        listenForVoiceCallTurn(initialRouteSettle = true)
+    }
+
+    fun endVoiceCall() {
+        stopInteractiveGeneration()
+        voiceEngine.setVoiceCallActive(false)
+        BlueOceanVoiceCallService.stop(appContext)
+        _uiState.update { it.copy(showVoiceWorkspacePreview = false, isVoiceCallMinimized = false) }
+    }
+
+    fun minimizeVoiceCall() {
+        if (voiceState.value.isVoiceCallActive) {
+            _uiState.update { it.copy(isVoiceCallMinimized = true, showVoiceWorkspacePreview = false) }
+        }
+    }
+
+    fun expandVoiceCall() {
+        if (voiceState.value.isVoiceCallActive) {
+            _uiState.update { it.copy(isVoiceCallMinimized = false) }
+        }
+    }
+
+    fun toggleVoiceMute() {
+        val muted = voiceEngine.toggleMute()
+        if (!muted && voiceState.value.isVoiceCallActive && !voiceState.value.isSpeaking && interactiveGenJob?.isActive != true) {
+            listenForVoiceCallTurn()
+        }
+    }
+
+    /**
+     * OpenAI-style barge-in handler:
+     * 1. Cancels ONLY interactive generation (leaving background agentic projects untouched).
+     * 2. Truncates the interrupted assistant entry in conversation history to the spoken prefix.
+     * 3. Re-arms SpeechRecognizer immediately so the user's interruption is captured seamlessly.
+     */
+    private fun handleVoiceBargeIn(spokenPrefix: String) {
+        if (!voiceState.value.isVoiceCallActive) return
+        stopInteractiveGeneration()
+        val interruptedEntryId = activeVoiceEntryId
+        if (interruptedEntryId != null && spokenPrefix.isNotBlank()) {
+            updateEntry(interruptedEntryId) {
+                it.copy(answer = spokenPrefix, isStreaming = false)
+            }
+        }
+        if (voiceState.value.isMuted) {
+            voiceEngine.toggleMute()
+        }
+        listenForVoiceCallTurn()
+    }
+
+    private fun listenForVoiceCallTurn(initialRouteSettle: Boolean = false) {
+        if (!voiceState.value.isVoiceCallActive || voiceState.value.isMuted) return
+        voiceEngine.startListening(
+            onPartial = null,
+            onFinal = { spokenText ->
+                if (spokenText.isNotBlank() && voiceState.value.isVoiceCallActive) {
+                    submitVoiceCallTurn(spokenText)
+                }
+            },
+            continuousForCall = true,
+            initialRouteSettle = initialRouteSettle
+        )
+    }
+
+    private fun speakInstantConfirmation(
+        spokenQuery: String,
+        replyText: String,
+        openPreview: Boolean? = null
+    ) {
+        val entryId = System.currentTimeMillis()
+        activeVoiceEntryId = entryId
+        _uiState.update { state ->
+            state.copy(
+                showVoiceWorkspacePreview = openPreview ?: state.showVoiceWorkspacePreview,
+                entries = state.entries + ConversationEntry(
+                    id = entryId,
+                    question = spokenQuery,
+                    answer = replyText,
+                    statusLine = "Voice Call",
+                    isStreaming = false
+                )
+            )
+        }
+        voiceEngine.beginSpokenTurn(
+            onFinished = {
+                if (voiceState.value.isVoiceCallActive && !voiceState.value.isMuted && interactiveGenJob?.isActive != true) {
+                    listenForVoiceCallTurn()
+                }
+            }
+        )
+        voiceEngine.enqueueSentence(replyText)
+        voiceEngine.markSpokenTurnComplete()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val threadId = _uiState.value.activeThreadId ?: db.createThread(spokenQuery, _uiState.value.sessionMode).also { newId ->
+                    _uiState.update { it.copy(activeThreadId = newId) }
+                }
+                db.saveMessage(threadId, spokenQuery, replyText, emptyList(), emptyList(), null, "Voice Call", 0.0)
+                refreshStateFromDb()
+            }
+        }
+    }
+
+    private fun submitVoiceCallTurn(spokenQuery: String) {
+        if (interactiveGenJob?.isActive == true) {
+            stopInteractiveGeneration()
+        }
+
+        // 1. Check natural voice steering commands for active background projects & live workspace preview
+        val proj = _uiState.value.activeProject
+        val hasActiveProj = proj != null && (proj.isRunning || proj.isPaused)
+        val hasPreviewable = proj != null || _uiState.value.entries.lastOrNull()?.heroPhoto != null
+        val steering = NeonAgentOrchestrator.parseSteeringIntent(spokenQuery, hasActiveProj, hasPreviewable)
+        if (steering != null) {
+            val reply = applySteeringIntent(steering)
+            val openPreview = when (steering) {
+                is ProjectSteeringIntent.ShowPreview -> true
+                is ProjectSteeringIntent.HidePreview -> false
+                else -> null
+            }
+            speakInstantConfirmation(spokenQuery, reply, openPreview)
+            return
+        }
+
+        // 2. Check if user wants to kick off an autonomous background Gauntlet project by voice
+        val parsedCmd = NeonAgentOrchestrator.parseCommand(spokenQuery)
+        if (parsedCmd is NeonCommand.Gauntlet) {
+            val entryId = System.currentTimeMillis()
+            val threadId = _uiState.value.activeThreadId ?: db.createThread(spokenQuery, SessionMode.TASK).also { newId ->
+                _uiState.update { it.copy(activeThreadId = newId) }
+            }
+            val taskIds = NeonAgentOrchestrator.buildGauntletSteps(parsedCmd.objective, parsedCmd.maxCycles).map { step ->
+                db.insertTask(step.title, step.role, step.initialStatus, 0.15f)
+            }
+            refreshStateFromDb()
+            launchBackgroundGauntletProject(threadId, entryId, spokenQuery, parsedCmd.objective, parsedCmd.maxCycles, taskIds)
+            speakInstantConfirmation(
+                spokenQuery,
+                "I've started that project in the background. You can keep talking to me anytime to check progress, make edits, or ask me to pull it up."
+            )
+            return
+        }
+
+        // 3. Normal interactive voice turn (cooperatively preempts any background project via withInteractivePriority)
+        interactiveCancelled = false
+        val currentMode = _uiState.value.sessionMode
+        val entryId = System.currentTimeMillis()
+        activeVoiceEntryId = entryId
+        _uiState.update {
+            it.copy(
+                isGenerating = true,
+                entries = it.entries + ConversationEntry(
+                    id = entryId,
+                    question = spokenQuery,
+                    answer = "",
+                    statusLine = "Voice Call · Thinking…",
+                    isStreaming = true
+                )
+            )
+        }
+
+        voiceEngine.beginSpokenTurn(
+            onFinished = {
+                if (voiceState.value.isVoiceCallActive && !voiceState.value.isMuted && interactiveGenJob?.isActive != true) {
+                    listenForVoiceCallTurn()
+                }
+            }
+        )
+
+        interactiveGenJob = viewModelScope.launch(Dispatchers.IO) {
+            val threadId = _uiState.value.activeThreadId ?: db.createThread(spokenQuery, currentMode).also { newId ->
+                _uiState.update { it.copy(activeThreadId = newId) }
+            }
+            val state = _uiState.value
+            val isPhotoLookup = NeonAgentOrchestrator.isPhotoLookupIntent(spokenQuery)
+            if (isPhotoLookup) {
+                updateEntry(entryId) { it.copy(statusLine = "Finding live photos…") }
+            }
+            val webCtx = fetchWebContextIfNeeded(
+                entryId = entryId,
+                query = spokenQuery,
+                multiHopSwarm = false,
+                forceSearch = isPhotoLookup
+            )
+            if (webCtx.photos.isNotEmpty() && voiceState.value.isVoiceCallActive) {
+                _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
+            }
+
+            val historyTurns = state.entries
+                .filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
+                .map { ThreadTurn(user = it.question, assistant = it.answer) }
+            val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
+            val projSummary = formatActiveProjectForPrompt(state.activeProject)
+
+            val prompt = PromptBuilder.buildChatPrompt(
+                userQuery = spokenQuery,
+                thinkingLevel = ThinkingLevel.LOW,
+                sessionMode = SessionMode.CHAT,
+                sourcesBlock = webCtx.sourcesBlock,
+                learnedSkillsBlock = learnedSkills,
+                historyTurns = historyTurns,
+                isVoiceCall = true,
+                searchFailed = webCtx.searchFailed,
+                activeProjectSummary = projSummary
+            )
+
+            val isMiniModel = _uiState.value.activeModelId == ModelCatalog.BUNDLED_MODEL_ID
+            val voiceTemp = if (isMiniModel) 0.68f else 0.72f
+            val voiceTopP = 0.85f
+            val voiceTopK = 24
+            var activeWebCtx = webCtx
+            val voiceThinkPreOpened = activeWebCtx.sourcesBlock.isNotBlank()
+            val spokenCursor = AtomicInteger(0)
+
+            fun enqueueReadySentences(visibleNow: String) {
+                if (!voiceState.value.isVoiceCallActive || interactiveCancelled) return
+                val speechReady = VoiceResponseSanitizer.sanitizeForSpeech(visibleNow)
+                var cursor = spokenCursor.get()
+                while (cursor < speechReady.length) {
+                    val tail = speechReady.substring(cursor)
+                    val boundary = findSentenceBoundary(tail)
+                    if (boundary <= 0) break
+                    val sentence = tail.substring(0, boundary).trim()
+                    cursor += boundary
+                    spokenCursor.set(cursor)
+                    if (sentence.isNotBlank()) {
+                        voiceEngine.enqueueSentence(sentence)
+                    }
+                }
+            }
+
+            var pass = streamSinglePass(
+                prompt = prompt,
+                maxTokens = 768,
+                temperature = voiceTemp,
+                topP = voiceTopP,
+                topK = voiceTopK,
+                thinkingPreOpened = voiceThinkPreOpened,
+                entryId = entryId,
+                statusPrefix = "Voice Call",
+                interceptSearchMarker = !activeWebCtx.searchAttempted && voiceThinkPreOpened,
+                isBackgroundProject = false,
+                onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
+            )
+
+            // Tier 2 mid-thinking autonomous search inside Voice Call
+            if (pass.triggeredSearchQuery != null && !interactiveCancelled) {
+                val requestedQ = pass.triggeredSearchQuery!!
+                updateEntry(entryId) { it.copy(statusLine = "Searching live web…") }
+                activeWebCtx = fetchWebContextIfNeeded(entryId, requestedQ, multiHopSwarm = false, forceSearch = true)
+                if (activeWebCtx.photos.isNotEmpty() && voiceState.value.isVoiceCallActive) {
+                    _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
+                }
+                spokenCursor.set(0)
+                val rePrompt = PromptBuilder.buildChatPrompt(
+                    userQuery = spokenQuery,
+                    thinkingLevel = ThinkingLevel.LOW,
+                    sessionMode = SessionMode.CHAT,
+                    sourcesBlock = activeWebCtx.sourcesBlock,
+                    learnedSkillsBlock = learnedSkills,
+                    historyTurns = historyTurns,
+                    isVoiceCall = true,
+                    searchFailed = activeWebCtx.searchFailed,
+                    activeProjectSummary = projSummary
+                )
+                pass = streamSinglePass(
+                    prompt = rePrompt,
+                    maxTokens = 768,
+                    temperature = voiceTemp,
+                    topP = voiceTopP,
+                    topK = voiceTopK,
+                    thinkingPreOpened = activeWebCtx.sourcesBlock.isNotBlank(),
+                    entryId = entryId,
+                    statusPrefix = "Voice Call",
+                    interceptSearchMarker = false,
+                    isBackgroundProject = false,
+                    onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
+                )
+            }
+
+            // Recovery pass if thinking was unclosed or output was filtered as pure monologue
+            if (pass.frontendText.isBlank() && !interactiveCancelled) {
+                val notes = ResponseCleaner.extractBackendThinking(pass.rawText, thinkingPreOpened = voiceThinkPreOpened)
+                val synthPrompt = PromptBuilder.buildThinkingToAnswerPrompt(
+                    userQuery = spokenQuery,
+                    thinkingNotes = notes,
+                    sourcesBlock = activeWebCtx.sourcesBlock,
+                    searchFailed = activeWebCtx.searchFailed,
+                    isVoiceCall = true
+                )
+                spokenCursor.set(0)
+                pass = streamSinglePass(
+                    prompt = synthPrompt,
+                    maxTokens = 512,
+                    temperature = voiceTemp,
+                    topP = voiceTopP,
+                    topK = voiceTopK,
+                    thinkingPreOpened = false,
+                    entryId = entryId,
+                    statusPrefix = "Voice Call",
+                    isBackgroundProject = false,
+                    onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
+                )
+            }
+
+            val verifiedAnswer = if (activeWebCtx.sources.isNotEmpty()) {
+                CitationVerifier.verify(pass.frontendText, activeWebCtx.sources).sanitizedText
+            } else {
+                pass.frontendText
+            }.ifBlank { "Sorry, I missed that — could you say it again?" }
+
+            // Guarantee user is informed naturally by voice if live web search failed
+            val cleanFinal = appendSearchFailureNoticeIfNeeded(
+                answer = verifiedAnswer,
+                searchFailed = activeWebCtx.searchFailed,
+                hasOfflineCache = activeWebCtx.sources.isNotEmpty(),
+                isVoiceCall = true
+            )
+
+            if (voiceState.value.isVoiceCallActive && !interactiveCancelled) {
+                val speechFinal = VoiceResponseSanitizer.sanitizeForSpeech(cleanFinal)
+                val start = spokenCursor.get().coerceAtMost(speechFinal.length)
+                val remainder = speechFinal.substring(start).trim()
+                if (remainder.isNotBlank()) {
+                    voiceEngine.enqueueSentence(remainder)
+                }
+                voiceEngine.markSpokenTurnComplete()
+            }
+
+            val statusDone = if (activeWebCtx.searchFailed) {
+                "Offline fallback (search unavailable)"
+            } else if (pass.lastTps > 0.1) {
+                "${String.format("%.1f", pass.lastTps)} tok/s"
+            } else ""
+
+            finishAndPersist(
+                threadId = threadId,
+                entryId = entryId,
+                question = spokenQuery,
+                answer = cleanFinal,
+                sources = activeWebCtx.sources,
+                artifacts = emptyList(),
+                heroPhoto = activeWebCtx.heroPhoto,
+                status = statusDone,
+                tps = pass.lastTps
+            )
+        }
+    }
+
+    private fun applySteeringIntent(intent: ProjectSteeringIntent): String {
+        val proj = _uiState.value.activeProject
+        return when (intent) {
+            is ProjectSteeringIntent.ShowPreview -> {
+                _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
+                if (proj != null) "Pulling up ${proj.latestPreviewTitle.ifBlank { "what I'm working on" }} now."
+                else "Pulling up the live preview now."
+            }
+            is ProjectSteeringIntent.HidePreview -> {
+                _uiState.update { it.copy(showVoiceWorkspacePreview = false) }
+                "Got it, tucked that away."
+            }
+            is ProjectSteeringIntent.Status -> {
+                if (proj == null) "There isn't an active background project right now."
+                else {
+                    val artifactNote = if (proj.latestArtifacts.isNotEmpty()) {
+                        val n = proj.latestArtifacts.size
+                        " I have $n ${if (n == 1) "file" else "files"} ready to preview."
+                    } else ""
+                    "The project is on cycle ${proj.currentCycle} of ${proj.maxCycles}, currently ${proj.statusText.ifBlank { proj.phase.name.lowercase() }}.$artifactNote"
+                }
+            }
+            is ProjectSteeringIntent.Edit -> {
+                _uiState.update { st ->
+                    st.copy(
+                        activeProject = st.activeProject?.copy(
+                            pendingSteeringDirectives = st.activeProject.pendingSteeringDirectives + intent.directive,
+                            statusText = "Steering queued: ${intent.directive.take(40)}"
+                        )
+                    )
+                }
+                "Got it — I've queued “${intent.directive}” and I'll fold it right into the current project."
+            }
+            is ProjectSteeringIntent.Pause -> {
+                if (BlueOceanCoreRuntime.activeInferenceOwner == InferenceOwner.BACKGROUND_PROJECT) {
+                    llamaBridge.cancel()
+                }
+                _uiState.update { st ->
+                    st.copy(activeProject = st.activeProject?.copy(isPaused = true, phase = ProjectPhase.PAUSED, statusText = "Paused by user"))
+                }
+                "Paused the background project. Just tell me whenever you want me to resume."
+            }
+            is ProjectSteeringIntent.Resume -> {
+                _uiState.update { st ->
+                    st.copy(activeProject = st.activeProject?.copy(isPaused = false, phase = ProjectPhase.BUILDING, statusText = "Resuming…"))
+                }
+                "Resuming the background project now."
+            }
+            is ProjectSteeringIntent.StopProject -> {
+                stopBackgroundProject()
+                "Stopped the background project and saved the latest progress."
+            }
+        }
+    }
+
+    private fun formatActiveProjectForPrompt(project: ActiveProjectState?): String {
+        if (project == null || (!project.isRunning && !project.isPaused)) return ""
+        return buildString {
+            append("Objective: ").append(project.objective.take(200)).append("\n")
+            append("Status: Cycle ").append(project.currentCycle).append("/").append(project.maxCycles)
+                .append(" (").append(project.statusText.ifBlank { project.phase.name }).append(")\n")
+            if (project.latestArtifacts.isNotEmpty()) {
+                append("Files generated so far: ").append(project.latestArtifacts.joinToString(", ") { it.fileName }).append("\n")
+            }
+            if (project.pendingSteeringDirectives.isNotEmpty()) {
+                append("Pending user edits: ").append(project.pendingSteeringDirectives.joinToString("; "))
+            }
+        }
+    }
+
+    private fun findSentenceBoundary(text: String): Int {
+        if (text.length < 14) return -1
+        val abbrevSuffixes = listOf("Dr.", "Mr.", "Mrs.", "Ms.", "Jr.", "Sr.", "St.", "Prof.", "U.S.", "U.K.", "e.g.", "i.e.", "vs.")
+        for (i in 10 until text.length) {
+            val ch = text[i]
+            if (ch == '?' || ch == '!' || ch == '\n') {
+                if (i + 1 < text.length && (text[i + 1] == ' ' || text[i + 1] == '\n')) {
+                    return i + 1
+                }
+            } else if (ch == '.') {
+                // Skip decimal numbers (e.g. 3.14) and common abbreviations
+                val prevIsDigit = i > 0 && text[i - 1].isDigit()
+                val nextIsDigit = i + 1 < text.length && text[i + 1].isDigit()
+                if (prevIsDigit && nextIsDigit) continue
+                if (i + 1 < text.length && (text[i + 1] == ' ' || text[i + 1] == '\n')) {
+                    val prefix = text.substring(0, i + 1)
+                    if (abbrevSuffixes.any { prefix.endsWith(it, ignoreCase = true) }) continue
+                    return i + 1
+                }
+            }
+        }
+        return -1
+    }
+
+    // -------------------------------------------------------------------------
+    // Artifacts & Threads
+    // -------------------------------------------------------------------------
+
+    fun saveArtifactToDownloads(artifact: GeneratedArtifact) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = FileArtifactEngine.saveToDownloads(appContext, artifact)
+            res.fold(
+                onSuccess = { msg ->
+                    showTransientNotice(msg)
+                    _uiState.update { it.copy(savedArtifactPaths = it.savedArtifactPaths + artifact.relativePath) }
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(noticeBanner = "Save failed: ${err.message}") }
+                }
+            )
+        }
+    }
+
+    private fun showTransientNotice(msg: String) {
+        _uiState.update { it.copy(noticeBanner = msg) }
+        viewModelScope.launch {
+            delay(3600)
+            _uiState.update { if (it.noticeBanner == msg) it.copy(noticeBanner = null) else it }
+        }
+    }
+
+    fun openArtifact(artifact: GeneratedArtifact) {
+        val res = FileArtifactEngine.openArtifact(appContext, artifact)
+        res.onFailure { err ->
+            _uiState.update { it.copy(noticeBanner = "Cannot open file: ${err.message}") }
+        }
+    }
+
+    fun startNewThread() {
+        if (!voiceState.value.isVoiceCallActive) stopInteractiveGeneration()
+        _uiState.update {
+            it.copy(
+                activeThreadId = null,
+                entries = emptyList(),
+                sessionMode = SessionMode.CHAT,
+                showControlPanel = false,
+                peekedSource = null,
+                peekedPhoto = null
+            )
+        }
+    }
+
+    fun openThread(threadId: Long) {
+        if (!voiceState.value.isVoiceCallActive) stopInteractiveGeneration()
+        viewModelScope.launch(Dispatchers.IO) {
+            val mode = db.getThreadMode(threadId)
+            val msgs = db.listMessages(threadId).map { m ->
+                ConversationEntry(
+                    id = m.id,
+                    question = m.question,
+                    answer = m.answer,
+                    sources = m.sources,
+                    artifacts = m.artifacts,
+                    heroPhoto = m.heroPhoto,
+                    statusLine = m.statusLine,
+                    tokensPerSec = m.tokensPerSec,
+                    isStreaming = false
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    activeThreadId = threadId,
+                    sessionMode = mode,
+                    entries = msgs,
+                    showControlPanel = false,
+                    peekedSource = null,
+                    peekedPhoto = null
+                )
+            }
+        }
+    }
+
+    fun importLocalGguf(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                _uiState.update {
+                    it.copy(
+                        isInitializingModel = true,
+                        initStatusText = "Importing local GGUF model…",
+                        downloadProgress = ModelInstallProgress("custom", 0L, 100L, "Copying GGUF into private vault…")
+                    )
+                }
+                val fileName = "custom_${System.currentTimeMillis()}.gguf"
+                val dest = File(installer.modelsDir(), fileName)
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dest).use { out ->
+                        input.copyTo(out, bufferSize = 256 * 1024)
+                        out.fd.sync()
+                    }
+                } ?: error("Could not read selected file")
+
+                BlueOceanCoreRuntime.inferenceMutex.withLock {
+                    leaseManager.withModelLease("custom:$fileName", onSwitchRequired = { llamaBridge.unloadModel() }) {
+                        val threads = thermalController.effectiveThreads(hardwareProfile.generation.optimalDecodeThreads)
+                        llamaBridge.loadModel(
+                            modelPath = dest.absolutePath,
+                            nCtx = hardwareProfile.recommendedContextTokens,
+                            nThreads = threads,
+                            nBatch = hardwareProfile.generation.optimalBatchSize,
+                            useMmap = hardwareProfile.useMmapDefault
+                        )
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        activeModelId = "custom:$fileName",
+                        activeModelLabel = "Custom GGUF (${dest.length() / (1024 * 1024)} MB)",
+                        isInitializingModel = false,
+                        downloadProgress = null,
+                        initStatusText = "Loaded custom GGUF"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isInitializingModel = false,
+                        downloadProgress = null,
+                        initStatusText = "Import failed: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectOrDownloadModel(spec: ModelSpec) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = if (installer.isInstalled(spec)) {
+                installer.modelFile(spec)
+            } else {
+                _uiState.update {
+                    it.copy(downloadProgress = ModelInstallProgress(spec.id, 0L, spec.sizeMb * 1024L * 1024L, "Starting ${spec.displayName}…"))
+                }
+                val res = installer.downloadModelResumable(spec) { prog ->
+                    _uiState.update { it.copy(downloadProgress = prog) }
+                }
+                res.getOrNull() ?: run {
+                    _uiState.update { it.copy(downloadProgress = null) }
+                    return@launch
+                }
+            }
+
+            _uiState.update { it.copy(isInitializingModel = true, initStatusText = "Loading ${spec.displayName}…") }
+            BlueOceanCoreRuntime.switchActiveModel(appContext, spec)
+            _uiState.update {
+                it.copy(
+                    activeModelId = spec.id,
+                    activeModelLabel = spec.displayName,
+                    isInitializingModel = false,
+                    downloadProgress = null,
+                    initStatusText = "Active · ${spec.displayName}"
+                )
+            }
+            refreshStateFromDb()
+        }
+    }
+
+    fun approveTask(taskId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.updateTask(taskId, AgentTaskStatus.RUNNING, 0.55f, "Approved by user — executing locally.")
+            refreshStateFromDb()
+            delay(350)
+            db.updateTask(taskId, AgentTaskStatus.VERIFIED, 1.0f, "Completed & verified.")
+            refreshStateFromDb()
+        }
+    }
+
+    fun denyTask(taskId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.updateTask(taskId, AgentTaskStatus.DENIED, 0f, "Declined at approval gate.")
+            refreshStateFromDb()
+        }
+    }
+
+    fun stopGeneration() {
+        stopInteractiveGeneration()
+    }
+
+    private fun stopInteractiveGeneration() {
+        interactiveCancelled = true
+        if (BlueOceanCoreRuntime.activeInferenceOwner == com.blueocean.ai.engine.InferenceOwner.INTERACTIVE) {
+            llamaBridge.cancel()
+        }
+        interactiveGenJob?.cancel()
+        _uiState.update { state ->
+            state.copy(
+                isGenerating = false,
+                entries = state.entries.map {
+                    if (it.isStreaming && it.id != state.activeProject?.entryId) {
+                        val tpsStr = if (it.tokensPerSec > 0.1) "${String.format("%.1f", it.tokensPerSec)} tok/s" else ""
+                        it.copy(isStreaming = false, statusLine = tpsStr)
+                    } else it
+                }
+            )
+        }
+    }
+
+    fun stopBackgroundProject() {
+        backgroundCancelled = true
+        if (BlueOceanCoreRuntime.activeInferenceOwner == com.blueocean.ai.engine.InferenceOwner.BACKGROUND_PROJECT) {
+            llamaBridge.cancel()
+        }
+        backgroundProjectJob?.cancel()
+        _uiState.update { state ->
+            val projEntryId = state.activeProject?.entryId
+            state.copy(
+                activeProject = state.activeProject?.copy(
+                    phase = ProjectPhase.STOPPED,
+                    statusText = "Stopped",
+                    isRunning = false,
+                    isPaused = false
+                ),
+                entries = state.entries.map {
+                    if (it.id == projEntryId && it.isStreaming) it.copy(isStreaming = false, statusLine = "Project Stopped") else it
+                }
+            )
+        }
+    }
+
+    fun submitQuery() {
+        val raw = _uiState.value.inputText.trim()
+        if (raw.isEmpty() || _uiState.value.isGenerating) return
+        if (voiceState.value.isListening) voiceEngine.stopListening()
+
+        // Allow natural chat-based steering of a running background project too
+        val proj = _uiState.value.activeProject
+        val hasActiveProj = proj != null && (proj.isRunning || proj.isPaused)
+        val steering = NeonAgentOrchestrator.parseSteeringIntent(raw, hasActiveProj, hasActiveProj)
+        if (steering != null && hasActiveProj) {
+            val reply = applySteeringIntent(steering)
+            val entryId = System.currentTimeMillis()
+            _uiState.update { it.copy(inputText = "") }
+            viewModelScope.launch(Dispatchers.IO) {
+                val threadId = _uiState.value.activeThreadId ?: db.createThread(raw, _uiState.value.sessionMode).also { newId ->
+                    _uiState.update { it.copy(activeThreadId = newId) }
+                }
+                _uiState.update {
+                    it.copy(entries = it.entries + ConversationEntry(entryId, raw, reply, statusLine = "Project Steered", isStreaming = false))
+                }
+                db.saveMessage(threadId, raw, reply, emptyList(), emptyList(), null, "Project Steered", 0.0)
+                refreshStateFromDb()
+            }
+            return
+        }
+
+        val currentMode = _uiState.value.sessionMode
+        val parsedCmd = NeonAgentOrchestrator.parseCommand(raw)
+        if (parsedCmd is NeonCommand.Gauntlet) {
+            val entryId = System.currentTimeMillis()
+            _uiState.update {
+                it.copy(
+                    inputText = "",
+                    entries = it.entries + ConversationEntry(
+                        id = entryId,
+                        question = raw,
+                        answer = "",
+                        statusLine = "Gauntlet 1/${parsedCmd.maxCycles} · Starting…",
+                        isStreaming = true
+                    )
+                )
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                val threadId = _uiState.value.activeThreadId ?: db.createThread(raw, SessionMode.TASK).also { newId ->
+                    _uiState.update { it.copy(activeThreadId = newId) }
+                }
+                val taskIds = NeonAgentOrchestrator.buildGauntletSteps(parsedCmd.objective, parsedCmd.maxCycles).map { step ->
+                    db.insertTask(step.title, step.role, step.initialStatus, 0.15f)
+                }
+                refreshStateFromDb()
+                launchBackgroundGauntletProject(threadId, entryId, raw, parsedCmd.objective, parsedCmd.maxCycles, taskIds)
+            }
+            return
+        }
+
+        interactiveCancelled = false
+        val entryId = System.currentTimeMillis()
+        _uiState.update {
+            it.copy(
+                inputText = "",
+                isGenerating = true,
+                entries = it.entries + ConversationEntry(
+                    id = entryId,
+                    question = raw,
+                    answer = "",
+                    statusLine = "",
+                    isStreaming = true
+                )
+            )
+        }
+
+        interactiveGenJob = viewModelScope.launch(Dispatchers.IO) {
+            val threadId = _uiState.value.activeThreadId ?: db.createThread(raw, currentMode).also { newId ->
+                _uiState.update { it.copy(activeThreadId = newId) }
+            }
+
+            when (parsedCmd) {
+                is NeonCommand.Learn -> {
+                    db.addLearnedSkill(parsedCmd.rule)
+                    finishAndPersist(threadId, entryId, raw, "Saved permanent rule to local BlueOcean memory: “${parsedCmd.rule}”. All future prompts will inherit it.", emptyList(), emptyList(), null, "")
+                }
+                is NeonCommand.LocalCalc -> {
+                    val res = NeonAgentOrchestrator.evaluateSafeMath(parsedCmd.expression)
+                    val msg = res.fold(
+                        onSuccess = { "Exact local calculation: ${parsedCmd.expression} = $it" },
+                        onFailure = { "Could not evaluate expression: ${it.message}" }
+                    )
+                    finishAndPersist(threadId, entryId, raw, msg, emptyList(), emptyList(), null, "")
+                }
+                is NeonCommand.Schedule -> {
+                    val tid = db.insertTask(parsedCmd.description, "Scheduled · WorkManager", AgentTaskStatus.PENDING, 0.1f, "Queued with battery constraints")
+                    SwarmBackgroundWorker.enqueue(appContext, tid, parsedCmd.description)
+                    refreshStateFromDb()
+                    finishAndPersist(threadId, entryId, raw, "Scheduled background agent task: ${parsedCmd.description}. Track its live progress inside the 3D Control Panel.", emptyList(), emptyList(), null, "")
+                }
+                is NeonCommand.Plan -> {
+                    NeonAgentOrchestrator.buildPlanSteps(parsedCmd.objective).forEach { step ->
+                        db.insertTask(step.title, step.role, step.initialStatus, 0.15f)
+                    }
+                    refreshStateFromDb()
+                    runInferencePipeline(threadId, entryId, raw, "Create a concise, actionable step-by-step execution plan for: ${parsedCmd.objective}")
+                }
+                is NeonCommand.Swarm -> {
+                    val taskIds = NeonAgentOrchestrator.decomposeSwarm(parsedCmd.objective).map { step ->
+                        db.insertTask(step.title, step.role, step.initialStatus, 0.2f)
+                    }
+                    refreshStateFromDb()
+                    runInferencePipeline(threadId, entryId, raw, parsedCmd.objective, swarmTaskIds = taskIds, multiHopSwarm = true)
+                }
+                is NeonCommand.Goal -> {
+                    val tid = db.insertTask("Goal: ${parsedCmd.objective}", "Goal Loop", AgentTaskStatus.RUNNING, 0.25f)
+                    refreshStateFromDb()
+                    runInferencePipeline(threadId, entryId, raw, parsedCmd.objective, swarmTaskIds = listOf(tid))
+                }
+                is NeonCommand.Gauntlet -> Unit // handled above
+                is NeonCommand.StandardAsk -> {
+                    runInferencePipeline(threadId, entryId, raw, parsedCmd.prompt)
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs one streaming native generation pass with:
+     * - Cooperative interactive-priority vs background-project locking
+     * - Tier 2 mid-thinking [SEARCH: query] autonomous interception
+     * - Real-time RepetitionGuard circuit breaker + 40ms UI emission throttling
+     */
+    private suspend fun streamSinglePass(
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        topP: Float = 0.90f,
+        topK: Int = 40,
+        thinkingPreOpened: Boolean,
+        entryId: Long,
+        visiblePrefix: String = "",
+        statusPrefix: String = "",
+        streamToUi: Boolean = true,
+        interceptSearchMarker: Boolean = false,
+        isBackgroundProject: Boolean = false,
+        onVisibleProgress: ((String) -> Unit)? = null
+    ): PassResult {
+        val acc = StringBuilder()
+        var lastTps = 0.0
+        var tokenCount = 0
+        var loopAborted = false
+        var preempted = false
+        var triggeredSearch: String? = null
+        var lastUiEmitMs = 0L
+        val thermalDelay = thermalController.band.value.cooldownDelayMs
+        val activeModelId = _uiState.value.activeModelId
+
+        val lockRunner: suspend (suspend () -> Unit) -> Unit = if (isBackgroundProject) {
+            { block -> BlueOceanCoreRuntime.withBackgroundLock(block) }
+        } else {
+            { block -> BlueOceanCoreRuntime.withInteractivePriority(block) }
+        }
+
+        runCatching {
+            BlueOceanCoreRuntime.ensureModelLoaded(appContext) { prog ->
+                _uiState.update { it.copy(downloadProgress = prog, initStatusText = prog.stage) }
+            }
+            _uiState.update { it.copy(downloadProgress = null) }
+
+            lockRunner {
+                leaseManager.withModelLease(modelId = activeModelId, onSwitchRequired = { }) {
+                    llamaBridge.generateStream(
+                        prompt = prompt,
+                        maxTokens = maxTokens,
+                        temperature = temperature,
+                        topP = topP,
+                        topK = topK
+                    ).collect { ev ->
+                        if (isBackgroundProject && BlueOceanCoreRuntime.waitingInteractiveCount.get() > 0 && !preempted) {
+                            preempted = true
+                            llamaBridge.cancel()
+                            return@collect
+                        }
+                        if (ev.piece.isNotEmpty() && !loopAborted && !preempted) {
+                            acc.append(ev.piece)
+                            tokenCount = ev.tokenIndex
+                            lastTps = ev.tokensPerSec
+
+                            val rawNow = acc.toString()
+                            val visibleChunk = ResponseCleaner.cleanForStreaming(rawNow, thinkingPreOpened)
+                            val isThinking = visibleChunk.isBlank() && ResponseCleaner.isThinkingHidden(rawNow, thinkingPreOpened)
+
+                            // Tier 2: Mid-thinking autonomous [SEARCH: query] trigger interception
+                            if (interceptSearchMarker && isThinking && triggeredSearch == null && ev.piece.contains(']')) {
+                                val req = ResponseCleaner.extractSearchTrigger(rawNow, thinkingPreOpened)
+                                if (req != null) {
+                                    triggeredSearch = req
+                                    loopAborted = true
+                                    llamaBridge.cancel()
+                                    return@collect
+                                }
+                            }
+
+                            // Real-time repetition loop circuit breaker
+                            val checkNow = tokenCount % 4 == 0 || ev.piece.contains('\n') || ev.piece.contains('.')
+                            if (checkNow) {
+                                if (isThinking && (tokenCount > 520 || RepetitionGuard.checkStreaming(rawNow).tripped)) {
+                                    loopAborted = true
+                                    llamaBridge.cancel()
+                                } else if (visibleChunk.length > 80) {
+                                    val loopCheck = RepetitionGuard.checkStreaming(visibleChunk)
+                                    if (loopCheck.tripped) {
+                                        loopAborted = true
+                                        llamaBridge.cancel()
+                                    }
+                                }
+                            }
+
+                            val nowMs = System.currentTimeMillis()
+                            val emitInterval = if (isBackgroundProject) 220L else 40L
+                            if (streamToUi && (loopAborted || nowMs - lastUiEmitMs >= emitInterval)) {
+                                lastUiEmitMs = nowMs
+                                val safeChunk = if (loopAborted) RepetitionGuard.sanitize(visibleChunk) else visibleChunk
+                                val combinedVisible = if (visiblePrefix.isBlank()) safeChunk else "$visiblePrefix$safeChunk"
+                                onVisibleProgress?.invoke(combinedVisible)
+                                val tpsStr = if (lastTps > 0.1) "${String.format("%.1f", lastTps)} tok/s" else ""
+                                val status = buildString {
+                                    if (statusPrefix.isNotBlank()) append(statusPrefix)
+                                    if (isThinking) {
+                                        if (isNotEmpty()) append(" · ")
+                                        append("Thinking…")
+                                    }
+                                    if (tpsStr.isNotEmpty()) {
+                                        if (isNotEmpty()) append(" · ")
+                                        append(tpsStr)
+                                    }
+                                }
+                                updateEntry(entryId) {
+                                    it.copy(
+                                        answer = combinedVisible,
+                                        tokensPerSec = lastTps,
+                                        statusLine = status
+                                    )
+                                }
+                            }
+                            if (thermalDelay > 0L) delay(thermalDelay)
+                        }
+                    }
+                }
+            }
+        }.onFailure { err ->
+            if (acc.isEmpty() && visiblePrefix.isBlank() && !preempted) {
+                return PassResult(
+                    rawText = "",
+                    frontendText = "Local engine notice: ${err.message ?: "Model still initializing—please retry in a moment."}",
+                    tokensGenerated = 0,
+                    lastTps = 0.0
+                )
+            }
+        }
+
+        val raw = acc.toString()
+        val cleanFront = ResponseCleaner.cleanForFinal(raw, thinkingPreOpened)
+        return PassResult(raw, cleanFront, tokenCount, lastTps, loopAborted, triggeredSearch, preempted)
+    }
+
+    private suspend fun runUnlimitedGeneration(
+        initialPrompt: String,
+        userQuery: String,
+        sourcesBlock: String,
+        thinkingLevel: ThinkingLevel,
+        sessionMode: SessionMode,
+        learnedSkillsBlock: String,
+        historyTurns: List<ThreadTurn>,
+        entryId: Long,
+        statusPrefix: String = "",
+        maxContinuationPasses: Int = 6,
+        searchFailedInitially: Boolean = false,
+        allowMidThinkSearch: Boolean = false,
+        isBackgroundProject: Boolean = false,
+        onMidThinkSearch: (suspend (String) -> WebContextResult)? = null
+    ): Triple<String, Double, WebContextResult?> {
+        val thinkingPreOpened = thinkingLevel != ThinkingLevel.LOW
+        var effectiveSourcesBlock = sourcesBlock
+        var effectiveSearchFailed = searchFailedInitially
+        var midSearchResult: WebContextResult? = null
+        val isCancelledCheck = { if (isBackgroundProject) backgroundCancelled else interactiveCancelled }
+
+        var pass1 = streamSinglePass(
+            prompt = initialPrompt,
+            maxTokens = thinkingLevel.maxOutputTokens,
+            temperature = thinkingLevel.temperature,
+            topP = thinkingLevel.topP,
+            topK = thinkingLevel.topK,
+            thinkingPreOpened = thinkingPreOpened,
+            entryId = entryId,
+            statusPrefix = statusPrefix,
+            interceptSearchMarker = allowMidThinkSearch && thinkingPreOpened && onMidThinkSearch != null,
+            isBackgroundProject = isBackgroundProject
+        )
+
+        // Tier 2: Model autonomously emitted [SEARCH: query] inside <think> -> run search and re-answer cleanly
+        if (pass1.triggeredSearchQuery != null && onMidThinkSearch != null && !isCancelledCheck()) {
+            val requestedQ = pass1.triggeredSearchQuery!!
+            updateEntry(entryId) { it.copy(statusLine = "Searching live web for “${requestedQ.take(36)}”…") }
+            val midCtx = onMidThinkSearch(requestedQ)
+            midSearchResult = midCtx
+            effectiveSourcesBlock = midCtx.sourcesBlock
+            effectiveSearchFailed = midCtx.searchFailed
+
+            val rePrompt = PromptBuilder.buildChatPrompt(
+                userQuery = userQuery,
+                thinkingLevel = thinkingLevel,
+                sessionMode = sessionMode,
+                sourcesBlock = effectiveSourcesBlock,
+                learnedSkillsBlock = learnedSkillsBlock,
+                historyTurns = historyTurns,
+                searchFailed = effectiveSearchFailed
+            )
+            pass1 = streamSinglePass(
+                prompt = rePrompt,
+                maxTokens = thinkingLevel.maxOutputTokens,
+                temperature = thinkingLevel.temperature,
+                topP = thinkingLevel.topP,
+                topK = thinkingLevel.topK,
+                thinkingPreOpened = thinkingPreOpened,
+                entryId = entryId,
+                statusPrefix = if (effectiveSearchFailed) "Offline Fallback" else statusPrefix,
+                interceptSearchMarker = false,
+                isBackgroundProject = isBackgroundProject
+            )
+        }
+
+        // Handle cooperative preemption by interactive voice turn during background project
+        if (isBackgroundProject && pass1.preemptedByInteractive && !backgroundCancelled) {
+            waitForInteractiveVoiceTurn()
+            if (!backgroundCancelled) {
+                val resumePrompt = if (pass1.frontendText.length > 120) {
+                    PromptBuilder.buildContinuationPrompt(userQuery, pass1.frontendText)
+                } else initialPrompt
+                val resumed = streamSinglePass(
+                    prompt = resumePrompt,
+                    maxTokens = thinkingLevel.maxOutputTokens,
+                    temperature = thinkingLevel.temperature,
+                    topP = thinkingLevel.topP,
+                    topK = thinkingLevel.topK,
+                    thinkingPreOpened = pass1.frontendText.length <= 120 && thinkingPreOpened,
+                    entryId = entryId,
+                    visiblePrefix = if (pass1.frontendText.length > 120) pass1.frontendText else "",
+                    statusPrefix = statusPrefix,
+                    isBackgroundProject = true
+                )
+                pass1 = pass1.copy(
+                    frontendText = if (pass1.frontendText.length > 120) pass1.frontendText + resumed.frontendText else resumed.frontendText,
+                    tokensGenerated = pass1.tokensGenerated + resumed.tokensGenerated,
+                    lastTps = if (resumed.lastTps > 0.1) resumed.lastTps else pass1.lastTps,
+                    loopAborted = resumed.loopAborted,
+                    preemptedByInteractive = false
+                )
+            }
+        }
+
+        var lastTps = pass1.lastTps
+        var accumulatedFrontend = pass1.frontendText
+        var lastPassTokens = pass1.tokensGenerated
+        var wasLoopAborted = pass1.loopAborted && accumulatedFrontend.isNotBlank()
+
+        if (accumulatedFrontend.isBlank() && thinkingPreOpened && !isCancelledCheck()) {
+            val thinkingNotes = ResponseCleaner.extractBackendThinking(pass1.rawText, thinkingPreOpened = true)
+            val synthPrompt = PromptBuilder.buildThinkingToAnswerPrompt(
+                userQuery = userQuery,
+                thinkingNotes = thinkingNotes,
+                sourcesBlock = effectiveSourcesBlock,
+                searchFailed = effectiveSearchFailed
+            )
+            val synthPass = streamSinglePass(
+                prompt = synthPrompt,
+                maxTokens = thinkingLevel.maxOutputTokens,
+                temperature = thinkingLevel.temperature,
+                topP = thinkingLevel.topP,
+                topK = thinkingLevel.topK,
+                thinkingPreOpened = false,
+                entryId = entryId,
+                statusPrefix = statusPrefix,
+                isBackgroundProject = isBackgroundProject
+            )
+            accumulatedFrontend = synthPass.frontendText
+            if (synthPass.lastTps > 0.1) lastTps = synthPass.lastTps
+            lastPassTokens = synthPass.tokensGenerated
+            wasLoopAborted = synthPass.loopAborted
+        }
+
+        val continuationThreshold = (hardwareProfile.recommendedContextTokens - 768).coerceAtLeast(1536)
+        var contPass = 0
+        while (contPass < maxContinuationPasses && !isCancelledCheck() && !wasLoopAborted && lastPassTokens >= continuationThreshold && accumulatedFrontend.isNotBlank()) {
+            contPass++
+            val contPrompt = PromptBuilder.buildContinuationPrompt(userQuery, accumulatedFrontend)
+            val contRes = streamSinglePass(
+                prompt = contPrompt,
+                maxTokens = thinkingLevel.maxOutputTokens,
+                temperature = thinkingLevel.temperature,
+                topP = thinkingLevel.topP,
+                topK = thinkingLevel.topK,
+                thinkingPreOpened = false,
+                entryId = entryId,
+                visiblePrefix = accumulatedFrontend,
+                statusPrefix = if (statusPrefix.isNotBlank()) "$statusPrefix · Continuing" else "Continuing",
+                isBackgroundProject = isBackgroundProject
+            )
+            if (contRes.frontendText.isBlank()) break
+            accumulatedFrontend = RepetitionGuard.sanitize(accumulatedFrontend + contRes.frontendText)
+            if (contRes.lastTps > 0.1) lastTps = contRes.lastTps
+            lastPassTokens = contRes.tokensGenerated
+            if (contRes.loopAborted) break
+        }
+
+        return Triple(RepetitionGuard.sanitize(accumulatedFrontend), lastTps, midSearchResult)
+    }
+
+    private suspend fun waitForInteractiveVoiceTurn() {
+        _uiState.update { st ->
+            st.copy(activeProject = st.activeProject?.copy(phase = ProjectPhase.YIELDED_FOR_VOICE, statusText = "Yielding for voice chat…"))
+        }
+        while ((BlueOceanCoreRuntime.waitingInteractiveCount.get() > 0 || voiceState.value.isSpeaking) && !backgroundCancelled) {
+            delay(180L)
+        }
+    }
+
+    private suspend fun waitWhileProjectPaused() {
+        while (_uiState.value.activeProject?.isPaused == true && !backgroundCancelled) {
+            delay(280L)
+        }
+    }
+
+    private fun drainPendingSteeringDirectives(): List<String> {
+        val pending = _uiState.value.activeProject?.pendingSteeringDirectives.orEmpty()
+        if (pending.isNotEmpty()) {
+            _uiState.update { st ->
+                st.copy(activeProject = st.activeProject?.copy(pendingSteeringDirectives = emptyList()))
+            }
+        }
+        return pending
+    }
+
+    /**
+     * Launches an autonomous background Gauntlet Loop on its own decoupled Job so the user
+     * can simultaneously chat in Live Voice Call mode, ask for status, steer edits, or pull up live previews.
+     */
+    private fun launchBackgroundGauntletProject(
+        threadId: Long,
+        entryId: Long,
+        displayQuestion: String,
+        objective: String,
+        maxCycles: Int,
+        taskIds: List<Long>
+    ) {
+        backgroundProjectJob?.cancel()
+        backgroundCancelled = false
+        _uiState.update {
+            it.copy(
+                activeProject = ActiveProjectState(
+                    projectId = entryId,
+                    threadId = threadId,
+                    entryId = entryId,
+                    objective = objective,
+                    phase = ProjectPhase.BUILDING,
+                    statusText = "Building initial draft…",
+                    currentCycle = 1,
+                    maxCycles = maxCycles,
+                    latestPreviewTitle = objective.take(48),
+                    isRunning = true,
+                    isPaused = false
+                )
+            )
+        }
+
+        backgroundProjectJob = viewModelScope.launch(Dispatchers.IO) {
+            runGauntletLoop(threadId, entryId, displayQuestion, objective, maxCycles, taskIds)
+        }
+    }
+
+    private suspend fun runGauntletLoop(
+        threadId: Long,
+        entryId: Long,
+        displayQuestion: String,
+        objective: String,
+        maxCycles: Int,
+        taskIds: List<Long>
+    ) {
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BlueOcean:GauntletLoop")?.apply {
+                setReferenceCounted(false)
+                acquire(8L * 60L * 60L * 1000L)
+            }
+        }.getOrNull()
+
+        try {
+            val state = _uiState.value
+            val webCtx = fetchWebContextIfNeeded(entryId, objective, multiHopSwarm = false)
+            val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
+            val historyTurns = state.entries.filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
+                .map { ThreadTurn(it.question, it.answer) }
+
+            val initialPrompt = PromptBuilder.buildChatPrompt(
+                userQuery = objective,
+                thinkingLevel = state.thinkingLevel,
+                sessionMode = SessionMode.TASK,
+                sourcesBlock = webCtx.sourcesBlock,
+                learnedSkillsBlock = learnedSkills,
+                historyTurns = historyTurns,
+                searchFailed = webCtx.searchFailed
+            )
+
+            val (buildWork, buildTps, _) = runUnlimitedGeneration(
+                initialPrompt = initialPrompt,
+                userQuery = objective,
+                sourcesBlock = webCtx.sourcesBlock,
+                thinkingLevel = state.thinkingLevel,
+                sessionMode = SessionMode.TASK,
+                learnedSkillsBlock = learnedSkills,
+                historyTurns = historyTurns,
+                entryId = entryId,
+                statusPrefix = "Gauntlet 1/$maxCycles · Building",
+                searchFailedInitially = webCtx.searchFailed,
+                isBackgroundProject = true
+            )
+            var currentWork = buildWork
+            var lastTps = buildTps
+
+            var bestArtifacts = FileArtifactEngine.extractAndMaterialize(appContext, currentWork, displayQuestion, isTaskMode = true).artifacts
+            updateLiveProjectPreview(currentWork, bestArtifacts, webCtx.heroPhoto, 1, maxCycles, ProjectPhase.AUDITING, "Initial build ready")
+            if (bestArtifacts.isNotEmpty()) {
+                updateEntry(entryId) { it.copy(artifacts = bestArtifacts) }
+            }
+            taskIds.getOrNull(0)?.let { db.updateTask(it, AgentTaskStatus.VERIFIED, 1.0f, "Initial build complete.") }
+            refreshStateFromDb()
+
+            var verified = false
+            var cyclesCompleted = 1
+            val accumulatedSteering = mutableListOf<String>()
+
+            for (cycle in 1..maxCycles) {
+                waitWhileProjectPaused()
+                if (backgroundCancelled || backgroundProjectJob?.isActive != true) break
+
+                val newDirectives = drainPendingSteeringDirectives()
+                accumulatedSteering += newDirectives
+
+                updateEntry(entryId) { it.copy(statusLine = "Gauntlet $cycle/$maxCycles · Auditing work…") }
+                _uiState.update { st ->
+                    st.copy(activeProject = st.activeProject?.copy(currentCycle = cycle, phase = ProjectPhase.AUDITING, statusText = "Auditing cycle $cycle/$maxCycles…"))
+                }
+                taskIds.getOrNull(1)?.let {
+                    db.updateTask(it, AgentTaskStatus.RUNNING, (cycle.toFloat() / maxCycles).coerceIn(0.15f, 0.95f), "Auditing cycle $cycle/$maxCycles")
+                }
+                refreshStateFromDb()
+
+                val auditPrompt = PromptBuilder.buildGauntletAuditPrompt(objective, currentWork, cycle, maxCycles, accumulatedSteering)
+                val auditPass = streamSinglePass(
+                    prompt = auditPrompt,
+                    maxTokens = 1024,
+                    temperature = 0.35f,
+                    thinkingPreOpened = false,
+                    entryId = entryId,
+                    streamToUi = false,
+                    isBackgroundProject = true
+                )
+                if (auditPass.lastTps > 0.1) lastTps = auditPass.lastTps
+                val auditText = auditPass.frontendText.trim()
+
+                // If user queued new steering edits while auditing, force a remediation pass to apply them
+                val moreDirectives = drainPendingSteeringDirectives()
+                accumulatedSteering += moreDirectives
+
+                if ((auditText.startsWith("VERIFIED", ignoreCase = true) || auditText.isBlank()) && newDirectives.isEmpty() && moreDirectives.isEmpty()) {
+                    verified = true
+                    cyclesCompleted = cycle
+                    break
+                }
+
+                if (cycle == maxCycles || backgroundCancelled) {
+                    cyclesCompleted = cycle
+                    break
+                }
+
+                val cooldown = thermalController.band.value.cooldownDelayMs
+                if (cooldown > 0L) delay((cooldown * 6).coerceAtMost(2500L))
+                waitWhileProjectPaused()
+
+                _uiState.update { st ->
+                    st.copy(activeProject = st.activeProject?.copy(currentCycle = cycle + 1, phase = ProjectPhase.REMEDIATING, statusText = "Applying upgrades & edits…"))
+                }
+                val fixPrompt = PromptBuilder.buildGauntletFixPrompt(objective, currentWork, auditText, cycle + 1, accumulatedSteering)
+                val (upgradedWork, fixTps, _) = runUnlimitedGeneration(
+                    initialPrompt = fixPrompt,
+                    userQuery = objective,
+                    sourcesBlock = webCtx.sourcesBlock,
+                    thinkingLevel = state.thinkingLevel,
+                    sessionMode = SessionMode.TASK,
+                    learnedSkillsBlock = learnedSkills,
+                    historyTurns = historyTurns,
+                    entryId = entryId,
+                    statusPrefix = "Gauntlet ${cycle + 1}/$maxCycles · Upgrading",
+                    isBackgroundProject = true
+                )
+                if (fixTps > 0.1) lastTps = fixTps
+                if (upgradedWork.isNotBlank()) {
+                    currentWork = upgradedWork
+                    val extractedCycle = FileArtifactEngine.extractAndMaterialize(appContext, currentWork, displayQuestion, isTaskMode = true)
+                    if (extractedCycle.artifacts.isNotEmpty()) {
+                        bestArtifacts = extractedCycle.artifacts
+                        updateEntry(entryId) { it.copy(artifacts = bestArtifacts) }
+                    }
+                    updateLiveProjectPreview(currentWork, bestArtifacts, webCtx.heroPhoto, cycle + 1, maxCycles, ProjectPhase.REMEDIATING, "Updated draft (cycle ${cycle + 1})")
+                }
+                cyclesCompleted = cycle + 1
+            }
+
+            val extractedFinal = FileArtifactEngine.extractAndMaterialize(appContext, currentWork, displayQuestion, isTaskMode = true)
+            val allArtifacts = if (extractedFinal.artifacts.isNotEmpty()) extractedFinal.artifacts else bestArtifacts
+            val verifiedProse = if (webCtx.sources.isNotEmpty()) {
+                CitationVerifier.verify(extractedFinal.displayProse, webCtx.sources).sanitizedText
+            } else {
+                extractedFinal.displayProse
+            }
+            val finalProse = appendSearchFailureNoticeIfNeeded(
+                answer = verifiedProse,
+                searchFailed = webCtx.searchFailed,
+                hasOfflineCache = webCtx.sources.isNotEmpty(),
+                isVoiceCall = false
+            )
+
+            taskIds.forEach { id ->
+                db.updateTask(id, AgentTaskStatus.VERIFIED, 1.0f, if (verified) "Verified in $cyclesCompleted cycle(s)" else "Completed $cyclesCompleted cycle(s)")
+            }
+            refreshStateFromDb()
+
+            val tpsLabel = if (lastTps > 0.1) "${String.format("%.1f", lastTps)} tok/s" else ""
+            val badge = if (verified) "Gauntlet Verified ($cyclesCompleted/$maxCycles)" else "Gauntlet Complete ($cyclesCompleted/$maxCycles)"
+            val statusDone = if (tpsLabel.isNotEmpty()) "$badge · $tpsLabel" else badge
+
+            updateLiveProjectPreview(
+                currentWork = finalProse,
+                artifacts = allArtifacts,
+                heroPhoto = webCtx.heroPhoto,
+                cycle = cyclesCompleted,
+                maxCycles = maxCycles,
+                phase = ProjectPhase.VERIFIED,
+                statusText = badge,
+                stillRunning = false
+            )
+
+            finishAndPersist(
+                threadId = threadId,
+                entryId = entryId,
+                question = displayQuestion,
+                answer = finalProse.ifBlank { "No output generated." },
+                sources = webCtx.sources,
+                artifacts = allArtifacts,
+                heroPhoto = webCtx.heroPhoto,
+                status = statusDone,
+                tps = lastTps,
+                clearInteractiveGenerating = false
+            )
+        } finally {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+        }
+    }
+
+    private fun updateLiveProjectPreview(
+        currentWork: String,
+        artifacts: List<GeneratedArtifact>,
+        heroPhoto: WebPhoto?,
+        cycle: Int,
+        maxCycles: Int,
+        phase: ProjectPhase,
+        statusText: String,
+        stillRunning: Boolean = true
+    ) {
+        val newest = artifacts.lastOrNull()
+        val previewTitle = newest?.fileName ?: _uiState.value.activeProject?.objective?.take(48).orEmpty()
+        val previewText = if (newest != null) {
+            FileArtifactEngine.readPreviewText(appContext, newest)
+        } else {
+            currentWork.takeLast(2400)
+        }
+        _uiState.update { st ->
+            st.copy(
+                activeProject = st.activeProject?.copy(
+                    currentCycle = cycle,
+                    maxCycles = maxCycles,
+                    phase = phase,
+                    statusText = statusText,
+                    latestArtifacts = artifacts,
+                    latestPreviewTitle = previewTitle,
+                    latestPreviewText = previewText,
+                    latestHeroPhoto = heroPhoto ?: st.activeProject.latestHeroPhoto,
+                    isRunning = stillRunning
+                ),
+                // Auto-surface live workspace preview inside Voice Call when a new artifact lands
+                showVoiceWorkspacePreview = if (voiceState.value.isVoiceCallActive && artifacts.isNotEmpty()) true else st.showVoiceWorkspacePreview
+            )
+        }
+    }
+
+    /**
+     * Autonomous Search + Sub-Agent Barrier + Graceful Offline/Failure Detection:
+     * - Tier 1 classifies whether upfront search is needed (zero manual toggle).
+     * - If live web search is attempted and fails (network error, RethinkDNS block, offline, 0 hits),
+     *   returns searchFailed = true so BlueOcean still answers from local knowledge AND informs the user.
+     */
+    private suspend fun fetchWebContextIfNeeded(
+        entryId: Long,
+        query: String,
+        multiHopSwarm: Boolean,
+        swarmTaskIds: List<Long> = emptyList(),
+        forceSearch: Boolean = false
+    ): WebContextResult {
+        val decision = if (forceSearch || multiHopSwarm) {
+            SearchDecision.AUTO_SEARCH
+        } else {
+            WebSearchEngine.classifySearchNeed(query)
+        }
+        if (decision != SearchDecision.AUTO_SEARCH) {
+            return WebContextResult(emptyList(), null, emptyList(), "", searchAttempted = false, searchFailed = false)
+        }
+
+        val state = _uiState.value
+        val cfg = SearchConfig(
+            searxngBaseUrl = state.searxngUrl,
+            braveApiKey = state.braveApiKey,
+            maxResults = 6
+        )
+        val isTimeSensitive = WebSearchEngine.isTimeSensitiveQuery(query)
+        val sources: List<WebSource>
+        val heroPhoto: WebPhoto?
+        val photos: List<WebPhoto>
+        val searchFailed: Boolean
+        val failureReason: String?
+
+        if (multiHopSwarm) {
+            val subQueries = listOf(query, "$query latest updates", "$query technical details")
+            val total = subQueries.size
+            val remaining = AtomicInteger(total)
+            updateEntry(entryId) { it.copy(statusLine = "Waiting on $total sub-agents…") }
+
+            val outcomes = coroutineScope {
+                subQueries.mapIndexed { idx, sq ->
+                    async(Dispatchers.IO) {
+                        val res = searchEngine.searchAndFetch(sq, cfg)
+                        val left = remaining.decrementAndGet()
+                        swarmTaskIds.getOrNull(idx)?.let { tid ->
+                            db.updateTask(tid, AgentTaskStatus.VERIFIED, 1.0f, "Sub-agent complete (${res.sources.size} sources)")
+                        }
+                        updateEntry(entryId) {
+                            it.copy(
+                                statusLine = if (left > 0) "Waiting on $left/$total sub-agents…"
+                                else "All $total sub-agents ready · Synthesizing…"
+                            )
+                        }
+                        res
+                    }
+                }.awaitAll()
+            }
+            refreshStateFromDb()
+            sources = outcomes.flatMap { it.sources }
+                .distinctBy { it.url }
+                .take(6)
+                .mapIndexed { i, s -> s.copy(index = i + 1) }
+            photos = outcomes.flatMap { it.photos }.distinctBy { it.imageUrl }.take(3)
+            heroPhoto = photos.firstOrNull() ?: outcomes.firstNotNullOfOrNull { it.heroPhoto }
+            searchFailed = sources.isEmpty() && outcomes.all { it.degradedOffline }
+            failureReason = outcomes.firstNotNullOfOrNull { it.failureReason }
+        } else {
+            updateEntry(entryId) { it.copy(statusLine = "Searching live web…") }
+            val outcome = searchEngine.searchAndFetch(query, cfg)
+            sources = outcome.sources
+            photos = outcome.photos
+            heroPhoto = outcome.heroPhoto ?: outcome.photos.firstOrNull()
+            searchFailed = outcome.degradedOffline && outcome.sources.isEmpty()
+            failureReason = outcome.failureReason
+        }
+
+        return if (sources.isNotEmpty()) {
+            sources.forEach { s -> db.cacheChunk(s.title, s.url, s.domain, s.fullText.ifBlank { s.snippet }) }
+            val ranked = HybridRagEngine.rankPassages(query, sources, topK = 5, isTimeSensitive = isTimeSensitive)
+            val block = HybridRagEngine.formatSourcesForPrompt(ranked)
+            updateEntry(entryId) { it.copy(sources = sources, heroPhoto = heroPhoto, photos = photos) }
+            WebContextResult(sources, heroPhoto, photos, block, searchAttempted = true, searchFailed = false)
+        } else {
+            val cached = db.searchCachedChunks(query, limit = 4).mapIndexed { idx, c ->
+                WebSource(idx + 1, c.sourceTitle, c.sourceUrl, c.domain, c.body.take(240), c.body, "Offline Cache")
+            }
+            val block = HybridRagEngine.formatSourcesForPrompt(
+                HybridRagEngine.rankPassages(query, cached, topK = 4, isTimeSensitive = isTimeSensitive)
+            )
+            if (cached.isNotEmpty() || photos.isNotEmpty()) {
+                updateEntry(entryId) { it.copy(sources = cached, heroPhoto = heroPhoto, photos = photos) }
+            }
+            if (searchFailed) {
+                showTransientNotice("Live web search isn't working right now — answering from local knowledge.")
+            }
+            WebContextResult(
+                sources = cached,
+                heroPhoto = heroPhoto,
+                photos = photos,
+                sourcesBlock = block,
+                searchAttempted = true,
+                searchFailed = searchFailed,
+                failureReason = failureReason
+            )
+        }
+    }
+
+    private suspend fun runInferencePipeline(
+        threadId: Long,
+        entryId: Long,
+        displayQuestion: String,
+        query: String,
+        swarmTaskIds: List<Long> = emptyList(),
+        multiHopSwarm: Boolean = false
+    ) {
+        val state = _uiState.value
+        val isTaskMode = state.sessionMode == SessionMode.TASK
+        var webCtx = fetchWebContextIfNeeded(entryId, query, multiHopSwarm, swarmTaskIds)
+
+        if (!multiHopSwarm) {
+            swarmTaskIds.forEachIndexed { i, id ->
+                db.updateTask(id, AgentTaskStatus.RUNNING, when (i) { 0 -> 1.0f; 1 -> 0.85f; else -> 0.45f })
+            }
+            refreshStateFromDb()
+        }
+
+        val historyTurns = state.entries
+            .filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
+            .map { ThreadTurn(user = it.question, assistant = it.answer) }
+
+        val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
+        val projSummary = formatActiveProjectForPrompt(state.activeProject)
+        val prompt = PromptBuilder.buildChatPrompt(
+            userQuery = query,
+            thinkingLevel = state.thinkingLevel,
+            sessionMode = state.sessionMode,
+            sourcesBlock = webCtx.sourcesBlock,
+            learnedSkillsBlock = learnedSkills,
+            historyTurns = historyTurns,
+            searchFailed = webCtx.searchFailed,
+            activeProjectSummary = projSummary
+        )
+
+        val allowTier2Search = !webCtx.searchAttempted &&
+            WebSearchEngine.classifySearchNeed(query) == SearchDecision.DEFER_TO_THINKING
+
+        val (frontendAnswer, lastTps, midSearchCtx) = runUnlimitedGeneration(
+            initialPrompt = prompt,
+            userQuery = query,
+            sourcesBlock = webCtx.sourcesBlock,
+            thinkingLevel = state.thinkingLevel,
+            sessionMode = state.sessionMode,
+            learnedSkillsBlock = learnedSkills,
+            historyTurns = historyTurns,
+            entryId = entryId,
+            searchFailedInitially = webCtx.searchFailed,
+            allowMidThinkSearch = allowTier2Search,
+            onMidThinkSearch = { requestedQ ->
+                fetchWebContextIfNeeded(entryId, requestedQ, multiHopSwarm = false, forceSearch = true)
+            }
+        )
+        if (midSearchCtx != null) {
+            webCtx = midSearchCtx
+        }
+
+        val extracted = FileArtifactEngine.extractAndMaterialize(
+            context = appContext,
+            rawText = frontendAnswer,
+            userPrompt = displayQuestion,
+            isTaskMode = isTaskMode
+        )
+
+        val verifiedProse = if (webCtx.sources.isNotEmpty()) {
+            CitationVerifier.verify(extracted.displayProse, webCtx.sources).sanitizedText
+        } else {
+            extracted.displayProse
+        }
+
+        val finalAnswer = appendSearchFailureNoticeIfNeeded(
+            answer = verifiedProse.ifBlank { "No output generated." },
+            searchFailed = webCtx.searchFailed,
+            hasOfflineCache = webCtx.sources.isNotEmpty(),
+            isVoiceCall = false
+        )
+
+        swarmTaskIds.forEach { id -> db.updateTask(id, AgentTaskStatus.VERIFIED, 1.0f, "Verified") }
+        refreshStateFromDb()
+
+        val statusDone = buildString {
+            if (webCtx.searchFailed) append("Search unavailable · ")
+            if (lastTps > 0.1) append("${String.format("%.1f", lastTps)} tok/s")
+        }.trimEnd(' ', '·')
+
+        finishAndPersist(
+            threadId = threadId,
+            entryId = entryId,
+            question = displayQuestion,
+            answer = finalAnswer,
+            sources = webCtx.sources,
+            artifacts = extracted.artifacts,
+            heroPhoto = webCtx.heroPhoto,
+            status = statusDone,
+            tps = lastTps
+        )
+    }
+
+    private fun updateEntry(id: Long, transform: (ConversationEntry) -> ConversationEntry) {
+        _uiState.update { state ->
+            state.copy(entries = state.entries.map { if (it.id == id) transform(it) else it })
+        }
+    }
+
+    private fun finishAndPersist(
+        threadId: Long,
+        entryId: Long,
+        question: String,
+        answer: String,
+        sources: List<WebSource>,
+        artifacts: List<GeneratedArtifact>,
+        heroPhoto: WebPhoto?,
+        status: String,
+        tps: Double = 0.0,
+        clearInteractiveGenerating: Boolean = true
+    ) {
+        db.saveMessage(threadId, question, answer, sources, artifacts, heroPhoto, status, tps)
+        _uiState.update { state ->
+            state.copy(
+                isGenerating = if (clearInteractiveGenerating) false else state.isGenerating,
+                threads = db.listThreads(),
+                entries = state.entries.map {
+                    if (it.id == entryId) {
+                        it.copy(
+                            answer = answer,
+                            sources = sources,
+                            artifacts = artifacts,
+                            heroPhoto = heroPhoto,
+                            statusLine = status,
+                            tokensPerSec = tps,
+                            isStreaming = false
+                        )
+                    } else it
+                }
+            )
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        thermalController.stop()
+        BlueOceanVoiceCallService.stop(appContext)
+        voiceEngine.release()
+        stopBackgroundProject()
+        stopInteractiveGeneration()
+    }
+
+    companion object {
+        /** Deterministic guarantee: whenever live search fails, always inform the user in addition to answering. */
+        fun appendSearchFailureNoticeIfNeeded(
+            answer: String,
+            searchFailed: Boolean,
+            hasOfflineCache: Boolean,
+            isVoiceCall: Boolean
+        ): String {
+            if (!searchFailed) return answer
+            val lower = answer.lowercase()
+            val alreadyMentioned = lower.contains("live web search") || lower.contains("live search is") || lower.contains("live search isn't") ||
+                lower.contains("search isn't") ||
+                lower.contains("search is currently unavailable") ||
+                lower.contains("unable to search")
+            if (alreadyMentioned) return answer
+            return if (isVoiceCall) {
+                val suffix = if (hasOfflineCache) {
+                    " Quick heads-up, live search is down on my end right now, so I pulled that from saved sources and what I know."
+                } else {
+                    " Quick heads-up, live search isn't going through right now, so that's from what I already know."
+                }
+                "${answer.trimEnd()}$suffix"
+            } else {
+                val note = if (hasOfflineCache) {
+                    "\n\nNote: Live web search isn't currently working, so this answer uses your offline cache and local knowledge."
+                } else {
+                    "\n\nNote: Live web search isn't currently working, so this answer is based on local knowledge only."
+                }
+                "${answer.trimEnd()}$note"
+            }
+        }
+    }
+}

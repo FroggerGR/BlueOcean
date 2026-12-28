@@ -1,0 +1,208 @@
+package com.blueocean.ai.assistant
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.os.Bundle
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import java.lang.ref.WeakReference
+
+sealed class ScreenAction {
+    data class ClickText(val label: String) : ScreenAction()
+    data class TypeText(val text: String, val targetHint: String? = null) : ScreenAction()
+    data object ScrollDown : ScreenAction()
+    data object ScrollUp : ScreenAction()
+    data object GoBack : ScreenAction()
+    data object GoHome : ScreenAction()
+}
+
+/**
+ * Process-local bridge to BlueOceanAccessibilityService for reading current screen context
+ * and performing user-confirmed UI interactions on any screen.
+ */
+object ScreenInteractionBridge {
+    @Volatile
+    private var serviceRef: WeakReference<BlueOceanAccessibilityService>? = null
+
+    fun attach(service: BlueOceanAccessibilityService) {
+        serviceRef = WeakReference(service)
+    }
+
+    fun detach() {
+        serviceRef = null
+    }
+
+    fun isConnected(): Boolean = serviceRef?.get() != null
+
+    fun readActiveScreenSummary(maxChars: Int = 2000): String {
+        return serviceRef?.get()?.captureActiveWindowText(maxChars).orEmpty()
+    }
+
+    fun executeAction(action: ScreenAction): Pair<Boolean, String> {
+        val svc = serviceRef?.get()
+            ?: return false to "Enable BlueOcean Screen Agent in Accessibility Settings to interact with other apps."
+        return svc.performUserAction(action)
+    }
+
+    /** Parses explicit user interaction intents from natural prompts (always executed only when user confirms). */
+    fun parseRequestedAction(userPrompt: String): ScreenAction? {
+        val trimmed = userPrompt.trim()
+        val clickMatch = Regex("^(?:tap|click|press|open)\\s+(?:on\\s+)?[\"']?([^\"'\\n]{2,48})[\"']?$", RegexOption.IGNORE_CASE)
+            .find(trimmed)
+        if (clickMatch != null) {
+            return ScreenAction.ClickText(clickMatch.groupValues[1].trim())
+        }
+        val typeMatch = Regex("^(?:type|enter|write)\\s+[\"']?([^\"'\\n]{1,120})[\"']?$", RegexOption.IGNORE_CASE)
+            .find(trimmed)
+        if (typeMatch != null) {
+            return ScreenAction.TypeText(typeMatch.groupValues[1].trim())
+        }
+        val lower = trimmed.lowercase()
+        return when {
+            lower == "scroll down" || lower == "swipe down" -> ScreenAction.ScrollDown
+            lower == "scroll up" || lower == "swipe up" -> ScreenAction.ScrollUp
+            lower == "go back" || lower == "back" -> ScreenAction.GoBack
+            lower == "go home" || lower == "home" -> ScreenAction.GoHome
+            else -> null
+        }
+    }
+}
+
+class BlueOceanAccessibilityService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        ScreenInteractionBridge.attach(this)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // On-demand screen reads happen when the user invokes BlueOcean; avoid heavy per-event work.
+    }
+
+    override fun onInterrupt() = Unit
+
+    override fun onDestroy() {
+        ScreenInteractionBridge.detach()
+        super.onDestroy()
+    }
+
+    fun captureActiveWindowText(maxChars: Int = 2000): String {
+        val root = rootInActiveWindow ?: return ""
+        val sb = StringBuilder()
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg.isNotBlank()) sb.append("App: ").append(pkg).append("\n")
+        collectNodeText(root, sb, maxChars)
+        return sb.toString().trim()
+    }
+
+    private fun collectNodeText(node: AccessibilityNodeInfo?, sb: StringBuilder, maxChars: Int) {
+        if (node == null || sb.length >= maxChars) return
+        if (node.isPassword) return
+        val text = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val label = text.ifBlank { desc }
+        if (label.isNotBlank()) {
+            val tag = when {
+                node.isEditable -> "[Input] "
+                node.isClickable -> "[Button] "
+                else -> ""
+            }
+            sb.append(tag).append(label.take(160)).append("\n")
+        }
+        for (i in 0 until node.childCount) {
+            if (sb.length >= maxChars) break
+            collectNodeText(node.getChild(i), sb, maxChars)
+        }
+    }
+
+    fun performUserAction(action: ScreenAction): Pair<Boolean, String> {
+        return when (action) {
+            is ScreenAction.GoBack -> {
+                val ok = performGlobalAction(GLOBAL_ACTION_BACK)
+                ok to if (ok) "Navigated back." else "Could not navigate back."
+            }
+            is ScreenAction.GoHome -> {
+                val ok = performGlobalAction(GLOBAL_ACTION_HOME)
+                ok to if (ok) "Returned to Home screen." else "Could not return home."
+            }
+            is ScreenAction.ScrollDown -> performScroll(forward = true)
+            is ScreenAction.ScrollUp -> performScroll(forward = false)
+            is ScreenAction.ClickText -> performClickByLabel(action.label)
+            is ScreenAction.TypeText -> performSetText(action.text)
+        }
+    }
+
+    private fun performClickByLabel(label: String): Pair<Boolean, String> {
+        val root = rootInActiveWindow ?: return false to "No active screen window found."
+        val matches = root.findAccessibilityNodeInfosByText(label).orEmpty()
+        for (m in matches) {
+            var cur: AccessibilityNodeInfo? = m
+            while (cur != null) {
+                if (cur.isClickable) {
+                    val ok = cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    if (ok) return true to "Tapped “$label”."
+                    break
+                }
+                cur = cur.parent
+            }
+        }
+        return false to "Could not find a clickable control matching “$label” on screen."
+    }
+
+    private fun performSetText(text: String): Pair<Boolean, String> {
+        val root = rootInActiveWindow ?: return false to "No active screen window found."
+        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: findFirstEditable(root)
+            ?: return false to "No editable text field found on screen."
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        return ok to if (ok) "Entered text into field." else "Could not enter text into field."
+    }
+
+    private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable && !node.isPassword) return node
+        for (i in 0 until node.childCount) {
+            val found = findFirstEditable(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun performScroll(forward: Boolean): Pair<Boolean, String> {
+        val root = rootInActiveWindow ?: return false to "No active screen window found."
+        val scrollable = findFirstScrollable(root)
+        if (scrollable != null) {
+            val act = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            val ok = scrollable.performAction(act)
+            if (ok) return true to if (forward) "Scrolled down." else "Scrolled up."
+        }
+        // Fallback swipe gesture
+        val dm = resources.displayMetrics
+        val cx = dm.widthPixels * 0.5f
+        val startY = if (forward) dm.heightPixels * 0.68f else dm.heightPixels * 0.32f
+        val endY = if (forward) dm.heightPixels * 0.28f else dm.heightPixels * 0.72f
+        val path = Path().apply {
+            moveTo(cx, startY)
+            lineTo(cx, endY)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
+            .build()
+        val ok = dispatchGesture(gesture, null, null)
+        return ok to if (ok) (if (forward) "Scrolled down." else "Scrolled up.") else "Scroll failed."
+    }
+
+    private fun findFirstScrollable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isScrollable) return node
+        for (i in 0 until node.childCount) {
+            val found = findFirstScrollable(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+}

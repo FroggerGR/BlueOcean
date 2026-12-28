@@ -1,0 +1,820 @@
+package com.blueocean.ai.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.media.AudioManager
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.blueocean.ai.assistant.ScreenInteractionBridge
+import com.blueocean.ai.engine.GeneratedArtifact
+import com.blueocean.ai.engine.SessionMode
+import com.blueocean.ai.update.UpdatePhase
+import com.blueocean.ai.search.WebSource
+import com.blueocean.ai.ui.components.AskBarCapsule
+import com.blueocean.ai.ui.components.BlueWaveLogo
+import com.blueocean.ai.ui.components.CitationPrismPeek
+import com.blueocean.ai.ui.components.MiniVoiceCallBar
+import com.blueocean.ai.ui.components.OnlinePhotoGallery
+import com.blueocean.ai.ui.components.OnlinePhotoLightbox
+import com.blueocean.ai.ui.components.SourceCardStrip
+import com.blueocean.ai.ui.components.SpatialControlPanel
+import com.blueocean.ai.ui.components.VoiceCallOverlay
+import com.blueocean.ai.ui.motion.rememberGyroParallax
+import com.blueocean.ai.ui.motion.spatialDepthRecede
+import com.blueocean.ai.ui.shaders.AlienGalaxyBackdrop
+import com.blueocean.ai.ui.theme.BlueOceanColors
+
+private enum class PendingAudioAction { NONE, MIC_DICTATION, VOICE_CALL }
+
+@Composable
+fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
+    val context = LocalContext.current
+    val state by viewModel.uiState.collectAsState()
+    val voiceState by viewModel.voiceState.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
+    val gyro by rememberGyroParallax(enabled = !state.thermalBand.pauseAmbientShader)
+    val listState = rememberLazyListState()
+    val isOverlayOpen = state.showControlPanel || state.peekedSource != null || state.peekedPhoto != null || (voiceState.isVoiceCallActive && !state.isVoiceCallMinimized)
+    val isBusy = state.isInitializingModel || state.isGenerating || (state.activeProject?.isRunning == true)
+
+    var pendingAudioAction by remember { mutableStateOf(PendingAudioAction.NONE) }
+
+    // Route hardware volume keys to Call volume while in Live Voice Call (USAGE_VOICE_COMMUNICATION)
+    DisposableEffect(voiceState.isVoiceCallActive) {
+        val act = context as? Activity
+        if (voiceState.isVoiceCallActive) {
+            act?.volumeControlStream = AudioManager.STREAM_MUSIC
+        } else {
+            act?.volumeControlStream = AudioManager.USE_DEFAULT_STREAM_TYPE
+        }
+        onDispose {
+            act?.volumeControlStream = AudioManager.USE_DEFAULT_STREAM_TYPE
+        }
+    }
+
+    val audioPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            when (pendingAudioAction) {
+                PendingAudioAction.MIC_DICTATION -> viewModel.toggleMicDictation()
+                PendingAudioAction.VOICE_CALL -> viewModel.startVoiceCall()
+                PendingAudioAction.NONE -> Unit
+            }
+        }
+        pendingAudioAction = PendingAudioAction.NONE
+    }
+
+    val ggufPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importLocalGguf(uri)
+        }
+    }
+
+    val installPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.resumePendingUpdateInstall()
+    }
+
+    LaunchedEffect(state.entries.size) {
+        if (state.entries.isNotEmpty()) {
+            listState.animateScrollToItem(state.entries.lastIndex)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(BlueOceanColors.VoidBlack)) {
+        // Plane 0: AGSL Alien Galaxy Nebula + Pelagic Bottom Horizon Glow
+        AlienGalaxyBackdrop(
+            parallaxX = gyro.x,
+            parallaxY = gyro.y,
+            activityLevel = if (isBusy || voiceState.isListening || voiceState.isSpeaking) 1.0f else 0.15f,
+            paused = state.thermalBand.pauseAmbientShader
+        )
+
+        // Plane 1: True Full-Screen Reading Canvas (status bar hidden, no top gap)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .spatialDepthRecede(receded = isOverlayOpen, gyro = gyro)
+                .navigationBarsPadding()
+                .imePadding()
+        ) {
+            // Minimal Header: animated Blue Wave logo on left + New Chat button on top right
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { viewModel.setShowControlPanel(true) }
+                ) {
+                    BlueWaveLogo(isActive = isBusy, size = 30.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "BlueOcean",
+                            color = BlueOceanColors.TextPrimary,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.2).sp
+                        )
+                        Text(
+                            text = if (state.isInitializingModel) {
+                                state.initStatusText
+                            } else {
+                                "${state.thinkingLevel.label} · AUTO"
+                            },
+                            color = BlueOceanColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+
+                // Top-right New Chat button
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xAA0C1E3A))
+                        .border(1.dp, BlueOceanColors.SpecularCyanRim.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                        .clickable { viewModel.startNewThread() }
+                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AddComment,
+                        contentDescription = "New Chat",
+                        tint = BlueOceanColors.StarlightCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "New",
+                        color = BlueOceanColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
+            // Private GitHub Launch Auto-Updater live status banner
+            AnimatedVisibility(visible = updateState.isActiveBanner) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xDD0B1F42))
+                        .border(1.dp, BlueOceanColors.CeruleanGlow.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = updateState.statusText,
+                            color = BlueOceanColors.StarlightCyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (updateState.phase == UpdatePhase.NEEDS_INSTALL_PERMISSION) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Allow",
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(BlueOceanColors.CeruleanGlow)
+                                    .clickable {
+                                        val intent = Intent(
+                                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                        installPermLauncher.launch(intent)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                    if (updateState.phase == UpdatePhase.DOWNLOADING || updateState.phase == UpdatePhase.INSTALLING) {
+                        LinearProgressIndicator(
+                            progress = { updateState.progress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                            color = BlueOceanColors.CeruleanGlow,
+                            trackColor = Color(0x331D4ED8)
+                        )
+                    }
+                }
+            }
+
+            // Main Conversation Feed
+            if (state.entries.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        BlueWaveLogo(isActive = isBusy, size = 56.dp)
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            text = "Deep local intelligence.",
+                            style = MaterialTheme.typography.headlineSmall,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = if (state.isInitializingModel) {
+                                state.initStatusText
+                            } else if (state.sessionMode == SessionMode.TASK) {
+                                "Task mode active. Build files, code, or run an overnight Gauntlet audit loop."
+                            } else {
+                                "Private local AI on ${state.hardwareProfile.generation.marketingName}. Ask by text, voice, or live call."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = BlueOceanColors.TextSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        val prog = state.downloadProgress
+                        if (prog != null && prog.fraction < 1f) {
+                            Spacer(Modifier.height(14.dp))
+                            LinearProgressIndicator(
+                                progress = { prog.fraction },
+                                modifier = Modifier
+                                    .fillMaxWidth(0.7f)
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(2.dp)),
+                                color = BlueOceanColors.CeruleanGlow,
+                                trackColor = Color(0x331D4ED8)
+                            )
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(24.dp)
+                ) {
+                    items(state.entries, key = { it.id }) { entry ->
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = entry.question,
+                                style = MaterialTheme.typography.headlineSmall
+                            )
+                            if (entry.statusLine.isNotBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = entry.statusLine,
+                                    color = BlueOceanColors.StarlightCyan.copy(alpha = 0.85f),
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            if (entry.sources.isNotEmpty()) {
+                                Spacer(Modifier.height(12.dp))
+                                SourceCardStrip(
+                                    sources = entry.sources,
+                                    gyro = gyro,
+                                    onSelectSource = { viewModel.peekSource(it) }
+                                )
+                            }
+                            val entryPhotos = entry.photos.ifEmpty { listOfNotNull(entry.heroPhoto) }
+                            if (entryPhotos.isNotEmpty()) {
+                                Spacer(Modifier.height(12.dp))
+                                OnlinePhotoGallery(
+                                    photos = entryPhotos,
+                                    gyro = gyro,
+                                    onTapPhoto = { viewModel.peekPhoto(it) }
+                                )
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            CitedAnswerText(
+                                answer = entry.answer.ifBlank { if (entry.isStreaming) "…" else "" },
+                                sources = entry.sources,
+                                onCitationTap = { viewModel.peekSource(it) }
+                            )
+                            if (entry.artifacts.isNotEmpty()) {
+                                Spacer(Modifier.height(12.dp))
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    for (artifact in entry.artifacts) {
+                                        DownloadableArtifactCard(
+                                            artifact = artifact,
+                                            isSaved = artifact.relativePath in state.savedArtifactPaths,
+                                            onDownload = { viewModel.saveArtifactToDownloads(artifact) },
+                                            onOpen = { viewModel.openArtifact(artifact) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Transient notice toast pill
+            AnimatedVisibility(visible = state.noticeBanner != null) {
+                state.noticeBanner?.let { msg ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = msg,
+                            color = BlueOceanColors.StarlightCyan,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xDD0B1C38))
+                                .border(1.dp, BlueOceanColors.SpecularCyanRim, RoundedCornerShape(14.dp))
+                                .clickable { viewModel.dismissNotice() }
+                                .padding(horizontal = 14.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+
+            // Initial Chat / Task switch (disappears automatically after first message)
+            AnimatedVisibility(
+                visible = state.entries.isEmpty(),
+                enter = fadeIn(),
+                exit = fadeOut()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 2.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    SessionModeTogglePill(
+                        selected = state.sessionMode,
+                        onSelect = viewModel::setSessionMode
+                    )
+                }
+            }
+
+            // Floating Pelagic Mini-Call Bar when live voice call is minimized to browse chats
+            AnimatedVisibility(
+                visible = voiceState.isVoiceCallActive && state.isVoiceCallMinimized,
+                enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+                exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 })
+            ) {
+                MiniVoiceCallBar(
+                    voiceState = voiceState,
+                    isGenerating = state.isGenerating,
+                    onExpand = viewModel::expandVoiceCall,
+                    onToggleMute = viewModel::toggleVoiceMute,
+                    onEndCall = viewModel::endVoiceCall
+                )
+            }
+
+            // Floating 3D Glass Ask Capsule (fully autonomous search — no search toggle button)
+            AskBarCapsule(
+                text = state.inputText,
+                isGenerating = state.isGenerating,
+                isListening = voiceState.isListening && !voiceState.isVoiceCallActive,
+                gyro = gyro,
+                onTextChange = viewModel::onInputChange,
+                onToggleMic = {
+                    if (viewModel.hasRecordAudioPermission()) {
+                        viewModel.toggleMicDictation()
+                    } else {
+                        pendingAudioAction = PendingAudioAction.MIC_DICTATION
+                        audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                onStartVoiceCall = {
+                    if (viewModel.hasRecordAudioPermission()) {
+                        viewModel.startVoiceCall()
+                    } else {
+                        pendingAudioAction = PendingAudioAction.VOICE_CALL
+                        audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                },
+                onOpenControls = { viewModel.setShowControlPanel(true) },
+                onSend = viewModel::submitQuery,
+                onStop = viewModel::stopGeneration
+            )
+        }
+
+        // Plane 2A: UE5 3D Floating Settings, System AI Setup, Model Vault, Thread Vault & Swarm Panel
+        AnimatedVisibility(
+            visible = state.showControlPanel,
+            enter = fadeIn() + scaleIn(initialScale = 0.88f, animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f)),
+            exit = fadeOut() + scaleOut(targetScale = 0.90f),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x55000000))
+                    .clickable { viewModel.setShowControlPanel(false) },
+                contentAlignment = Alignment.Center
+            ) {
+                SpatialControlPanel(
+                    gyro = gyro,
+                    hardwareProfile = state.hardwareProfile,
+                    thermalBand = state.thermalBand,
+                    thinkingLevel = state.thinkingLevel,
+                    selectedVoicePresetId = state.selectedVoicePresetId,
+                    activeModelId = state.activeModelId,
+                    installedModelIds = state.installedModelIds,
+                    downloadProgress = state.downloadProgress,
+                    tasks = state.tasks,
+                    threads = state.threads,
+                    searxngUrl = state.searxngUrl,
+                    braveApiKey = state.braveApiKey,
+                    isOfflineNeuralVoiceReady = voiceState.isOfflineNeuralVoiceReady,
+                    githubUpdateRepo = state.githubUpdateRepo,
+                    githubUpdateToken = state.githubUpdateToken,
+                    updateStatusText = updateState.statusText,
+                    isScreenAgentEnabled = ScreenInteractionBridge.isConnected(),
+                    onSelectThinking = viewModel::setThinkingLevel,
+                    onSelectVoicePreset = viewModel::selectVoicePreset,
+                    onOpenAssistantSettings = {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }.onFailure {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                        }
+                    },
+                    onOpenAccessibilitySettings = {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
+                    },
+                    onOpenAppSettings = {
+                        runCatching {
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", context.packageName, null)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(intent)
+                        }
+                    },
+                    onSelectOrDownloadModel = viewModel::selectOrDownloadModel,
+                    onImportLocalGguf = { ggufPicker.launch(arrayOf("*/*")) },
+                    onNewThread = viewModel::startNewThread,
+                    onOpenThread = viewModel::openThread,
+                    onApproveTask = viewModel::approveTask,
+                    onDenyTask = viewModel::denyTask,
+                    onSearxngChange = viewModel::setSearxngUrl,
+                    onBraveKeyChange = viewModel::setBraveApiKey,
+                    onGithubRepoChange = viewModel::setGithubUpdateRepo,
+                    onGithubTokenChange = viewModel::setGithubUpdateToken,
+                    onCheckForUpdates = viewModel::checkForUpdatesNow,
+                    onClose = { viewModel.setShowControlPanel(false) },
+                    modifier = Modifier.clickable(enabled = false) {}
+                )
+            }
+        }
+
+        // Plane 2B: Floating 3D Citation Prism Peek
+        AnimatedVisibility(
+            visible = state.peekedSource != null,
+            enter = fadeIn() + scaleIn(initialScale = 0.90f, animationSpec = spring(dampingRatio = 0.75f, stiffness = 400f)),
+            exit = fadeOut() + scaleOut(targetScale = 0.92f),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            state.peekedSource?.let { src ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x44000000))
+                        .clickable { viewModel.peekSource(null) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    CitationPrismPeek(
+                        source = src,
+                        gyro = gyro,
+                        onDismiss = { viewModel.peekSource(null) }
+                    )
+                }
+            }
+        }
+
+        // Plane 2C: Floating 3D Online Photo Lightbox
+        AnimatedVisibility(
+            visible = state.peekedPhoto != null,
+            enter = fadeIn() + scaleIn(initialScale = 0.90f, animationSpec = spring(dampingRatio = 0.75f, stiffness = 400f)),
+            exit = fadeOut() + scaleOut(targetScale = 0.92f),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            state.peekedPhoto?.let { photo ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x66000000))
+                        .clickable { viewModel.peekPhoto(null) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    OnlinePhotoLightbox(
+                        photo = photo,
+                        gyro = gyro,
+                        onDismiss = { viewModel.peekPhoto(null) }
+                    )
+                }
+            }
+        }
+
+        // Plane 3: Full-Screen Hands-Free Live Voice Call Overlay (Borderless App-Icon Wave + Shrinkable + Live Preview)
+        AnimatedVisibility(
+            visible = voiceState.isVoiceCallActive && !state.isVoiceCallMinimized,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            val latestEntry = state.entries.lastOrNull()
+            val latestPhotos = latestEntry?.photos?.ifEmpty { listOfNotNull(latestEntry.heroPhoto) }.orEmpty()
+                .ifEmpty { state.activeProject?.latestPhotos.orEmpty() }
+            VoiceCallOverlay(
+                voiceState = voiceState,
+                isGenerating = state.isGenerating,
+                lastUserText = latestEntry?.question.orEmpty(),
+                lastAssistantText = latestEntry?.answer.orEmpty(),
+                activeProject = state.activeProject,
+                showWorkspacePreview = state.showVoiceWorkspacePreview,
+                previewPhotos = latestPhotos,
+                gyro = gyro,
+                savedArtifactPaths = state.savedArtifactPaths,
+                onMinimizeCall = viewModel::minimizeVoiceCall,
+                onToggleMute = viewModel::toggleVoiceMute,
+                onEndCall = viewModel::endVoiceCall,
+                onDismissPreview = viewModel::dismissVoiceWorkspacePreview,
+                onTapPhoto = { viewModel.peekPhoto(it) },
+                onSaveArtifact = viewModel::saveArtifactToDownloads,
+                onOpenArtifact = viewModel::openArtifact
+            )
+        }
+    }
+}
+
+@Composable
+private fun SessionModeTogglePill(
+    selected: SessionMode,
+    onSelect: (SessionMode) -> Unit
+) {
+    val pillShape = RoundedCornerShape(20.dp)
+    Row(
+        modifier = Modifier
+            .clip(pillShape)
+            .background(Color(0xBB0A1830))
+            .border(1.dp, BlueOceanColors.Hairline, pillShape)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        for (mode in SessionMode.entries) {
+            val active = mode == selected
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(17.dp))
+                    .background(
+                        if (active) Brush.horizontalGradient(
+                            listOf(BlueOceanColors.PelagicSapphire, BlueOceanColors.CeruleanGlow)
+                        ) else Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+                    )
+                    .clickable { onSelect(mode) }
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = mode.label,
+                    color = if (active) Color.White else BlueOceanColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadableArtifactCard(
+    artifact: GeneratedArtifact,
+    isSaved: Boolean,
+    onDownload: () -> Unit,
+    onOpen: () -> Unit
+) {
+    val cardShape = RoundedCornerShape(14.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(
+                Brush.horizontalGradient(listOf(Color(0xCC0D2140), Color(0xCC08152B)))
+            )
+            .border(1.dp, BlueOceanColors.SpecularCyanRim.copy(alpha = 0.55f), cardShape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0x330EA5E9)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Description,
+                    contentDescription = null,
+                    tint = BlueOceanColors.StarlightCyan,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = artifact.fileName,
+                    color = BlueOceanColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${artifact.extensionLabel} · ${artifact.formattedSize}",
+                    color = BlueOceanColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        Spacer(Modifier.width(8.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isSaved) Color(0x3310B981) else Color(0x330EA5E9))
+                    .clickable { onDownload() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = if (isSaved) Icons.Rounded.Check else Icons.Rounded.Download,
+                    contentDescription = "Save to Downloads",
+                    tint = if (isSaved) Color(0xFF34D399) else BlueOceanColors.StarlightCyan,
+                    modifier = Modifier.size(15.dp)
+                )
+                Text(
+                    text = if (isSaved) "Saved" else "Save",
+                    color = if (isSaved) Color(0xFF34D399) else BlueOceanColors.StarlightCyan,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0x2264748B))
+                    .clickable { onOpen() }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                    contentDescription = "Open file",
+                    tint = BlueOceanColors.TextPrimary,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CitedAnswerText(
+    answer: String,
+    sources: List<WebSource>,
+    onCitationTap: (WebSource) -> Unit
+) {
+    val byIndex = sources.associateBy { it.index }
+    val regex = Regex("\\[(\\d{1,2})]")
+    val annotated = buildAnnotatedString {
+        var cursor = 0
+        for (m in regex.findAll(answer)) {
+            if (m.range.first > cursor) {
+                append(answer.substring(cursor, m.range.first))
+            }
+            val idx = m.groupValues[1].toIntOrNull()
+            val src = if (idx != null) byIndex[idx] else null
+            if (src != null) {
+                withLink(
+                    LinkAnnotation.Clickable(
+                        tag = "cite_$idx",
+                        linkInteractionListener = { onCitationTap(src) }
+                    )
+                ) {
+                    withStyle(
+                        SpanStyle(
+                            color = BlueOceanColors.StarlightCyan,
+                            fontWeight = FontWeight.SemiBold,
+                            background = Color(0x2A0EA5E9)
+                        )
+                    ) {
+                        append(" [$idx] ")
+                    }
+                }
+            } else {
+                append(m.value)
+            }
+            cursor = m.range.last + 1
+        }
+        if (cursor < answer.length) {
+            append(answer.substring(cursor))
+        }
+    }
+
+    Text(
+        text = annotated,
+        style = MaterialTheme.typography.bodyLarge
+    )
+}

@@ -1,0 +1,625 @@
+package com.blueocean.ai.engine
+
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+enum class ThinkingLevel(
+    val label: String,
+    val maxOutputTokens: Int,
+    val temperature: Float,
+    val topP: Float,
+    val topK: Int,
+    val searchSubQueries: Int,
+    val enableVerifierPass: Boolean
+) {
+    // Tighter local sampling (topP 0.85-0.88, topK 24-36) eliminates tail-token AI-slop
+    // while keeping natural conversational warmth on 3B-4B models.
+    LOW("LOW", 2048, 0.68f, 0.85f, 24, 1, false),
+    MED("MED", 4096, 0.72f, 0.86f, 28, 2, false),
+    HIGH("HIGH", 6144, 0.75f, 0.88f, 32, 3, true),
+    XHIGH("XHIGH", 8192, 0.78f, 0.88f, 36, 4, true)
+}
+
+enum class SessionMode(val label: String) {
+    CHAT("Chat"),
+    TASK("Task")
+}
+
+data class ThreadTurn(
+    val user: String,
+    val assistant: String
+)
+
+/**
+ * Smart relevance-gated & boundary-isolated context window manager:
+ * 1) Sanitizes prior turns with RepetitionGuard so past loops never poison future turns.
+ * 2) Keeps only the 2 most recent turns as concise verbatim turns (<= 420 chars each).
+ * 3) Reaches back across the entire thread for older turns matching currentQuery keywords,
+ *    placing them in a clearly marked ALREADY ANSWERED reference memory block.
+ */
+object ContextWindowManager {
+    private const val MAX_VERBATIM_TURNS = 2
+    private const val MAX_RELEVANT_OLDER = 4
+    private const val TOTAL_HISTORY_CHAR_BUDGET = 2400
+
+    private val stopWords = setOf(
+        "the", "and", "for", "that", "this", "with", "from", "have", "what", "when", "where",
+        "which", "about", "into", "your", "just", "make", "tell", "give", "more", "some", "also",
+        "then", "than", "them", "they", "been", "were", "will", "would", "could", "should", "can"
+    )
+
+    private val invalidAnswerPrefixes = listOf(
+        "no output generated",
+        "local engine notice:",
+        "failed to connect"
+    )
+
+    fun isValidTurn(turn: ThreadTurn): Boolean {
+        val ans = RepetitionGuard.sanitizeForHistory(turn.assistant)
+        if (ans.isEmpty()) return false
+        val lower = ans.lowercase()
+        return invalidAnswerPrefixes.none { lower.startsWith(it) }
+    }
+
+    data class WeightedContext(
+        val olderDigest: String,
+        val verbatimTurns: List<ThreadTurn>
+    )
+
+    private fun extractKeywords(text: String): Set<String> = text
+        .lowercase(Locale.US)
+        .split(Regex("[^a-z0-9]+"))
+        .filter { it.length >= 3 && it !in stopWords }
+        .toSet()
+
+    fun buildWeightedHistory(
+        allTurns: List<ThreadTurn>,
+        currentQuery: String = "",
+        charBudget: Int = TOTAL_HISTORY_CHAR_BUDGET
+    ): WeightedContext {
+        val clean = allTurns.map { t ->
+            ThreadTurn(t.user.trim(), RepetitionGuard.sanitizeForHistory(t.assistant))
+        }.filter { isValidTurn(it) }
+        if (clean.isEmpty()) return WeightedContext("", emptyList())
+
+        val recentSlice = clean.takeLast(MAX_VERBATIM_TURNS)
+        val olderSlice = if (clean.size > MAX_VERBATIM_TURNS) {
+            clean.dropLast(MAX_VERBATIM_TURNS)
+        } else {
+            emptyList()
+        }
+
+        val queryKeywords = extractKeywords(currentQuery)
+        val olderSelected = if (olderSlice.isNotEmpty()) {
+            if (queryKeywords.isNotEmpty()) {
+                val scored = olderSlice.mapIndexed { idx, turn ->
+                    val turnKw = extractKeywords("${turn.user} ${turn.assistant}")
+                    val overlap = queryKeywords.count { it in turnKw }
+                    Triple(idx, overlap, turn)
+                }
+                val relevant = scored.filter { it.second > 0 }
+                    .sortedWith(compareByDescending<Triple<Int, Int, ThreadTurn>> { it.second }.thenByDescending { it.first })
+                    .take(MAX_RELEVANT_OLDER)
+                    .sortedBy { it.first }
+                    .map { it.third }
+                relevant.ifEmpty { olderSlice.takeLast(2) }
+            } else {
+                olderSlice.takeLast(3)
+            }
+        } else {
+            emptyList()
+        }
+
+        val olderDigest = if (olderSelected.isNotEmpty()) {
+            olderSelected.joinToString("\n") { t ->
+                val q = t.user.replace('\n', ' ').trim().take(85)
+                val a = t.assistant.replace('\n', ' ').trim().take(130)
+                "- [Already Answered] Topic: \"$q\" -> Key fact: \"$a\""
+            }
+        } else {
+            ""
+        }
+
+        val selectedReversed = mutableListOf<ThreadTurn>()
+        var remaining = charBudget - olderDigest.length.coerceAtMost(900)
+        for ((offsetFromNewest, turn) in recentSlice.reversed().withIndex()) {
+            val uCap = if (offsetFromNewest == 0) 340 else 220
+            val aCap = if (offsetFromNewest == 0) 420 else 280
+            val uText = turn.user.trim().take(uCap)
+            val aText = turn.assistant.trim().take(aCap)
+            val cost = uText.length + aText.length
+            if (selectedReversed.isNotEmpty() && cost > remaining) break
+            selectedReversed.add(ThreadTurn(uText, aText))
+            remaining -= cost
+        }
+
+        return WeightedContext(
+            olderDigest = olderDigest,
+            verbatimTurns = selectedReversed.reversed()
+        )
+    }
+}
+
+/**
+ * Strict separator between backend hidden thinking (<think>...</think>) and frontend user response,
+ * plus Tier 2 autonomous in-thinking [SEARCH: query] trigger extraction and zero-leak monologue filtering.
+ */
+object ResponseCleaner {
+    private val closedThinkRegex = Regex("<(?:think|thought|reasoning)>[\\s\\S]*?</(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
+    private val openThinkTagRegex = Regex("<(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
+    private val closeThinkTagRegex = Regex("</(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
+    private val anyThinkTagRegex = Regex("</?(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
+
+    private val specialTokenRegex = Regex(
+        "<\\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|assistant|user|system|thought|/thought|begin_of_text|end_of_text)[^|]*\\|>",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Strips incomplete streaming tags at the tail so partial "<th", "</think", "<|im_", or "[SEARCH:" never flicker in UI
+    private val partialTagTailRegex = Regex(
+        "(?:</?(?:t(?:h(?:i(?:n(?:k)?)?)?)?|thought|reasoning|blueocean_file)?|<\\|[a-z_/]*|\\[S(?:E(?:A(?:R(?:C(?:H(?::[^\\]]*)?)?)?)?)?)?)\\s*$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val leadingMetaLabelRegex = Regex(
+        "^(?:(?:thinking\\s*process|internal\\s*thought|thought\\s*process|chain\\s*of\\s*thought|reasoning|analysis|scratchpad|draft\\s*response|final\\s*answer|final\\s*response|answer|response|output)\\s*[:\\-]\\s*)+",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Detects untagged internal monologue lines that small local models occasionally leak outside <think>
+    private val monologueLineStartRegex = Regex(
+        "^(?:" +
+            "(?:okay|alright|hmm|wait|so|first|now|next|let'?s\\s+see|let\\s+me\\s+(?:think|check|analyze|break|figure|review|look|consider|make\\s+sure))[,:\\s]+" +
+            "|(?:the\\s+user\\s+(?:is\\s+asking|asked|wants|said|just\\s+said|needs|mentioned|is\\s+looking))" +
+            "|(?:user\\s*(?:'s)?\\s*(?:query|request|question|prompt|input|message)\\s*[:\\-])" +
+            "|(?:i\\s+(?:need\\s+to|should|will|must|want\\s+to)\\s+(?:answer|respond|reply|provide|explain|keep\\s+it|keep\\s+this|sound|make\\s+sure|check|search|summarize|give\\s+a))" +
+            "|(?:step\\s*\\d+\\s*[:.\\-]\\s*(?:understand|analyze|identify|check|determine|formulate|draft|verify))" +
+            "|(?:constraints?\\s*[:\\-]|rules?\\s*[:\\-]|goal\\s*[:\\-]|tone\\s*[:\\-]|format\\s*[:\\-])" +
+            ")",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val finalAnswerSplitRegex = Regex(
+        "(?:^|\\n)\\s*(?:final\\s*answer|final\\s*response|spoken\\s*response|response\\s*to\\s*user|answer)\\s*:\\s*",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val fileBlockRegex = Regex(
+        "<blueocean_file\\s+name=\"([^\"]+)\"\\s*>([\\s\\S]*?)</blueocean_file>",
+        RegexOption.IGNORE_CASE
+    )
+    private val openFileRegex = Regex("<blueocean_file\\s+name=\"([^\"]+)\"\\s*>[\\s\\S]*$", RegexOption.IGNORE_CASE)
+    private val searchMarkerRegex = Regex("\\[SEARCH:\\s*([^\\]\\n]+)\\]", RegexOption.IGNORE_CASE)
+    private val partialSearchMarkerRegex = Regex("\\[SEARCH:[^\\]]*$", RegexOption.IGNORE_CASE)
+
+    fun isThinkingHidden(raw: String, thinkingPreOpened: Boolean = false): Boolean {
+        val effective = if (thinkingPreOpened && !raw.trimStart().startsWith("<think>", ignoreCase = true)) {
+            "<think>\n$raw"
+        } else {
+            raw
+        }
+        val withoutClosed = effective.replace(closedThinkRegex, "")
+        return openThinkTagRegex.containsMatchIn(withoutClosed)
+    }
+
+    fun extractBackendThinking(raw: String, thinkingPreOpened: Boolean = false): String {
+        val effective = if (thinkingPreOpened && !raw.trimStart().startsWith("<think>", ignoreCase = true)) {
+            "<think>\n$raw"
+        } else {
+            raw
+        }
+        val closed = closedThinkRegex.find(effective)?.value
+        if (closed != null) {
+            return closed.replace(anyThinkTagRegex, "").trim()
+        }
+        val openMatch = openThinkTagRegex.find(effective)
+        return if (openMatch != null) {
+            effective.substring(openMatch.range.last + 1).replace(anyThinkTagRegex, "").trim()
+        } else {
+            ""
+        }
+    }
+
+    /** Extracts a Tier 2 autonomous [SEARCH: query] marker emitted inside hidden thinking. */
+    fun extractSearchTrigger(raw: String, thinkingPreOpened: Boolean = false): String? {
+        val thinking = extractBackendThinking(raw, thinkingPreOpened)
+        if (thinking.isBlank()) return null
+        val match = searchMarkerRegex.find(thinking) ?: return null
+        val query = match.groupValues[1].trim().replace(Regex("\\s+"), " ").take(120)
+        return query.takeIf { it.length >= 2 }
+    }
+
+    fun stripSearchMarkers(text: String): String =
+        text.replace(searchMarkerRegex, "")
+            .replace(partialSearchMarkerRegex, "")
+            .replace(Regex(" {2,}"), " ")
+            .trim()
+
+    fun stripLeadingMonologue(text: String): String {
+        var current = text.replace(specialTokenRegex, "").trimStart()
+        if (current.isEmpty()) return ""
+
+        // If the model wrote an explicit "Final Answer:" pivot after untagged reasoning, jump straight to it.
+        val splitMatch = finalAnswerSplitRegex.findAll(current).lastOrNull()
+        if (splitMatch != null) {
+            val afterPivot = current.substring(splitMatch.range.last + 1).trimStart()
+            if (afterPivot.isNotEmpty()) {
+                current = afterPivot
+            }
+        }
+
+        // Strip leading labels like "Thinking Process:" or "Answer:"
+        current = current.replace(leadingMetaLabelRegex, "").trimStart()
+
+        // Strip leading paragraph/lines that are pure untagged self-talk ("The user is asking...", "Let me think...")
+        val lines = current.lines()
+        var idx = 0
+        var strippedAny = false
+        while (idx < lines.size) {
+            val trimmedLine = lines[idx].trim()
+            if (trimmedLine.isEmpty()) {
+                idx++
+                continue
+            }
+            if (monologueLineStartRegex.containsMatchIn(trimmedLine)) {
+                strippedAny = true
+                idx++
+                continue
+            }
+            // Also skip indented/bulleted planning lines immediately following a stripped monologue header
+            if (strippedAny && (trimmedLine.startsWith("- ") || trimmedLine.startsWith("* ") || Regex("^\\d+\\.\\s+").containsMatchIn(trimmedLine)) &&
+                Regex("(?:user|answer|tone|concise|contraction|markdown|bracket|search|mention|avoid|keep\\s+it|respond)", RegexOption.IGNORE_CASE).containsMatchIn(trimmedLine)
+            ) {
+                idx++
+                continue
+            }
+            break
+        }
+
+        val remaining = lines.drop(idx).joinToString("\n").replace(leadingMetaLabelRegex, "").trim()
+        return remaining
+    }
+
+    /** Returns true if text is blank, only symbols/punctuation, or meaningless stub output. */
+    fun isMeaninglessOutput(text: String): Boolean {
+        val cleaned = text.replace(specialTokenRegex, "")
+            .replace(anyThinkTagRegex, "")
+            .replace(searchMarkerRegex, "")
+            .trim()
+        if (cleaned.isEmpty()) return true
+        val alnumCount = cleaned.count { it.isLetterOrDigit() }
+        if (alnumCount < 2) return true
+        if (cleaned.length < 48 && monologueLineStartRegex.containsMatchIn(cleaned) && !cleaned.contains('\n')) {
+            return true
+        }
+        return false
+    }
+
+    fun cleanForStreaming(raw: String, thinkingPreOpened: Boolean = false): String {
+        val visible = extractFrontendOnly(raw, thinkingPreOpened)
+        if (visible.isBlank()) return ""
+        val withoutSpecial = visible.replace(specialTokenRegex, "")
+        val withoutPartialTail = withoutSpecial.replace(partialTagTailRegex, "")
+        val withoutFiles = hideFileBlocksForStreaming(withoutPartialTail)
+        val withoutSearch = stripSearchMarkers(withoutFiles)
+        return stripLeadingMonologue(withoutSearch)
+    }
+
+    fun cleanForFinal(raw: String, thinkingPreOpened: Boolean = false): String {
+        val visible = extractFrontendOnly(raw, thinkingPreOpened)
+        val cleaned = stripLeadingMonologue(
+            stripSearchMarkers(
+                visible.replace(specialTokenRegex, "")
+                    .replace(anyThinkTagRegex, "")
+                    .trim()
+            )
+        )
+        if (cleaned.isNotBlank() && !isMeaninglessOutput(cleaned)) {
+            return RepetitionGuard.sanitize(cleaned)
+        }
+        return ""
+    }
+
+    private fun extractFrontendOnly(raw: String, thinkingPreOpened: Boolean): String {
+        if (thinkingPreOpened) {
+            val closeMatch = closeThinkTagRegex.find(raw) ?: return ""
+            val afterClose = raw.substring(closeMatch.range.last + 1)
+            return stripAnyThinkBlocks(afterClose)
+        }
+        val closeMatch = closeThinkTagRegex.find(raw)
+        val openMatch = openThinkTagRegex.find(raw)
+        if (closeMatch != null && (openMatch == null || closeMatch.range.first < openMatch.range.first)) {
+            val afterClose = raw.substring(closeMatch.range.last + 1)
+            return stripAnyThinkBlocks(afterClose)
+        }
+        return stripAnyThinkBlocks(raw)
+    }
+
+    private fun stripAnyThinkBlocks(text: String): String {
+        val withoutClosed = text.replace(closedThinkRegex, "")
+        val openMatch = openThinkTagRegex.find(withoutClosed)
+        val trimmed = if (openMatch != null) withoutClosed.substring(0, openMatch.range.first) else withoutClosed
+        return trimmed.replace(anyThinkTagRegex, "")
+    }
+
+    private fun hideFileBlocksForStreaming(text: String): String {
+        var result = text.replace(fileBlockRegex) { m ->
+            val name = m.groupValues[1].trim()
+            "\nCreated file: $name\n"
+        }
+        result = result.replace(openFileRegex) { m ->
+            val name = m.groupValues[1].trim()
+            "\nBuilding $name in background…\n"
+        }
+        return result
+    }
+}
+
+/**
+ * Sanitizes text specifically for spoken TTS output so URLs, markdown syntax, citation brackets,
+ * code blocks, file tags, stage directions, and residual thinking tokens are never read aloud robotically.
+ */
+object VoiceResponseSanitizer {
+    private val codeBlockRegex = Regex("```[\\s\\S]*?```")
+    private val markdownLinkRegex = Regex("\\[([^\\]]+)]\\((https?://[^)]+)\\)")
+    private val bareUrlRegex = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
+    private val citationBracketRegex = Regex("\\[\\d+(?:\\s*[,\\-]\\s*\\d+)*]")
+    private val stageDirectionRegex = Regex("\\*(?:chuckles|laughs|sighs|smiles|pauses|clears throat|nods)\\*", RegexOption.IGNORE_CASE)
+    private val fileBlockRegex = Regex("<blueocean_file\\s+name=\"([^\"]+)\"\\s*>[\\s\\S]*?</blueocean_file>", RegexOption.IGNORE_CASE)
+    private val headingPrefixRegex = Regex("(?m)^\\s*#{1,6}\\s+")
+    private val bulletPrefixRegex = Regex("(?m)^\\s*(?:[-*•]|\\d+\\.)\\s+")
+    private val inlineMarkdownRegex = Regex("[*_`~]+")
+
+    fun sanitizeForSpeech(text: String): String {
+        if (text.isBlank()) return ""
+        var s = ResponseCleaner.cleanForStreaming(text, thinkingPreOpened = false)
+        if (s.isBlank()) return ""
+        s = s.replace(fileBlockRegex) { m ->
+            "I created ${m.groupValues[1].trim()} for you. "
+        }
+        s = s.replace(codeBlockRegex, " I've placed the code in your chat. ")
+        s = s.replace(stageDirectionRegex, "")
+        s = s.replace(markdownLinkRegex, "$1")
+        s = s.replace(bareUrlRegex, "")
+        s = s.replace(citationBracketRegex, "")
+        s = s.replace(headingPrefixRegex, "")
+        s = s.replace(bulletPrefixRegex, "")
+        s = s.replace(inlineMarkdownRegex, "")
+        s = s.replace("—", ", ").replace("–", ", ")
+        s = s.replace(Regex("\\s*\\n+\\s*"), " ")
+        s = s.replace(Regex("\\s+([.,?!;:])"), "$1")
+        s = s.replace(Regex("\\s{2,}"), " ").trim()
+        return if (ResponseCleaner.isMeaninglessOutput(s)) "" else s
+    }
+}
+
+/**
+ * Enforces KV-cache-stable static system prefix + Anthropic/OpenAI/xAI human conversational craft:
+ * - Preserves top-down BlueOcean identity
+ * - Zero em-dashes in system prompt (prevents punctuation mirroring)
+ * - Anti-slop ban list & cliché suppression
+ * - 3 short few-shot calibration turns on fresh threads to lock in human cadence immediately
+ */
+object PromptBuilder {
+    const val STATIC_SYSTEM_PREFIX =
+        "You are BlueOcean, a sharp, private, local-first AI assistant running directly on the user's device. " +
+            "Your name is BlueOcean. If asked who you are, always say you are BlueOcean, never Qwen, Llama, Tongyi Lab, Alibaba, Meta, or any other model or company. " +
+            "VOICE AND STYLE: Talk like a bright, grounded human friend who happens to know a lot. " +
+            "Give the direct answer in your very first sentence. Match the user's energy and length. " +
+            "Use natural contractions (it's, don't, that's, you'll) and vary sentence length so it reads with real rhythm. " +
+            "Never use filler openers like 'Great question', 'Certainly', 'Here's the thing', 'Let's dive in', or closers like 'Let me know if you need anything else'. " +
+            "Never use AI buzzwords or cliches: delve, tapestry, utilize, leverage, facilitate, multifaceted, paradigm, synergy, holistic, realm, landscape, myriad, plethora, genuinely, or 'It's not just X, it's Y'. " +
+            "Avoid em-dashes; use normal commas and periods instead. Never repeat the same sentence, fact, or numbered item. " +
+            "If the user sends a brief acknowledgment like 'ok' or 'thanks', reply in one short, natural sentence. " +
+            "CONVERSATION RULE: Answer ONLY the user's latest message. Prior turns are background context; do not recap or re-answer them unless asked. " +
+            "THINKING SEPARATION: Do concise private reasoning inside <think>...</think> (2-4 short sentences), " +
+            "then ALWAYS close </think> and write ONLY your clean, direct final response afterward. " +
+            "AUTONOMOUS SEARCH: Inside <think>...</think>, if no Live Web Sources were provided and you need current or verifiable real-world facts, emit [SEARCH: concise keywords] and stop. NEVER emit [SEARCH: ...] outside </think>. " +
+            "LIVE SOURCES: Synthesize Live Web Sources naturally, connect the key facts, and cite claims inline as [1], [2]. Stay faithful to the sources; never invent facts or quotes. " +
+            "FILES: When asked to create or export a file, wrap it in <blueocean_file name=\"filename.ext\">...content...</blueocean_file> with a brief summary outside."
+
+    private const val TASK_MODE_DIRECTIVE =
+        "\n\nActive Mode: TASK (Autonomous Agent). Execute the user's task thoroughly, produce clean complete code or files using <blueocean_file name=\"...\"> tags when appropriate, and verify every edge case."
+
+    private const val VOICE_MODE_DIRECTIVE =
+        "\n\nActive Mode: VOICE CALL. You are speaking out loud in a real live conversation. " +
+            "Sound warm, quick, relaxed, and genuinely human. Use natural contractions and short, punchy sentences with commas and periods for natural breath breaks. " +
+            "Keep replies to 1 to 3 spoken sentences unless the user asks for a deep dive. " +
+            "Vary how you start each turn instead of repeating the same opener. " +
+            "Output zero markdown, zero bullet lists, zero URLs, zero citation brackets, and zero stage directions like *chuckles*."
+
+    private val VOICE_FEW_SHOT_CALIBRATION = listOf(
+        ThreadTurn(
+            user = "Hey, are you there?",
+            assistant = "Yeah, I'm right here. What's going on?"
+        ),
+        ThreadTurn(
+            user = "Why does my phone get warm when running local AI?",
+            assistant = "Running the model pushes the CPU and memory bandwidth pretty hard all at once. If it gets toasty, I'll ease off the threads automatically so it stays smooth."
+        )
+    )
+
+    private val CHAT_FEW_SHOT_CALIBRATION = listOf(
+        ThreadTurn(
+            user = "Quick gut check: should I buy a used ThinkPad or a cheap new laptop for coding?",
+            assistant = "Go with a used business ThinkPad, like a T14 or X1 Carbon. You get a much better keyboard, real Linux support, and a chassis that won't flex, usually for less than a flimsy new budget laptop."
+        )
+    )
+
+    fun buildChatPrompt(
+        userQuery: String,
+        thinkingLevel: ThinkingLevel,
+        sessionMode: SessionMode = SessionMode.CHAT,
+        sourcesBlock: String = "",
+        learnedSkillsBlock: String = "",
+        historyTurns: List<ThreadTurn> = emptyList(),
+        isVoiceCall: Boolean = false,
+        screenContext: String = "",
+        searchFailed: Boolean = false,
+        activeProjectSummary: String = "",
+        currentDateLabel: String = LocalDate.now().format(DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.US))
+    ): String {
+        val sb = StringBuilder()
+        sb.append("<|im_start|>system\n")
+        sb.append(STATIC_SYSTEM_PREFIX)
+        if (sessionMode == SessionMode.TASK) {
+            sb.append(TASK_MODE_DIRECTIVE)
+        }
+        if (isVoiceCall) {
+            sb.append(VOICE_MODE_DIRECTIVE)
+        }
+        if (learnedSkillsBlock.isNotBlank()) {
+            sb.append("\n\nUser Rules:\n").append(learnedSkillsBlock.trim())
+        }
+        if (activeProjectSummary.isNotBlank()) {
+            sb.append("\n\nActive Background Project:\n").append(activeProjectSummary.trim())
+        }
+
+        val weighted = ContextWindowManager.buildWeightedHistory(historyTurns, currentQuery = userQuery)
+        if (weighted.olderDigest.isNotBlank()) {
+            sb.append("\n\nEarlier Conversation Memory (ALREADY ANSWERED, reference only, DO NOT re-answer):\n")
+                .append(weighted.olderDigest)
+        }
+        sb.append("<|im_end|>\n")
+
+        // Seed short few-shot calibration turns on fresh threads to anchor human tone immediately
+        if (weighted.verbatimTurns.isEmpty() && sessionMode == SessionMode.CHAT) {
+            val calibration = if (isVoiceCall) VOICE_FEW_SHOT_CALIBRATION else CHAT_FEW_SHOT_CALIBRATION
+            for (ex in calibration) {
+                sb.append("<|im_start|>user\n").append(ex.user).append("<|im_end|>\n")
+                sb.append("<|im_start|>assistant\n<think>\n</think>\n").append(ex.assistant).append("<|im_end|>\n")
+            }
+        }
+
+        for (turn in weighted.verbatimTurns) {
+            sb.append("<|im_start|>user\n").append(turn.user).append("<|im_end|>\n")
+            sb.append("<|im_start|>assistant\n<think>\n</think>\n").append(turn.assistant).append("<|im_end|>\n")
+        }
+
+        sb.append("<|im_start|>user\n")
+        if (screenContext.isNotBlank()) {
+            sb.append("Current Phone Screen Context:\n").append(screenContext.take(2200)).append("\n\n")
+        }
+        if (sourcesBlock.isNotBlank()) {
+            sb.append("Current Date: ").append(currentDateLabel).append("\n")
+            sb.append("Live Web Sources (synthesize the real facts accurately, highlight what's most interesting or why it matters, and ")
+            sb.append(if (isVoiceCall) "weave them smoothly into natural speech without bracket citations" else "cite inline as [1], [2]")
+            sb.append(". Never invent facts not in the sources):\n")
+            sb.append(sourcesBlock.trim()).append("\n\n")
+        }
+        if (searchFailed) {
+            if (isVoiceCall) {
+                sb.append("Notice: Live web search is currently unavailable (offline or blocked). ")
+                sb.append("Answer using your local knowledge, and mention naturally in one brief spoken phrase that live web search isn't working right now.\n\n")
+            } else {
+                sb.append("Notice: Live web search is currently unavailable (offline, blocked, or returned no live results). ")
+                sb.append("Answer using your local knowledge and any Offline Cache sources above, and briefly let the user know live web search isn't currently working.\n\n")
+            }
+        }
+        if (weighted.verbatimTurns.isNotEmpty()) {
+            sb.append("New message (answer ONLY this message, do not re-answer earlier turns):\n")
+        }
+        sb.append(userQuery.trim())
+        sb.append("<|im_end|>\n<|im_start|>assistant\n")
+        val preOpenThink = (thinkingLevel != ThinkingLevel.LOW && !isVoiceCall) || (isVoiceCall && sourcesBlock.isNotBlank())
+        if (!preOpenThink) {
+            sb.append("<think>\n</think>\n")
+        } else {
+            sb.append("<think>\n")
+        }
+        return sb.toString()
+    }
+
+    fun buildThinkingToAnswerPrompt(
+        userQuery: String,
+        thinkingNotes: String,
+        sourcesBlock: String = "",
+        searchFailed: Boolean = false,
+        isVoiceCall: Boolean = false
+    ): String {
+        val sb = StringBuilder()
+        sb.append("<|im_start|>system\n")
+        sb.append(STATIC_SYSTEM_PREFIX)
+        if (isVoiceCall) {
+            sb.append(VOICE_MODE_DIRECTIVE)
+        }
+        sb.append("\n\nWrite ONLY the clean, direct final answer for the user now. Do not show any thinking steps and do not repeat sentences.<|im_end|>\n")
+        sb.append("<|im_start|>user\n")
+        if (sourcesBlock.isNotBlank()) {
+            sb.append("Live Web Sources:\n").append(sourcesBlock.take(1800)).append("\n\n")
+        }
+        if (searchFailed) {
+            sb.append("Notice: Live web search is currently unavailable. Answer from local knowledge and briefly note that live web search isn't currently working.\n\n")
+        }
+        sb.append(userQuery.trim())
+        sb.append("<|im_end|>\n<|im_start|>assistant\n<think>\n")
+        sb.append(thinkingNotes.take(1400))
+        sb.append("\n</think>\n")
+        return sb.toString()
+    }
+
+    fun buildContinuationPrompt(
+        userQuery: String,
+        soFarText: String
+    ): String {
+        val tailAnchor = soFarText.takeLast(1200)
+        val sb = StringBuilder()
+        sb.append("<|im_start|>system\n")
+        sb.append(STATIC_SYSTEM_PREFIX)
+        sb.append("\n\nContinue seamlessly from the exact point where the previous output stopped. Do not repeat anything already written.<|im_end|>\n")
+        sb.append("<|im_start|>user\n").append(userQuery.take(600)).append("<|im_end|>\n")
+        sb.append("<|im_start|>assistant\n<think>\n</think>\n").append(tailAnchor)
+        return sb.toString()
+    }
+
+    fun buildGauntletAuditPrompt(
+        objective: String,
+        currentWork: String,
+        cycle: Int,
+        maxCycles: Int,
+        steeringDirectives: List<String> = emptyList()
+    ): String {
+        val sb = StringBuilder()
+        sb.append("<|im_start|>system\n")
+        sb.append("You are BlueOcean's Adversarial Project Auditor (Gauntlet Cycle $cycle of $maxCycles). ")
+        sb.append("Rigorously audit the work below against the user's objective for bugs, missing requirements, edge cases, incomplete code, or repetition. ")
+        sb.append("If the work is genuinely complete, accurate, and satisfies all user steering updates, start your response with the exact word VERIFIED followed by a 1-sentence summary. ")
+        sb.append("Otherwise, start with DEFECTS_FOUND and list the exact numbered flaws to fix.<|im_end|>\n")
+        sb.append("<|im_start|>user\n")
+        sb.append("Objective:\n").append(objective.take(900)).append("\n\n")
+        if (steeringDirectives.isNotEmpty()) {
+            sb.append("Live User Steering Updates (MUST be satisfied):\n")
+            steeringDirectives.forEach { sb.append("- ").append(it).append("\n") }
+            sb.append("\n")
+        }
+        sb.append("Current Work to Audit:\n").append(currentWork.take(3200))
+        sb.append("<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n")
+        return sb.toString()
+    }
+
+    fun buildGauntletFixPrompt(
+        objective: String,
+        previousWork: String,
+        auditFeedback: String,
+        cycle: Int,
+        steeringDirectives: List<String> = emptyList()
+    ): String {
+        val sb = StringBuilder()
+        sb.append("<|im_start|>system\n")
+        sb.append(STATIC_SYSTEM_PREFIX)
+        sb.append(TASK_MODE_DIRECTIVE)
+        sb.append("\n\nYou are executing Gauntlet Remediation Cycle $cycle. Fix EVERY defect identified by the auditor and apply all live user steering updates. Output the complete, upgraded solution (including full updated <blueocean_file name=\"...\"> files if applicable).<|im_end|>\n")
+        sb.append("<|im_start|>user\n")
+        sb.append("Objective:\n").append(objective.take(800)).append("\n\n")
+        if (steeringDirectives.isNotEmpty()) {
+            sb.append("Live User Steering Updates to Apply:\n")
+            steeringDirectives.forEach { sb.append("- ").append(it).append("\n") }
+            sb.append("\n")
+        }
+        sb.append("Previous Draft:\n").append(previousWork.take(2200)).append("\n\n")
+        sb.append("Auditor Defects to Fix:\n").append(auditFeedback.take(1100))
+        sb.append("<|im_end|>\n<|im_start|>assistant\n<think>\n")
+        return sb.toString()
+    }
+}
