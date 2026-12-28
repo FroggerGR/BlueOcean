@@ -118,16 +118,22 @@ private object WebPhotoLoader {
             .url(url)
             .header("User-Agent", ua)
             .header("Accept", "image/webp,image/jpeg,image/png,image/*;q=0.8")
-        if (sourceDomain.isNotBlank() && !sourceDomain.contains(" ")) {
+        if (sourceDomain.contains('.') && !sourceDomain.contains(' ')) {
             reqBuilder.header("Referer", "https://$sourceDomain/")
         }
         client.newCall(reqBuilder.build()).execute().use { resp ->
-            if (resp.code != 200) return false
+            if (resp.code != 200) {
+                android.util.Log.w("WebPhotoLoader", "HTTP ${resp.code} for $url")
+                return false
+            }
             val contentType = resp.header("Content-Type").orEmpty().lowercase()
             val allowedType = contentType.isBlank() ||
                 contentType.startsWith("image/") ||
                 contentType.contains("octet-stream")
-            if (!allowedType) return false
+            if (!allowedType) {
+                android.util.Log.w("WebPhotoLoader", "Rejected Content-Type '$contentType' for $url")
+                return false
+            }
             val body = resp.body ?: return false
             val tmp = File(dest.parentFile, "${dest.name}.tmp")
             body.byteStream().use { input ->
@@ -153,6 +159,8 @@ private object WebPhotoLoader {
             if (dest.exists()) dest.delete()
             tmp.renameTo(dest)
         }
+    }.onFailure { err ->
+        android.util.Log.w("WebPhotoLoader", "Download failed for $url: ${err.message}")
     }.getOrDefault(false)
 
     private fun decodeSampledBitmap(file: File, maxWidthPx: Int): android.graphics.Bitmap? = runCatching {
@@ -166,6 +174,8 @@ private object WebPhotoLoader {
         }
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         BitmapFactory.decodeFile(file.absolutePath, opts)
+    }.onFailure { err ->
+        android.util.Log.w("WebPhotoLoader", "Decode failed for ${file.name}: ${err.message}")
     }.getOrNull()
 
     private fun sha256Hex(text: String): String {

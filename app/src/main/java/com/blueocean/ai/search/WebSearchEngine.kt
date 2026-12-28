@@ -301,8 +301,8 @@ class WebSearchEngine(
                 } else null
                 val commonsJob: kotlinx.coroutines.Deferred<WebPhoto?>? = if (isPhotoReq) {
                     async {
-                        val pq = cleanQuery.split(' ').take(3).joinToString(" ")
-                        if (pq.length >= 3) withTimeoutOrNull(3_500L) { runCatching { queryWikimediaCommonsPhoto(pq) }.getOrNull() } else null
+                        val pq = cleanQuery.split(' ').filter { it.isNotBlank() }.take(6).joinToString(" ")
+                        if (pq.length >= 2) withTimeoutOrNull(3_500L) { runCatching { queryWikimediaCommonsPhoto(pq) }.getOrNull() } else null
                     }
                 } else null
 
@@ -673,14 +673,25 @@ class WebSearchEngine(
         val links = linkRegex.findAll(html).toList()
         val snips = snipRegex.findAll(html).toList()
         val out = mutableListOf<WebSource>()
+        var snipIdx = 0
         for (i in links.indices) {
             if (out.size >= maxResults) break
-            val rawUrl = HtmlContentExtractor.decodeEntities(links[i].groupValues[1])
+            val linkMatch = links[i]
+            val nextLinkStart = links.getOrNull(i + 1)?.range?.first ?: html.length
+            while (snipIdx < snips.size && snips[snipIdx].range.first < linkMatch.range.last) {
+                snipIdx++
+            }
+            val pairedSnip = if (snipIdx < snips.size && snips[snipIdx].range.first < nextLinkStart) {
+                snips[snipIdx].also { snipIdx++ }
+            } else {
+                null
+            }
+            val rawUrl = HtmlContentExtractor.decodeEntities(linkMatch.groupValues[1])
             val normalized = if (rawUrl.startsWith("//")) "https:$rawUrl" else rawUrl
             val cleanUrl = unwrapQueryParamUrl(normalized, "uddg") ?: normalized
             if (!cleanUrl.startsWith("https://")) continue
-            val title = HtmlContentExtractor.decodeEntities(links[i].groupValues[2].replace(Regex("<[^>]+>"), "")).trim()
-            val snippet = snips.getOrNull(i)?.groupValues?.getOrNull(1)
+            val title = HtmlContentExtractor.decodeEntities(linkMatch.groupValues[2].replace(Regex("<[^>]+>"), "")).trim()
+            val snippet = pairedSnip?.groupValues?.getOrNull(1)
                 ?.let { HtmlContentExtractor.decodeEntities(it.replace(Regex("<[^>]+>"), " ")).replace(Regex("\\s+"), " ").trim() }
                 .orEmpty()
             out += WebSource(
@@ -894,17 +905,17 @@ class WebSearchEngine(
         if (html.isBlank()) return emptyList()
         val queryTokens = query.lowercase(Locale.US)
             .split(Regex("[^a-z0-9]+"))
-            .filter { it.length >= 3 && it !in leadingNoiseWords }
+            .filter { it.length >= 2 && it !in leadingNoiseWords }
             .toSet()
-        val mAttrRegex = Regex("m=\"([^\"]*murl[^\"]*)\"", RegexOption.IGNORE_CASE)
+        val mAttrRegex = Regex("\\bm\\s*=\\s*[\"']([^\"']*murl[^\"']*)[\"']", RegexOption.IGNORE_CASE)
         val out = mutableListOf<WebPhoto>()
         val seen = HashSet<String>()
         for (match in mAttrRegex.findAll(html)) {
             if (out.size >= maxResults) break
             val decoded = HtmlContentExtractor.decodeEntities(match.groupValues[1])
             val obj = runCatching { JSONObject(decoded) }.getOrNull() ?: continue
-            val murl = obj.optString("murl").trim()
-            val turl = obj.optString("turl").trim()
+            val murl = obj.optString("murl").trim().replace("http://", "https://")
+            val turl = obj.optString("turl").trim().replace("http://", "https://")
             val rawImg = murl.takeIf { it.startsWith("https://", ignoreCase = true) }
                 ?: turl.takeIf { it.startsWith("https://", ignoreCase = true) }
                 ?: continue
@@ -938,7 +949,7 @@ class WebSearchEngine(
         client.newCall(req).execute().use { resp ->
             if (resp.code != 200) return emptyList()
             val body = resp.body?.source()?.let { src ->
-                src.request(160L * 1024L)
+                src.request(384L * 1024L)
                 src.buffer.clone().readUtf8()
             }.orEmpty()
             return parseBingImagesAsyncHtml(body, query, maxResults)
@@ -949,14 +960,20 @@ class WebSearchEngine(
         val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
         if (root.has("error")) return null
         val pages = root.optJSONObject("query")?.optJSONObject("pages") ?: return null
-        val keys = pages.keys()
-        while (keys.hasNext()) {
-            val page = pages.optJSONObject(keys.next()) ?: continue
+        val sortedPages = buildList {
+            val keys = pages.keys()
+            while (keys.hasNext()) {
+                pages.optJSONObject(keys.next())?.let { add(it) }
+            }
+        }.sortedBy { it.optInt("index", Int.MAX_VALUE) }
+        val unsupportedExts = listOf(".svg", ".pdf", ".tif", ".tiff", ".webm", ".ogv")
+        for (page in sortedPages) {
             val infoArr = page.optJSONArray("imageinfo") ?: continue
             val info = infoArr.optJSONObject(0) ?: continue
             val thumb = info.optString("thumburl").ifBlank { info.optString("url") }
             val descUrl = info.optString("descriptionurl").ifBlank { thumb }
-            if (thumb.startsWith("https://") && !thumb.endsWith(".svg", ignoreCase = true) && !thumb.endsWith(".pdf", ignoreCase = true)) {
+            val cleanPath = thumb.substringBefore('?').lowercase(Locale.US)
+            if (thumb.startsWith("https://") && unsupportedExts.none { cleanPath.endsWith(it) }) {
                 val title = page.optString("title").removePrefix("File:").substringBeforeLast('.').ifBlank { fallbackCaption }
                 return WebPhoto(
                     imageUrl = thumb,
