@@ -210,26 +210,37 @@ class GitHubAutoUpdater(private val context: Context) {
         }
 
         val client = buildClient(token)
-        val release = runCatching {
+        val fetchResult = runCatching {
             val req = Request.Builder()
                 .url("https://api.github.com/repos/$repo/releases/latest")
                 .header("Accept", "application/vnd.github+json")
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    error("GitHub API HTTP ${resp.code}")
+                    val hint = when {
+                        resp.code == 404 && token.isBlank() ->
+                            "Private repo requires a GitHub token in Controls (HTTP 404)."
+                        resp.code == 401 || resp.code == 403 ->
+                            "GitHub token invalid, expired, or missing repo scope (HTTP ${resp.code})."
+                        else -> "GitHub API HTTP ${resp.code}"
+                    }
+                    error(hint)
                 }
                 val body = resp.body?.string().orEmpty()
                 parseLatestReleaseJson(body)
             }
-        }.onFailure { err ->
+        }
+        val err = fetchResult.exceptionOrNull()
+        if (err != null) {
             Log.w(TAG, "Update check failed: ${err.message}")
             if (manualTrigger) {
                 publishState(AppUpdateState(UpdatePhase.ERROR, "Update check failed: ${err.message}"))
             }
-        }.getOrNull() ?: run {
+            return@withContext
+        }
+        val release = fetchResult.getOrNull() ?: run {
             if (manualTrigger) {
-                publishState(AppUpdateState(UpdatePhase.UP_TO_DATE, "BlueOcean v${BuildConfig.VERSION_NAME} is up to date."))
+                publishState(AppUpdateState(UpdatePhase.ERROR, "Latest release has no downloadable arm64 APK asset."))
             }
             return@withContext
         }
