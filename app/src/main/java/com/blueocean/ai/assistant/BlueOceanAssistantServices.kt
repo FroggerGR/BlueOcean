@@ -104,6 +104,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     private var capturedAppLabel: String = ""
     private var hasScreenshot: Boolean = false
     private var pendingAction: ScreenAction? = null
+    private var isDismissing: Boolean = false
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics
@@ -115,23 +116,27 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     }
 
     private fun dismissWithAnimation() {
+        if (isDismissing) return
         val sheet = sheetContainerView
         if (sheet == null) {
             finish()
             return
         }
+        isDismissing = true
         sheet.animate().cancel()
         sheet.animate()
             .translationY(dp(180).toFloat())
             .alpha(0f)
             .setDuration(180L)
             .setInterpolator(android.view.animation.AccelerateInterpolator())
-            .withEndAction { finish() }
+            .withEndAction {
+                isDismissing = false
+                finish()
+            }
             .start()
     }
 
     override fun onShow(args: Bundle?, showFlags: Int) {
-        super.onShow(args, showFlags)
         val fromKeyguard = args?.getBoolean("from_keyguard", false) == true
         window?.window?.let { w ->
             w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
@@ -142,6 +147,8 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             }
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         }
+        isDismissing = false
+        super.onShow(args, showFlags)
         sheetContainerView?.let { sheet ->
             sheet.animate().cancel()
             sheet.translationY = dp(180).toFloat()
@@ -163,6 +170,10 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
 
     override fun onHide() {
         sheetContainerView?.animate()?.cancel()
+        if (isDismissing) {
+            isDismissing = false
+            finish()
+        }
         glowView?.stopAnimation()
         voiceEngine?.stopListening()
         if (genJob?.isActive == true) {
@@ -352,9 +363,11 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             hide()
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 val (ok, msg) = ScreenInteractionBridge.executeAction(act)
-                responseView?.text = msg
-                if (ok) finish()
-            }, 150L)
+                if (!ok && msg.isNotBlank()) {
+                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                }
+                finish()
+            }, 220L)
         }
         confirmActionBtn = execBtn
         confirmRow.addView(execBtn)
@@ -492,11 +505,13 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             val screenCtx = capturedScreenContext.ifBlank {
                 ScreenInteractionBridge.readActiveScreenSummary(2000)
             }
+            val overlayTemplate = PromptBuilder.chatTemplateForModel(BlueOceanCoreRuntime.loadedModelId)
             val prompt = PromptBuilder.buildChatPrompt(
                 userQuery = query,
                 thinkingLevel = ThinkingLevel.LOW,
                 sessionMode = SessionMode.CHAT,
-                screenContext = screenCtx
+                screenContext = screenCtx,
+                chatTemplate = overlayTemplate
             )
             val acc = StringBuilder()
             var lastUiMs = 0L

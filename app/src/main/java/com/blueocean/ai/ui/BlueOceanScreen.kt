@@ -145,6 +145,10 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
         viewModel.resumePendingUpdateInstall()
     }
 
+    val roleRequestLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { }
+
     LaunchedEffect(state.entries.size) {
         if (state.entries.isNotEmpty()) {
             listState.animateScrollToItem(state.entries.lastIndex)
@@ -518,10 +522,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                             if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_ASSISTANT) &&
                                 !rm.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT)
                             ) {
-                                context.startActivity(
-                                    rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_ASSISTANT)
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
+                                roleRequestLauncher.launch(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_ASSISTANT))
                                 true
                             } else {
                                 false

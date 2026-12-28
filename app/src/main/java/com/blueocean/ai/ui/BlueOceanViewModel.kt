@@ -1382,7 +1382,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         isBackgroundProject: Boolean = false,
         onMidThinkSearch: (suspend (String) -> WebContextResult)? = null
     ): Triple<String, Double, WebContextResult?> {
-        val thinkingPreOpened = thinkingLevel != ThinkingLevel.LOW
+        val chatTemplate = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
+        val thinkingPreOpened = thinkingLevel != ThinkingLevel.LOW && chatTemplate == com.blueocean.ai.engine.ChatTemplate.CHATML
         var effectiveSourcesBlock = sourcesBlock
         var effectiveSearchFailed = searchFailedInitially
         var midSearchResult: WebContextResult? = null
@@ -1417,7 +1418,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 sourcesBlock = effectiveSourcesBlock,
                 learnedSkillsBlock = learnedSkillsBlock,
                 historyTurns = historyTurns,
-                searchFailed = effectiveSearchFailed
+                searchFailed = effectiveSearchFailed,
+                chatTemplate = chatTemplate
             )
             pass1 = streamSinglePass(
                 prompt = rePrompt,
@@ -1611,7 +1613,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 sourcesBlock = webCtx.sourcesBlock,
                 learnedSkillsBlock = learnedSkills,
                 historyTurns = historyTurns,
-                searchFailed = webCtx.searchFailed
+                searchFailed = webCtx.searchFailed,
+                chatTemplate = PromptBuilder.chatTemplateForModel(state.activeModelId)
             )
 
             val (buildWork, buildTps, _) = runUnlimitedGeneration(
