@@ -614,40 +614,51 @@ object PromptBuilder {
         thinkingNotes: String,
         sourcesBlock: String = "",
         searchFailed: Boolean = false,
-        isVoiceCall: Boolean = false
+        isVoiceCall: Boolean = false,
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML
     ): String {
         val sb = StringBuilder()
-        sb.append("<|im_start|>system\n")
-        sb.append(STATIC_SYSTEM_PREFIX)
-        if (isVoiceCall) {
-            sb.append(VOICE_MODE_DIRECTIVE)
+        val sys = buildString {
+            append(STATIC_SYSTEM_PREFIX)
+            if (isVoiceCall) append(VOICE_MODE_DIRECTIVE)
+            append("\n\nWrite ONLY the clean, direct final answer for the user now. Do not show any thinking steps and do not repeat sentences.")
         }
-        sb.append("\n\nWrite ONLY the clean, direct final answer for the user now. Do not show any thinking steps and do not repeat sentences.<|im_end|>\n")
-        sb.append("<|im_start|>user\n")
-        if (sourcesBlock.isNotBlank()) {
-            sb.append("Live Web Sources:\n").append(sourcesBlock.take(1800)).append("\n\n")
+        appendMessage(sb, chatTemplate, "system", sys)
+        val userMsg = buildString {
+            if (sourcesBlock.isNotBlank()) {
+                append("Live Web Sources:\n").append(sourcesBlock.take(1800)).append("\n\n")
+            }
+            if (searchFailed) {
+                append("Notice: Live web search is currently unavailable. Answer from local knowledge and briefly note that live web search isn't currently working.\n\n")
+            }
+            append(userQuery.trim())
         }
-        if (searchFailed) {
-            sb.append("Notice: Live web search is currently unavailable. Answer from local knowledge and briefly note that live web search isn't currently working.\n\n")
+        appendMessage(sb, chatTemplate, "user", userMsg)
+        if (chatTemplate == ChatTemplate.LLAMA3) {
+            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+        } else {
+            sb.append("<|im_start|>assistant\n<think>\n")
+            sb.append(thinkingNotes.take(1400))
+            sb.append("\n</think>\n")
         }
-        sb.append(userQuery.trim())
-        sb.append("<|im_end|>\n<|im_start|>assistant\n<think>\n")
-        sb.append(thinkingNotes.take(1400))
-        sb.append("\n</think>\n")
         return sb.toString()
     }
 
     fun buildContinuationPrompt(
         userQuery: String,
-        soFarText: String
+        soFarText: String,
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML
     ): String {
         val tailAnchor = soFarText.takeLast(1200)
         val sb = StringBuilder()
-        sb.append("<|im_start|>system\n")
-        sb.append(STATIC_SYSTEM_PREFIX)
-        sb.append("\n\nContinue seamlessly from the exact point where the previous output stopped. Do not repeat anything already written.<|im_end|>\n")
-        sb.append("<|im_start|>user\n").append(userQuery.take(600)).append("<|im_end|>\n")
-        sb.append("<|im_start|>assistant\n<think>\n</think>\n").append(tailAnchor)
+        val sys = "$STATIC_SYSTEM_PREFIX\n\nContinue seamlessly from the exact point where the previous output stopped. Do not repeat anything already written."
+        appendMessage(sb, chatTemplate, "system", sys)
+        appendMessage(sb, chatTemplate, "user", userQuery.take(600))
+        if (chatTemplate == ChatTemplate.LLAMA3) {
+            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n").append(tailAnchor)
+        } else {
+            sb.append("<|im_start|>assistant\n<think>\n</think>\n").append(tailAnchor)
+        }
         return sb.toString()
     }
 
