@@ -34,11 +34,10 @@ class V209SwarmVoiceCanvasTestSuite {
         )
         var contSum = 0L
         var paraSum = 0L
-        val iterations = 100
-        repeat(iterations) {
+        repeat(100) {
             for ((cur, next, isPara) in samples) {
                 val ms = policy.nextPauseMs(cur, next, isPara)
-                assertTrue("Pause $ms < 200ms", ms in 200L..900L)
+                assertTrue("Pause $ms out of [200, 900]", ms in 200L..900L)
                 if (cur == "Sure.") contSum += ms
                 if (isPara) paraSum += ms
             }
@@ -51,15 +50,10 @@ class V209SwarmVoiceCanvasTestSuite {
         val seg = VoiceSpeechSegmenter()
         val emitted = mutableListOf<String>()
 
-        // Simulate streaming chunks where a markdown link collapses mid-stream + abbreviations + trailing fragment
         val steps = listOf(
             "Dr. Smith checked U.S. radar at 3.14 a.m. in [Report](https://example.com/long-url",
-            "Dr. Smith checked U.S. radar at 3.14 a.m. in [Report](https://example.com/long-url). Then J. K. confirmed v2.0.9 worked.
-
-",
-            "Dr. Smith checked U.S. radar at 3.14 a.m. in [Report](https://example.com/long-url). Then J. K. confirmed v2.0.9 worked.
-
-Final unpunctuated trailing words"
+            "Dr. Smith checked U.S. radar at 3.14 a.m. in [Report](https://example.com/long-url). Then J. K. confirmed v2.0.9 worked.\n\n",
+            "Dr. Smith checked U.S. radar at 3.14 a.m. in [Report](https://example.com/long-url). Then J. K. confirmed v2.0.9 worked.\n\nFinal unpunctuated trailing words"
         )
         for (raw in steps) {
             val clean = VoiceResponseSanitizer.sanitizeForSpeech(raw, preserveParagraphBreaks = true)
@@ -116,6 +110,7 @@ Final unpunctuated trailing words"
                         url = "https://example.org/report-${q.hashCode()}",
                         domain = "example.org",
                         snippet = "On Dec 28, 2026, bombers departed Barksdale AFB at 02:15 UTC.",
+                        provider = "test",
                         fullText = "On Dec 28, 2026, bombers departed Barksdale AFB at 02:15 UTC toward the Gulf."
                     )
                 ) to emptyList()
@@ -151,10 +146,17 @@ Final unpunctuated trailing words"
         assertTrue(intent.hasTimeSlider)
         assertEquals("blue", intent.theme)
 
-        // Broken/truncated local LLM output with CDN tag must fall back cleanly to offline interactive map
         val brokenModelOut = "<script src=\"https://cdn.example.com/lib.js\"></script><script>function broken( {"
         val groundedSources = listOf(
-            WebSource(1, "Airbase Update", "https://news.example.com/1", "news.example.com", "Aircraft launched from Whiteman and Barksdale.", "")
+            WebSource(
+                index = 1,
+                title = "Airbase Update",
+                url = "https://news.example.com/1",
+                domain = "news.example.com",
+                snippet = "Aircraft launched from Whiteman and Barksdale.",
+                provider = "test",
+                fullText = ""
+            )
         )
         val payload = CanvasPreviewEngine.buildFallbackOrBestCanvas(brokenModelOut, benchmark, groundedSources)
         assertNotNull(payload)
@@ -166,7 +168,6 @@ Final unpunctuated trailing words"
         assertTrue(payload.html.contains("SOURCE-GROUNDED BASES"))
         assertFalse(payload.html.contains("https://cdn.example.com"))
 
-        // Offline fallback with zero sources must explicitly label routes illustrative
         val unverifiedPayload = CanvasPreviewEngine.buildFallbackOrBestCanvas("", benchmark, emptyList())
         assertTrue(unverifiedPayload.html.contains("ILLUSTRATIVE / UNVERIFIED ROUTES"))
     }
