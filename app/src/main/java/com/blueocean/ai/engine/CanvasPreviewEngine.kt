@@ -776,23 +776,25 @@ $html
         }
 
         if (!html.contains("Content-Security-Policy", ignoreCase = true)) {
+            val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
+            val htmlMatch = Regex("<html[^>]*>", RegexOption.IGNORE_CASE).find(html)
             html = when {
-                html.contains("<head>", ignoreCase = true) ->
-                    Regex("<head>", RegexOption.IGNORE_CASE).replaceFirst(html) { "<head>\n$OFFLINE_CSP_META" }
-                html.contains("<head ", ignoreCase = true) ->
-                    Regex("<head[^>]*>", RegexOption.IGNORE_CASE).replaceFirst(html) { "${it.value}\n$OFFLINE_CSP_META" }
-                html.contains("<html", ignoreCase = true) ->
-                    Regex("<html[^>]*>", RegexOption.IGNORE_CASE).replaceFirst(html) { "${it.value}\n<head>\n$OFFLINE_CSP_META\n</head>" }
+                headMatch != null ->
+                    html.replaceRange(headMatch.range, "${headMatch.value}\n$OFFLINE_CSP_META")
+                htmlMatch != null ->
+                    html.replaceRange(htmlMatch.range, "${htmlMatch.value}\n<head>\n$OFFLINE_CSP_META\n</head>")
                 else -> "$OFFLINE_CSP_META\n$html"
             }
         }
 
         if (!html.contains(KIT_MARKER_ATTR)) {
+            val closeHeadMatch = Regex("</head>", RegexOption.IGNORE_CASE).find(html)
+            val bodyMatch = Regex("<body[^>]*>", RegexOption.IGNORE_CASE).find(html)
             html = when {
-                html.contains("</head>", ignoreCase = true) ->
-                    Regex("</head>", RegexOption.IGNORE_CASE).replaceFirst(html) { "$kitTag\n</head>" }
-                html.contains("<body", ignoreCase = true) ->
-                    Regex("<body[^>]*>", RegexOption.IGNORE_CASE).replaceFirst(html) { "${it.value}\n$kitTag" }
+                closeHeadMatch != null ->
+                    html.replaceRange(closeHeadMatch.range, "$kitTag\n${closeHeadMatch.value}")
+                bodyMatch != null ->
+                    html.replaceRange(bodyMatch.range, "${bodyMatch.value}\n$kitTag")
                 else -> "$kitTag\n$html"
             }
         }
