@@ -99,7 +99,7 @@ class SwarmExecutor(
                 researchWorker.id,
                 AgentTaskStatus.VERIFIED,
                 1.0f,
-                if (searchFailed) "Offline fallback (0 sources)" else "\${allSources.size} sources found",
+                if (searchFailed) "Offline fallback (0 sources)" else "${allSources.size} sources found",
                 notifyDone = true
             )
 
@@ -110,14 +110,14 @@ class SwarmExecutor(
                     extractorWorker.id,
                     AgentTaskStatus.VERIFIED,
                     1.0f,
-                    if (factCount > 0) "\$factCount key facts extracted" else "No dated facts found",
+                    if (factCount > 0) "$factCount key facts extracted" else "No dated facts found",
                     notifyDone = true
                 )
             }
         }
 
         val sourcesBlock = allSources.joinToString("\n\n") { s ->
-            "[\${s.index}] \${s.title} (\${s.domain})\n\${s.fullText.ifBlank { s.snippet }.take(700)}"
+            "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(700)}"
         }
 
         // Phase 2: Serialized local LLM workers
@@ -179,7 +179,7 @@ class SwarmExecutor(
             .take(90)
         if (base.isBlank()) return emptyList()
         val keywords = com.blueocean.ai.search.WebSearchEngine.extractSearchKeywords(base).ifBlank { base }
-        return listOf(keywords, "\$keywords timeline locations origin").distinct()
+        return listOf(keywords, "$keywords timeline locations origin").distinct()
     }
 
     companion object {
@@ -197,7 +197,7 @@ class SwarmExecutor(
                 for (s in sentences) {
                     val clean = s.trim()
                     if (clean.length in 25..240 && dateOrYearRegex.containsMatchIn(clean)) {
-                        bullets += "- [\${src.index}] \$clean"
+                        bullets += "- [${src.index}] $clean"
                         if (bullets.size >= maxFacts) break
                     }
                 }
@@ -206,7 +206,7 @@ class SwarmExecutor(
             if (bullets.isEmpty()) {
                 sources.take(maxFacts).forEach { src ->
                     val snip = src.snippet.ifBlank { src.title }.trim().take(200)
-                    if (snip.isNotBlank()) bullets += "- [\${src.index}] \$snip"
+                    if (snip.isNotBlank()) bullets += "- [${src.index}] $snip"
                 }
             }
             return bullets.joinToString("\n")

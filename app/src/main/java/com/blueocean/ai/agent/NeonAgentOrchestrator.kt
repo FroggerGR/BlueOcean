@@ -387,11 +387,11 @@ object NeonAgentOrchestrator {
         val labels = workers.map { it.role.spokenLabel }.distinct()
         val joined = when (labels.size) {
             0 -> "helper workers"
-            1 -> "\${labels[0]} worker"
-            2 -> "\${labels[0]} and \${labels[1]} workers"
-            else -> labels.dropLast(1).joinToString(", ") + ", and \${labels.last()} workers"
+            1 -> "${labels[0]} worker"
+            2 -> "${labels[0]} and ${labels[1]} workers"
+            else -> labels.dropLast(1).joinToString(", ") + ", and ${labels.last()} workers"
         }
-        return "I've spun up \$joined on that in the background. You can keep talking to me while they work, and I'll drop the live result right into your chat."
+        return "I've spun up $joined on that in the background. You can keep talking to me while they work, and I'll drop the live result right into your chat."
     }
 
 }

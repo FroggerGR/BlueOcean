@@ -1139,7 +1139,7 @@ class VoiceEngine(private val context: Context) {
         val preset = activePreset
         val (myTurn, id) = synchronized(turnLock) {
             val t = turnEpoch.get()
-            val uid = "bo_t\${t}_\${System.nanoTime()}"
+            val uid = "bo_t${t}_${System.nanoTime()}"
             utteranceTexts[uid] = clean
             activeUtteranceCount.incrementAndGet()
             t to uid

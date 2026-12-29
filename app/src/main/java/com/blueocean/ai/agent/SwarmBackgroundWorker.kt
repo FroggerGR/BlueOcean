@@ -24,7 +24,7 @@ class SwarmBackgroundWorker(
         val objective = inputData.getString(KEY_OBJECTIVE).orEmpty()
         val db = BlueOceanDb(applicationContext)
         if (taskId > 0) {
-            db.updateTask(taskId, AgentTaskStatus.RUNNING, 0.25f, "Researching: \$objective")
+            db.updateTask(taskId, AgentTaskStatus.RUNNING, 0.25f, "Researching: $objective")
             val outcome = runCatching {
                 BlueOceanCoreRuntime.searchEngine.searchAndFetch(
                     query = objective,
@@ -34,7 +34,7 @@ class SwarmBackgroundWorker(
             val sources = outcome?.sources.orEmpty()
             val facts = SwarmExecutor.extractFactsAndTimeline(sources, maxFacts = 4)
             val summary = if (sources.isNotEmpty()) {
-                "Found \${sources.size} sources.\n\$facts".take(360)
+                "Found ${sources.size} sources.\n$facts".take(360)
             } else {
                 "Background check completed offline (0 live sources)."
             }

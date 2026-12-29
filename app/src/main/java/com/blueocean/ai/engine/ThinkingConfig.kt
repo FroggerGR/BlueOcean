@@ -386,10 +386,10 @@ object VoiceResponseSanitizer {
         if (s.isBlank()) return ""
         s = s.replace(canvasBlockRegex) { m ->
             val title = m.groupValues[1].trim().ifBlank { "interactive preview" }
-            "I built the \$title canvas preview for you in chat. "
+            "I built the $title canvas preview for you in chat. "
         }
         s = s.replace(fileBlockRegex) { m ->
-            "I created \${m.groupValues[1].trim()} for you. "
+            "I created ${m.groupValues[1].trim()} for you. "
         }
         s = s.replace(codeBlockRegex, " I've placed the code in your chat. ")
         s = s.replace(stageDirectionRegex, "")

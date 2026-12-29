@@ -315,10 +315,10 @@ object CanvasPreviewEngine {
     }
 
     private fun countOpenTag(html: String, tag: String): Int =
-        Regex("<\$tag\\b[^>]*>", RegexOption.IGNORE_CASE).findAll(html).count()
+        Regex("<$tag\\b[^>]*>", RegexOption.IGNORE_CASE).findAll(html).count()
 
     private fun countCloseTag(html: String, tag: String): Int =
-        Regex("</\$tag\\s*>", RegexOption.IGNORE_CASE).findAll(html).count()
+        Regex("</$tag\\s*>", RegexOption.IGNORE_CASE).findAll(html).count()
 
     private fun extractScriptBodies(html: String): String =
         scriptBodyRegex.findAll(html).joinToString("\n") { it.groupValues[1] }
