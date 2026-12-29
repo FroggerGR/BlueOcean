@@ -181,15 +181,15 @@ object CanvasPreviewEngine {
                 <head>
                   <meta charset="UTF-8">
                   <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
-                  <title>\${escapeHtml(title)}</title>
-                  \$OFFLINE_CSP_META
+                  <title>${escapeHtml(title)}</title>
+                  $OFFLINE_CSP_META
                   <style>
                     * { box-sizing: border-box; }
                     html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #040B18; color: #E2F1FF; font-family: system-ui, -apple-system, sans-serif; overflow: hidden; }
                   </style>
                 </head>
                 <body>
-                \$html
+                $html
                 </body>
                 </html>
             """.trimIndent()
@@ -203,12 +203,12 @@ object CanvasPreviewEngine {
         if (!html.contains("Content-Security-Policy", ignoreCase = true)) {
             val headClose = html.indexOf("</head>", ignoreCase = true)
             if (headClose >= 0) {
-                html = html.substring(0, headClose) + "\n\$OFFLINE_CSP_META\n" + html.substring(headClose)
+                html = html.substring(0, headClose) + "\n$OFFLINE_CSP_META\n" + html.substring(headClose)
             } else {
                 val htmlOpenEnd = html.indexOf('>', html.indexOf("<html", ignoreCase = true).coerceAtLeast(0))
                 if (htmlOpenEnd >= 0) {
                     html = html.substring(0, htmlOpenEnd + 1) +
-                        "\n<head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\">\$OFFLINE_CSP_META</head>\n" +
+                        "\n<head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\">$OFFLINE_CSP_META</head>\n" +
                         html.substring(htmlOpenEnd + 1)
                 }
             }
@@ -244,7 +244,7 @@ object CanvasPreviewEngine {
             val repaired = sanitizeAndRepairHtml(extracted, intent.title)
             if (isRenderableHtml(repaired)) {
                 return CanvasPayload(
-                    id = "cv_\${System.currentTimeMillis()}",
+                    id = "cv_${System.currentTimeMillis()}",
                     title = intent.title,
                     kind = intent.kind,
                     html = repaired,
@@ -260,7 +260,7 @@ object CanvasPreviewEngine {
             else -> buildGenericInteractiveCanvasHtml(intent.title, userPrompt, sourceSummary)
         }
         return CanvasPayload(
-            id = "cv_\${System.currentTimeMillis()}",
+            id = "cv_${System.currentTimeMillis()}",
             title = intent.title,
             kind = intent.kind,
             html = sanitizeAndRepairHtml(fallbackHtml, intent.title),
@@ -382,7 +382,7 @@ object CanvasPreviewEngine {
     )
 
     private fun resolveOriginsFromSources(sources: List<WebSource>): Pair<List<AirbaseOrigin>, Boolean> {
-        val corpus = sources.joinToString(" ") { "\${it.title} \${it.snippet} \${it.fullText}" }.lowercase(Locale.US)
+        val corpus = sources.joinToString(" ") { "${it.title} ${it.snippet} ${it.fullText}" }.lowercase(Locale.US)
         val catalog = listOf(
             AirbaseOrigin("Whiteman AFB, MO", "WHITEMAN", -93.55, 38.73, 0, 195),
             AirbaseOrigin("Barksdale AFB, LA", "BARKSDALE", -93.66, 32.50, 22, 180),
@@ -403,7 +403,7 @@ object CanvasPreviewEngine {
         val (origins, verifiedBases) = resolveOriginsFromSources(sources)
         val badgeText = if (verifiedBases) "SOURCE-GROUNDED BASES" else "ILLUSTRATIVE / UNVERIFIED ROUTES"
         val originsJs = origins.joinToString(",") { o ->
-            "{name:\"\${escapeJs(o.name)}\",code:\"\${escapeJs(o.code)}\",lon:\${o.lon},lat:\${o.lat},d:\${o.departMin},a:\${o.arriveMin}}"
+            "{name:\"${escapeJs(o.name)}\",code:\"${escapeJs(o.code)}\",lon:${o.lon},lat:${o.lat},d:${o.departMin},a:${o.arriveMin}}"
         }
         val subtitle = if (sources.isNotEmpty()) {
             escapeHtml(sources.take(2).joinToString(" · ") { it.domain })
@@ -417,8 +417,8 @@ object CanvasPreviewEngine {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
-<title>\${escapeHtml(title)}</title>
-\$OFFLINE_CSP_META
+<title>${escapeHtml(title)}</title>
+$OFFLINE_CSP_META
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
@@ -464,8 +464,8 @@ object CanvasPreviewEngine {
 </head>
 <body>
   <div class="hud-top">
-    <div class="title">\${escapeHtml(title)}</div>
-    <div class="badge">\$badgeText</div>
+    <div class="title">${escapeHtml(title)}</div>
+    <div class="badge">$badgeText</div>
   </div>
   <div class="stage"><canvas id="mapCanvas"></canvas></div>
   <div class="controls">
@@ -475,7 +475,7 @@ object CanvasPreviewEngine {
       <input id="timeSlider" type="range" min="0" max="260" step="0.5" value="0" aria-label="Time scale">
       <div class="time-readout" id="timeReadout">T+00:00</div>
     </div>
-    <div class="foot">\$subtitle</div>
+    <div class="foot">$subtitle</div>
   </div>
 <script>
 (function(){
@@ -486,7 +486,7 @@ object CanvasPreviewEngine {
   const speedBtn = document.getElementById('speedBtn');
   const readout = document.getElementById('timeReadout');
 
-  const origins = [\$originsJs];
+  const origins = [$originsJs];
   const target = { name: "Havana / W. Cuba", lon: -82.36, lat: 23.11 };
   const MAX_T = 260;
   const speeds = [0.5, 1, 2, 4];
@@ -690,8 +690,8 @@ object CanvasPreviewEngine {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>\${escapeHtml(title)}</title>
-\$OFFLINE_CSP_META
+<title>${escapeHtml(title)}</title>
+$OFFLINE_CSP_META
 <style>
   html,body{margin:0;width:100%;height:100%;background:#040B18;color:#E2F1FF;font-family:system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
   .top{padding:10px 12px;font-size:13px;font-weight:600;display:flex;justify-content:space-between}
@@ -700,7 +700,7 @@ object CanvasPreviewEngine {
 </style>
 </head>
 <body>
-  <div class="top"><span>\${escapeHtml(title)}</span><span class="sub">\${escapeHtml(sourceSummary)}</span></div>
+  <div class="top"><span>${escapeHtml(title)}</span><span class="sub">${escapeHtml(sourceSummary)}</span></div>
   <canvas id="c"></canvas>
 <script>
 (function(){
@@ -729,8 +729,8 @@ object CanvasPreviewEngine {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>\${escapeHtml(title)}</title>
-\$OFFLINE_CSP_META
+<title>${escapeHtml(title)}</title>
+$OFFLINE_CSP_META
 <style>
   html,body{margin:0;width:100%;height:100%;background:#040B18;color:#E2F1FF;font-family:system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
   .hdr{padding:10px 12px 4px;font-size:13px;font-weight:600}
@@ -741,8 +741,8 @@ object CanvasPreviewEngine {
 </style>
 </head>
 <body>
-  <div class="hdr">\${escapeHtml(title)}</div>
-  <div class="sub">\${escapeHtml(sourceSummary.ifBlank { prompt.take(64) })}</div>
+  <div class="hdr">${escapeHtml(title)}</div>
+  <div class="sub">${escapeHtml(sourceSummary.ifBlank { prompt.take(64) })}</div>
   <canvas id="c"></canvas>
   <div class="bar"><span style="font-size:11px;color:#7DD3FC">Scale</span><input id="s" type="range" min="1" max="100" value="45"></div>
 <script>

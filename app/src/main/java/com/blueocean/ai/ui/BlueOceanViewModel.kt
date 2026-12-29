@@ -724,7 +724,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 if ((activeWebCtx.photos.isNotEmpty() || activeWebCtx.sources.isNotEmpty()) && voiceState.value.isVoiceCallActive) {
                     _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
                 }
-                spokenCursor.set(0)
+                segmenter.reset()
                 val rePrompt = PromptBuilder.buildChatPrompt(
                     userQuery = spokenQuery,
                     thinkingLevel = ThinkingLevel.LOW,
@@ -763,7 +763,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     isVoiceCall = true,
                     chatTemplate = voiceTemplate
                 )
-                spokenCursor.set(0)
+                segmenter.reset()
                 pass = streamSinglePass(
                     prompt = synthPrompt,
                     maxTokens = 220,
@@ -2418,7 +2418,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
 
-            val materialized = FileArtifactEngine.extractAndMaterialize(appContext, result.finalAnswer)
+            val materialized = FileArtifactEngine.extractAndMaterialize(appContext, result.finalAnswer, userPrompt = objective, isTaskMode = true)
 
             finishAndPersist(
                 threadId = threadId,
