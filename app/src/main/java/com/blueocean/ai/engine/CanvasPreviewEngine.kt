@@ -304,7 +304,7 @@ object CanvasPreviewEngine {
 
     private fun inferTitle(prompt: String, kind: CanvasKind): String {
         val clean = prompt
-            .replace(Regex("^(?:please\s+)?(?:build|create|make|generate|design|draw|animate|visualize)\s+(?:me\s+)?(?:a|an|the)?\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^(?:please\\s+)?(?:build|create|make|generate|design|draw|animate|visualize)\\s+(?:me\\s+)?(?:a|an|the)?\\s*", RegexOption.IGNORE_CASE), "")
             .replace(Regex("[.?!].*$"), "")
             .trim()
         return if (clean.length in 4..46) {
