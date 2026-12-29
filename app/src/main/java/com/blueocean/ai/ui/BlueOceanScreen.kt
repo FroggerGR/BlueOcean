@@ -80,7 +80,9 @@ import com.blueocean.ai.ui.components.AskBarCapsule
 import com.blueocean.ai.ui.components.BlueWaveLogo
 import com.blueocean.ai.ui.components.CitationPrismPeek
 import com.blueocean.ai.ui.components.MiniVoiceCallBar
+import com.blueocean.ai.ui.components.CanvasPreviewCard
 import com.blueocean.ai.ui.components.OnlinePhotoGallery
+import com.blueocean.ai.ui.components.SwarmWorkerStrip
 import com.blueocean.ai.ui.components.OnlinePhotoLightbox
 import com.blueocean.ai.ui.components.SourceCardStrip
 import com.blueocean.ai.ui.components.SpatialControlPanel
@@ -354,6 +356,10 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                     fontSize = 11.5.sp
                                 )
                             }
+                            if (entry.swarmWorkers.isNotEmpty()) {
+                                Spacer(Modifier.height(8.dp))
+                                SwarmWorkerStrip(workers = entry.swarmWorkers)
+                            }
                             if (entry.sources.isNotEmpty()) {
                                 Spacer(Modifier.height(12.dp))
                                 SourceCardStrip(
@@ -377,6 +383,13 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                 sources = entry.sources,
                                 onCitationTap = { viewModel.peekSource(it) }
                             )
+                            entry.canvasPayload?.let { canvas ->
+                                Spacer(Modifier.height(12.dp))
+                                CanvasPreviewCard(
+                                    payload = canvas,
+                                    onExportHtml = { viewModel.exportCanvasHtml(it) }
+                                )
+                            }
                             if (entry.artifacts.isNotEmpty()) {
                                 Spacer(Modifier.height(12.dp))
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

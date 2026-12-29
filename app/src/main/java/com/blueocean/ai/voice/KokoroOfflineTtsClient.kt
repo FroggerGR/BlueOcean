@@ -11,23 +11,29 @@ import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+data class SynthesizedUtterance(
+    val pcm16: ShortArray,
+    val sampleRate: Int,
+    val frameCount: Int
+)
 
 /**
  * 100% On-Device Neural TTS client powered by Kokoro-82M v1.0 (int8) via Sherpa-ONNX.
- * - Zero internet / cloud calls during synthesis or playback.
- * - Full-bandwidth 24 kHz PCM playback using AudioAttributes.USAGE_ASSISTANT (eliminates
- *   narrowband telephony/tinny audio quality).
- * - Streaming chunk callback with instant barge-in cancellation (returning 0 halts ONNX
- *   generation immediately on the next frame).
+ * - Supports pipelined synthesis (synthesizePcm on synth thread while writePcmBlocking plays on playback thread)
+ * - Uses a ~1.2s persistent AudioTrack ring buffer to eliminate underruns/choppiness
+ * - Supports dynamic inter-sentence silence strictly bounded to [200ms, 900ms]
+ * - Drains AudioTrack playback head before turn completion so final syllables are never clipped
  */
 class KokoroOfflineTtsClient(private val context: Context) {
 
     companion object {
         private const val TAG = "BlueOceanKokoroTTS"
         private const val DEFAULT_SAMPLE_RATE = 24_000
-        // Keep at 2 threads so Kokoro doesn't oversubscribe Snapdragon big cores while llama.cpp decodes
         private const val NUM_THREADS = 2
-        private const val INTER_SENTENCE_PAD_SEC = 0.035f
+        private const val TARGET_BUFFER_SECONDS = 1.2f
+        private const val WRITE_CHUNK_FRAMES = 2048
     }
 
     private val installer = KokoroModelInstaller(context)
@@ -36,13 +42,15 @@ class KokoroOfflineTtsClient(private val context: Context) {
     @Volatile private var offlineTts: OfflineTts? = null
     @Volatile private var activeTrack: AudioTrack? = null
     @Volatile private var activeTrackSampleRate: Int = 0
-    private val cancelled = AtomicBoolean(false)
+    @Volatile private var totalFramesSubmitted: Long = 0L
+    private val playbackEpoch = AtomicInteger(0)
 
     fun isModelInstalled(): Boolean = installer.isInstalled()
 
     fun isLoaded(): Boolean = offlineTts != null
 
-    /** Loads the Kokoro-82M ONNX graph into memory if installed on disk. Safe to call repeatedly. */
+    fun currentPlaybackEpoch(): Int = playbackEpoch.get()
+
     fun ensureLoaded(): Boolean {
         if (offlineTts != null) return true
         if (!installer.isInstalled()) return false
@@ -69,8 +77,8 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 )
                 val config = OfflineTtsConfig(
                     model = modelConfig,
-                    maxNumSentences = 2,
-                    silenceScale = 0.14f
+                    maxNumSentences = 1,
+                    silenceScale = 0.45f
                 )
                 val engine = OfflineTts(assetManager = null, config = config)
                 offlineTts = engine
@@ -97,12 +105,14 @@ class KokoroOfflineTtsClient(private val context: Context) {
             runCatching { existing?.release() }
             activeTrack = null
             activeTrackSampleRate = 0
+            totalFramesSubmitted = 0L
 
             val minBuf = AudioTrack.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(sampleRate / 5)
+            ).coerceAtLeast(sampleRate)
+            val targetBytes = maxOf(minBuf * 4, (sampleRate * 2 * TARGET_BUFFER_SECONDS).toInt())
 
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
@@ -118,7 +128,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(targetBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
 
@@ -130,6 +140,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
             track.play()
             activeTrack = track
             activeTrackSampleRate = sampleRate
+            totalFramesSubmitted = 0L
             return track
         }
     }
@@ -139,6 +150,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
             val track = activeTrack
             activeTrack = null
             activeTrackSampleRate = 0
+            totalFramesSubmitted = 0L
             runCatching {
                 track?.pause()
                 track?.flush()
@@ -149,9 +161,10 @@ class KokoroOfflineTtsClient(private val context: Context) {
     }
 
     fun stopPlayback() {
-        cancelled.set(true)
+        playbackEpoch.incrementAndGet()
         synchronized(trackLock) {
             val track = activeTrack
+            totalFramesSubmitted = 0L
             if (track != null) {
                 runCatching {
                     if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
@@ -164,82 +177,134 @@ class KokoroOfflineTtsClient(private val context: Context) {
         }
     }
 
-    /**
-     * Synthesizes and streams [text] on the calling background thread using [speakerId] and [speed].
-     * Reuses a persistent AudioTrack across sentences for near-zero inter-sentence gaps.
-     * Returns true if playback completed (or was cleanly interrupted by barge-in), false if Kokoro
-     * is not ready or failed so caller can fall back to local offline Google TTS.
-     */
-    fun speakBlocking(
+    /** Synthesizes [text] into PCM16 on the synth thread so sentence N+1 can pre-synthesize during sentence N playback. */
+    fun synthesizePcm(
         text: String,
         speakerId: Int,
         speed: Float,
-        onPlaybackStarted: () -> Unit,
         externalCancelled: () -> Boolean = { false }
-    ): Boolean {
-        if (!ensureLoaded()) return false
-        val engine = offlineTts ?: return false
-        cancelled.set(false)
-        if (externalCancelled()) return true
+    ): SynthesizedUtterance? {
+        if (!ensureLoaded()) return null
+        val engine = offlineTts ?: return null
+        if (externalCancelled()) return null
 
         val sampleRate = runCatching { engine.sampleRate() }.getOrDefault(DEFAULT_SAMPLE_RATE)
             .takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
-
-        val track = obtainOrCreateTrack(sampleRate) ?: return false
-        val playbackNotified = AtomicBoolean(false)
+        val chunks = mutableListOf<ShortArray>()
+        var totalSamples = 0
 
         return try {
-            var totalFramesWritten = 0L
-            var writeFailed = false
-
             engine.generateWithCallback(
                 text = text,
                 sid = speakerId,
                 speed = speed.coerceIn(0.80f, 1.35f)
             ) { samples ->
-                if (cancelled.get() || externalCancelled()) {
-                    return@generateWithCallback 0
-                }
+                if (externalCancelled()) return@generateWithCallback 0
                 if (samples.isEmpty()) return@generateWithCallback 1
-                if (playbackNotified.compareAndSet(false, true)) {
-                    onPlaybackStarted()
-                }
-                val pcm16 = floatToPcm16(samples)
-                val written = track.write(pcm16, 0, pcm16.size, AudioTrack.WRITE_BLOCKING)
-                if (written > 0) {
-                    totalFramesWritten += written
-                } else if (written < 0 && !cancelled.get() && !externalCancelled()) {
-                    writeFailed = true
-                    Log.w(TAG, "AudioTrack.write failed with code $written — releasing track")
-                    return@generateWithCallback 0
-                }
-                if (cancelled.get() || externalCancelled()) 0 else 1
+                val pcm = floatToPcm16(samples)
+                chunks += pcm
+                totalSamples += pcm.size
+                if (externalCancelled()) 0 else 1
             }
-
-            if (writeFailed) {
-                releaseTrack()
-                return false
+            if (externalCancelled() || totalSamples == 0) return null
+            val merged = ShortArray(totalSamples)
+            var offset = 0
+            for (c in chunks) {
+                System.arraycopy(c, 0, merged, offset, c.size)
+                offset += c.size
             }
-
-            val wasCancelled = cancelled.get() || externalCancelled()
-            if (!wasCancelled && totalFramesWritten > 0L) {
-                // Tight micro-breath (~35 ms) keeps human cadence without robotic pauses
-                val silenceSamples = ShortArray((sampleRate * INTER_SENTENCE_PAD_SEC).toInt())
-                runCatching {
-                    track.write(silenceSamples, 0, silenceSamples.size, AudioTrack.WRITE_BLOCKING)
-                }
-            } else if (wasCancelled) {
-                runCatching {
-                    track.pause()
-                    track.flush()
-                }
-            }
-            true
+            SynthesizedUtterance(merged, sampleRate, totalSamples)
         } catch (t: Throwable) {
-            Log.e(TAG, "Kokoro synthesis/playback error: ${t.message}", t)
-            releaseTrack()
-            false
+            Log.e(TAG, "Kokoro synth error: ${t.message}", t)
+            null
         }
+    }
+
+    /** Writes pre-synthesized PCM to the persistent AudioTrack + optional dynamic silence pad [200..900ms]. */
+    fun writePcmBlocking(
+        utterance: SynthesizedUtterance,
+        pauseAfterMs: Long,
+        myPlaybackEpoch: Int,
+        onPlaybackStarted: () -> Unit,
+        externalCancelled: () -> Boolean = { false }
+    ): Boolean {
+        val track = obtainOrCreateTrack(utterance.sampleRate) ?: return false
+        if (myPlaybackEpoch != playbackEpoch.get() || externalCancelled()) return true
+
+        onPlaybackStarted()
+        var offset = 0
+        while (offset < utterance.pcm16.size) {
+            if (myPlaybackEpoch != playbackEpoch.get() || externalCancelled()) {
+                runCatching { track.pause(); track.flush() }
+                return true
+            }
+            val len = minOf(WRITE_CHUNK_FRAMES, utterance.pcm16.size - offset)
+            val written = track.write(utterance.pcm16, offset, len, AudioTrack.WRITE_BLOCKING)
+            if (written < 0) {
+                if (myPlaybackEpoch == playbackEpoch.get() && !externalCancelled()) {
+                    Log.w(TAG, "AudioTrack.write failed with code $written — releasing track")
+                    releaseTrack()
+                    return false
+                }
+                return true
+            }
+            offset += written
+            totalFramesSubmitted += written
+        }
+
+        if (pauseAfterMs > 0L && myPlaybackEpoch == playbackEpoch.get() && !externalCancelled()) {
+            val clampedMs = pauseAfterMs.coerceIn(DynamicPausePolicy.MIN_PAUSE_MS, DynamicPausePolicy.MAX_PAUSE_MS)
+            val silenceFrames = ((utterance.sampleRate * clampedMs) / 1000L).toInt()
+            val silence = ShortArray(minOf(WRITE_CHUNK_FRAMES, silenceFrames))
+            var rem = silenceFrames
+            while (rem > 0) {
+                if (myPlaybackEpoch != playbackEpoch.get() || externalCancelled()) {
+                    runCatching { track.pause(); track.flush() }
+                    return true
+                }
+                val step = minOf(silence.size, rem)
+                val written = track.write(silence, 0, step, AudioTrack.WRITE_BLOCKING)
+                if (written < 0) break
+                rem -= written
+                totalFramesSubmitted += written
+            }
+        }
+        return true
+    }
+
+    /** Waits until the AudioTrack hardware playback head drains queued frames so the last word is never clipped. */
+    fun awaitDrain(
+        myPlaybackEpoch: Int,
+        maxWaitMs: Long = 900L,
+        externalCancelled: () -> Boolean = { false }
+    ) {
+        val track = synchronized(trackLock) { activeTrack } ?: return
+        val sampleRate = activeTrackSampleRate.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
+        val targetFrames = totalFramesSubmitted
+        if (targetFrames <= 0L) return
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            if (myPlaybackEpoch != playbackEpoch.get() || externalCancelled()) return
+            val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(targetFrames)
+            val remainingFrames = targetFrames - head
+            if (remainingFrames <= (sampleRate / 40)) return // within ~25 ms of true DAC end
+            runCatching { Thread.sleep(20L) }
+        }
+    }
+
+    /** Backward-compatible single-call helper delegating to synthesizePcm + writePcmBlocking. */
+    fun speakBlocking(
+        text: String,
+        speakerId: Int,
+        speed: Float,
+        onPlaybackStarted: () -> Unit,
+        externalCancelled: () -> Boolean = { false },
+        pauseAfterMs: Long = 0L
+    ): Boolean {
+        val epoch = playbackEpoch.get()
+        val utt = synthesizePcm(text, speakerId, speed) { epoch != playbackEpoch.get() || externalCancelled() }
+            ?: return externalCancelled() || epoch != playbackEpoch.get()
+        return writePcmBlocking(utt, pauseAfterMs, epoch, onPlaybackStarted, externalCancelled)
     }
 
     fun release() {

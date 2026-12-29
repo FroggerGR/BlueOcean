@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.blueocean.ai.engine.CanvasPayload
+import com.blueocean.ai.engine.CanvasPreviewEngine
 import com.blueocean.ai.engine.FileArtifactEngine
 import com.blueocean.ai.engine.GeneratedArtifact
 import com.blueocean.ai.engine.SessionMode
@@ -54,7 +56,8 @@ data class StoredMessage(
     val artifacts: List<GeneratedArtifact>,
     val heroPhoto: WebPhoto?,
     val statusLine: String,
-    val tokensPerSec: Double
+    val tokensPerSec: Double,
+    val canvasPayload: CanvasPayload? = null
 )
 
 /**
@@ -62,7 +65,7 @@ data class StoredMessage(
  * storing persistent threads, messages + sources + hero web photos + generated file artifacts,
  * Swarm Task Board, learned user rules (/learn), and offline RAG knowledge chunks.
  */
-class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", null, 5) {
+class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", null, 6) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -92,6 +95,7 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                 sources_json TEXT NOT NULL DEFAULT '[]',
                 artifacts_json TEXT NOT NULL DEFAULT '[]',
                 hero_photo_json TEXT NOT NULL DEFAULT '',
+                canvas_json TEXT NOT NULL DEFAULT '',
                 status_line TEXT NOT NULL DEFAULT '',
                 tokens_per_sec REAL NOT NULL DEFAULT 0.0,
                 created_at INTEGER NOT NULL
@@ -150,6 +154,9 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
         if (oldVersion < 4) {
             runCatching { db.execSQL("ALTER TABLE threads ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'CHAT';") }
             runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '[]';") }
+        }
+        if (oldVersion < 6) {
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN canvas_json TEXT NOT NULL DEFAULT ''") }
         }
         if (oldVersion < 5) {
             runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN hero_photo_json TEXT NOT NULL DEFAULT '';") }
@@ -211,7 +218,8 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
         artifacts: List<GeneratedArtifact>,
         heroPhoto: WebPhoto?,
         statusLine: String,
-        tokensPerSec: Double
+        tokensPerSec: Double,
+        canvasPayload: CanvasPayload? = null
     ): Long {
         val now = System.currentTimeMillis()
         val arr = JSONArray()
@@ -244,6 +252,7 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             put("sources_json", arr.toString())
             put("artifacts_json", FileArtifactEngine.toJson(artifacts))
             put("hero_photo_json", photoJson)
+            put("canvas_json", canvasPayload?.let { CanvasPreviewEngine.toJson(it) }.orEmpty())
             put("status_line", statusLine)
             put("tokens_per_sec", tokensPerSec)
             put("created_at", now)
@@ -267,10 +276,12 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
         ).use { c ->
             val artifactsIdx = c.getColumnIndex("artifacts_json")
             val photoIdx = c.getColumnIndex("hero_photo_json")
+            val canvasIdx = c.getColumnIndex("canvas_json")
             while (c.moveToNext()) {
                 val sourcesJson = c.getString(c.getColumnIndexOrThrow("sources_json"))
                 val artifactsJson = if (artifactsIdx >= 0) c.getString(artifactsIdx) else "[]"
                 val photoJson = if (photoIdx >= 0) c.getString(photoIdx) else ""
+                val canvasJson = if (canvasIdx >= 0) c.getString(canvasIdx) else ""
                 out += StoredMessage(
                     id = c.getLong(c.getColumnIndexOrThrow("id")),
                     threadId = threadId,
@@ -280,7 +291,8 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                     artifacts = FileArtifactEngine.fromJson(artifactsJson),
                     heroPhoto = parsePhotoJson(photoJson),
                     statusLine = c.getString(c.getColumnIndexOrThrow("status_line")),
-                    tokensPerSec = c.getDouble(c.getColumnIndexOrThrow("tokens_per_sec"))
+                    tokensPerSec = c.getDouble(c.getColumnIndexOrThrow("tokens_per_sec")),
+                    canvasPayload = CanvasPreviewEngine.fromJson(canvasJson)
                 )
             }
         }

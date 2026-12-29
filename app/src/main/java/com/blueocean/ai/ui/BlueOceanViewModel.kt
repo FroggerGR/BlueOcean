@@ -10,6 +10,13 @@ import com.blueocean.ai.agent.NeonAgentOrchestrator
 import com.blueocean.ai.agent.NeonCommand
 import com.blueocean.ai.agent.ProjectSteeringIntent
 import com.blueocean.ai.agent.SwarmBackgroundWorker
+import com.blueocean.ai.agent.SwarmExecutor
+import com.blueocean.ai.agent.SwarmOrigin
+import com.blueocean.ai.agent.SwarmWorkerRole
+import com.blueocean.ai.agent.SwarmWorkerState
+import com.blueocean.ai.engine.CanvasPayload
+import com.blueocean.ai.engine.CanvasPreviewEngine
+import com.blueocean.ai.voice.VoiceSpeechSegmenter
 import com.blueocean.ai.data.AgentTaskRecord
 import com.blueocean.ai.data.AgentTaskStatus
 import com.blueocean.ai.data.BlueOceanDb
@@ -110,7 +117,9 @@ data class ConversationEntry(
     val photos: List<WebPhoto> = listOfNotNull(heroPhoto),
     val statusLine: String = "",
     val tokensPerSec: Double = 0.0,
-    val isStreaming: Boolean = false
+    val isStreaming: Boolean = false,
+    val swarmWorkers: List<SwarmWorkerState> = emptyList(),
+    val canvasPayload: CanvasPayload? = null
 )
 
 data class BlueOceanUiState(
@@ -142,7 +151,8 @@ data class BlueOceanUiState(
     val isVoiceCallMinimized: Boolean = false,
     val selectedVoicePresetId: String = FemaleVoicePresets.DEFAULT_PRESET_ID,
     val githubUpdateRepo: String = "",
-    val githubUpdateToken: String = ""
+    val githubUpdateToken: String = "",
+    val activeSwarmWorkers: List<SwarmWorkerState> = emptyList()
 )
 
 private data class PassResult(
@@ -170,7 +180,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     private val appContext = application.applicationContext
     private val hardwareProfile = BlueOceanCoreRuntime.hardwareProfile(appContext)
     private val thermalController = ThermalController(appContext)
-    private val leaseManager = ModelLeaseManager(appContext)
+    private val leaseManager = BlueOceanCoreRuntime.leaseManager(appContext)
     private val installer = ModelInstaller(appContext)
     private val llamaBridge = BlueOceanCoreRuntime.llamaBridge
     private val searchEngine = BlueOceanCoreRuntime.searchEngine
@@ -578,6 +588,14 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             )
             return
         }
+        if (parsedCmd is NeonCommand.Swarm) {
+            launchSwarmTask(
+                rawQuestion = spokenQuery,
+                objective = parsedCmd.objective,
+                origin = SwarmOrigin.VOICE_CALL
+            )
+            return
+        }
 
         // 3. Normal interactive voice turn (cooperatively preempts any background project via withInteractivePriority)
         interactiveCancelled = false
@@ -664,22 +682,16 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val voiceTopK = 24
             var activeWebCtx = webCtx
             val voiceThinkPreOpened = false
-            val spokenCursor = AtomicInteger(0)
+            val segmenter = VoiceSpeechSegmenter()
 
             fun enqueueReadySentences(visibleNow: String) {
                 if (!voiceState.value.isVoiceCallActive || interactiveCancelled) return
-                val speechReady = VoiceResponseSanitizer.sanitizeForSpeech(visibleNow)
-                var cursor = spokenCursor.get()
-                while (cursor < speechReady.length) {
-                    val tail = speechReady.substring(cursor)
-                    val boundary = findSentenceBoundary(tail)
-                    if (boundary <= 0) break
-                    val sentence = tail.substring(0, boundary).trim()
-                    cursor += boundary
-                    spokenCursor.set(cursor)
-                    if (sentence.isNotBlank()) {
-                        voiceEngine.enqueueSentence(sentence)
-                    }
+                val speechReady = VoiceResponseSanitizer.sanitizeForSpeech(
+                    text = visibleNow,
+                    preserveParagraphBreaks = true
+                )
+                for (seg in segmenter.drainReady(speechReady)) {
+                    voiceEngine.enqueueSentence(seg.text, seg.isParagraphBreakAfter)
                 }
             }
 
@@ -782,11 +794,12 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
             voiceTurnGenerating.set(false)
             if (voiceState.value.isVoiceCallActive && !interactiveCancelled) {
-                val speechFinal = VoiceResponseSanitizer.sanitizeForSpeech(cleanFinal)
-                val start = spokenCursor.get().coerceAtMost(speechFinal.length)
-                val remainder = speechFinal.substring(start).trim()
-                if (remainder.isNotBlank()) {
-                    voiceEngine.enqueueSentence(remainder)
+                val speechFinal = VoiceResponseSanitizer.sanitizeForSpeech(
+                    text = cleanFinal,
+                    preserveParagraphBreaks = true
+                )
+                for (seg in segmenter.flushFinal(speechFinal)) {
+                    voiceEngine.enqueueSentence(seg.text, seg.isParagraphBreakAfter)
                 }
                 voiceEngine.markSpokenTurnComplete()
             }
@@ -967,7 +980,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     heroPhoto = m.heroPhoto,
                     statusLine = m.statusLine,
                     tokensPerSec = m.tokensPerSec,
-                    isStreaming = false
+                    isStreaming = false,
+                    canvasPayload = m.canvasPayload
                 )
             }
             _uiState.update {
@@ -1232,11 +1246,13 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     runInferencePipeline(threadId, entryId, raw, "Create a concise, actionable step-by-step execution plan for: ${parsedCmd.objective}")
                 }
                 is NeonCommand.Swarm -> {
-                    val taskIds = NeonAgentOrchestrator.decomposeSwarm(parsedCmd.objective).map { step ->
-                        db.insertTask(step.title, step.role, step.initialStatus, 0.2f)
-                    }
-                    refreshStateFromDb()
-                    runInferencePipeline(threadId, entryId, raw, parsedCmd.objective, swarmTaskIds = taskIds, multiHopSwarm = true)
+                    launchSwarmTask(
+                        rawQuestion = raw,
+                        objective = parsedCmd.objective,
+                        origin = SwarmOrigin.CHAT,
+                        existingThreadId = threadId,
+                        existingEntryId = entryId
+                    )
                 }
                 is NeonCommand.Goal -> {
                     val tid = db.insertTask("Goal: ${parsedCmd.objective}", "Goal Loop", AgentTaskStatus.RUNNING, 0.25f)
@@ -2193,6 +2209,255 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun exportCanvasHtml(payload: CanvasPayload) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val safeName = payload.title
+                .lowercase()
+                .replace(Regex("[^a-z0-9]+"), "-")
+                .trim('-')
+                .ifBlank { "blueocean-canvas" } + ".html"
+            val artifact = runCatching {
+                FileArtifactEngine.writeSingleArtifact(appContext, safeName, payload.html)
+            }.getOrNull()
+            if (artifact != null) {
+                val saved = FileArtifactEngine.saveToDownloads(appContext, artifact)
+                _uiState.update {
+                    it.copy(
+                        savedArtifactPaths = it.savedArtifactPaths + artifact.relativePath,
+                        noticeBanner = if (saved != null) "Saved $safeName to Downloads" else "Saved $safeName to app artifacts"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun launchSwarmTask(
+        rawQuestion: String,
+        objective: String,
+        origin: SwarmOrigin,
+        existingThreadId: Long? = null,
+        existingEntryId: Long? = null
+    ) {
+        val workers = NeonAgentOrchestrator.decomposeSwarmWorkers(objective)
+        val canvasIntent = CanvasPreviewEngine.detectCanvasIntent(objective)
+        val entryId = existingEntryId ?: System.currentTimeMillis()
+        val isVoice = origin == SwarmOrigin.VOICE_CALL
+
+        val initialStates = workers.map { w ->
+            SwarmWorkerState(
+                id = w.id,
+                role = w.role,
+                title = w.title,
+                status = AgentTaskStatus.PENDING,
+                progress = 0f,
+                summary = "Queued",
+                lane = w.lane
+            )
+        }
+
+        _uiState.update { st ->
+            val hasEntry = st.entries.any { it.id == entryId }
+            val updatedEntries = if (hasEntry) {
+                st.entries.map {
+                    if (it.id == entryId) it.copy(
+                        statusLine = "Swarm (${workers.size} workers) · Launching…",
+                        swarmWorkers = initialStates
+                    ) else it
+                }
+            } else {
+                st.entries + ConversationEntry(
+                    id = entryId,
+                    question = rawQuestion,
+                    answer = "",
+                    statusLine = "Swarm (${workers.size} workers) · Launching…",
+                    isStreaming = true,
+                    swarmWorkers = initialStates
+                )
+            }
+            st.copy(
+                inputText = if (isVoice) st.inputText else "",
+                activeSwarmWorkers = initialStates,
+                entries = updatedEntries
+            )
+        }
+
+        if (isVoice && voiceState.value.isVoiceCallActive) {
+            val launchNotice = NeonAgentOrchestrator.buildSpokenSwarmLaunchNotice(workers)
+            voiceEngine.beginSpokenTurn(
+                onFinished = {
+                    if (voiceState.value.isVoiceCallActive && !voiceState.value.isMuted && interactiveGenJob?.isActive != true) {
+                        listenForVoiceCallTurn()
+                    }
+                }
+            )
+            voiceEngine.enqueueSentence(launchNotice, isParagraphBreakAfter = false)
+            voiceEngine.markSpokenTurnComplete()
+        }
+
+        backgroundProjectJob?.cancel()
+        backgroundCancelled = false
+        backgroundProjectJob = viewModelScope.launch(Dispatchers.IO) {
+            val threadId = existingThreadId ?: _uiState.value.activeThreadId
+                ?: db.createThread(rawQuestion, SessionMode.TASK).also { newId ->
+                    _uiState.update { it.copy(activeThreadId = newId) }
+                }
+
+            val workerDbIds = workers.associate { w ->
+                w.id to db.insertTask(w.title, "${w.role.shortLabel} · ${w.lane.name}", AgentTaskStatus.PENDING, 0f)
+            }
+            refreshStateFromDb()
+
+            val executor = SwarmExecutor(
+                searchFn = { q ->
+                    val cfg = SearchConfig(
+                        searxngBaseUrl = _uiState.value.searxngUrl,
+                        braveApiKey = _uiState.value.braveApiKey,
+                        maxResults = 4
+                    )
+                    val out = BlueOceanCoreRuntime.searchEngine.searchAndFetch(q, cfg)
+                    out.sources to out.photos
+                },
+                generateFn = { worker, sourcesBlock, extractedFactsBlock, priorBuildOutput ->
+                    val template = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
+                    val workerQuery = when (worker.role) {
+                        SwarmWorkerRole.CANVAS_BUILDER -> {
+                            buildString {
+                                append(worker.queryOrObjective)
+                                append("\n\n")
+                                append(CanvasPreviewEngine.buildCanvasPromptInstruction(canvasIntent))
+                                if (extractedFactsBlock.isNotBlank()) {
+                                    append("\n\nVerified facts to incorporate:\n")
+                                    append(extractedFactsBlock)
+                                }
+                            }
+                        }
+                        SwarmWorkerRole.SYNTHESIS -> {
+                            buildString {
+                                append("Summarize the research findings and interactive preview built for: ")
+                                append(worker.queryOrObjective)
+                                if (extractedFactsBlock.isNotBlank()) {
+                                    append("\n\nExtracted facts:\n")
+                                    append(extractedFactsBlock)
+                                }
+                                if (priorBuildOutput.isNotBlank()) {
+                                    append("\n\nAn interactive HTML5 canvas preview was already generated. Give a clear, concise summary of what was found and what the preview shows (do not dump raw HTML).")
+                                }
+                            }
+                        }
+                        else -> worker.queryOrObjective
+                    }
+                    val prompt = PromptBuilder.buildChatPrompt(
+                        userQuery = workerQuery,
+                        thinkingLevel = ThinkingLevel.LOW,
+                        sessionMode = SessionMode.TASK,
+                        sourcesBlock = sourcesBlock,
+                        learnedSkillsBlock = "",
+                        historyTurns = emptyList(),
+                        isVoiceCall = false,
+                        searchFailed = sourcesBlock.isBlank(),
+                        activeProjectSummary = "",
+                        chatTemplate = template
+                    )
+                    val pass = streamSinglePass(
+                        prompt = prompt,
+                        maxTokens = if (worker.role == SwarmWorkerRole.CANVAS_BUILDER) 1400 else 420,
+                        temperature = if (worker.role == SwarmWorkerRole.CANVAS_BUILDER) 0.35f else 0.65f,
+                        topP = 0.86f,
+                        topK = 28,
+                        thinkingPreOpened = false,
+                        entryId = entryId,
+                        statusPrefix = "Swarm · ${worker.title}",
+                        interceptSearchMarker = false,
+                        isBackgroundProject = isVoice
+                    )
+                    val rawOut = pass.rawText.ifBlank { pass.frontendText }
+                    rawOut to pass.lastTps
+                }
+            )
+
+            val result = executor.execute(
+                workers = workers,
+                onTelemetry = { states ->
+                    val activeLabel = states.firstOrNull { it.status == AgentTaskStatus.RUNNING }
+                        ?.let { "${it.title}: ${it.summary}" }
+                        ?: "Swarm (${states.size} workers) · Complete"
+                    _uiState.update { st ->
+                        st.copy(
+                            activeSwarmWorkers = states,
+                            entries = st.entries.map { e ->
+                                if (e.id == entryId) e.copy(
+                                    statusLine = activeLabel,
+                                    swarmWorkers = states
+                                ) else e
+                            }
+                        )
+                    }
+                },
+                onWorkerDone = { doneState ->
+                    workerDbIds[doneState.id]?.let { dbId ->
+                        db.updateTask(dbId, doneState.status, doneState.progress, doneState.summary)
+                    }
+                    refreshStateFromDb()
+                }
+            )
+
+            val canvasPayload = if (canvasIntent.isCanvasRequest) {
+                CanvasPreviewEngine.buildFallbackOrBestCanvas(
+                    rawModelOutput = result.builderOutput.ifBlank { result.finalAnswer },
+                    userPrompt = objective,
+                    sources = result.sources
+                )
+            } else null
+
+            val cleanChatAnswer = CanvasPreviewEngine.stripCanvasTagsForChatText(result.finalAnswer)
+                .ifBlank {
+                    if (canvasPayload != null) {
+                        "Built **${canvasPayload.title}** (${canvasPayload.kind.label}). ${canvasPayload.sourceSummary}"
+                    } else {
+                        "Swarm research complete across ${result.sources.size} sources."
+                    }
+                }
+
+            val materialized = FileArtifactEngine.extractAndMaterialize(appContext, result.finalAnswer)
+
+            finishAndPersist(
+                threadId = threadId,
+                entryId = entryId,
+                question = rawQuestion,
+                answer = cleanChatAnswer,
+                sources = result.sources,
+                artifacts = materialized.artifacts,
+                heroPhoto = result.heroPhoto,
+                status = if (result.tokensPerSec > 0.1) "Swarm · ${String.format("%.1f", result.tokensPerSec)} tok/s" else "Swarm complete",
+                tps = result.tokensPerSec,
+                clearInteractiveGenerating = !isVoice,
+                canvasPayload = canvasPayload
+            )
+
+            if (isVoice && voiceState.value.isVoiceCallActive) {
+                if (canvasPayload != null || result.sources.isNotEmpty() || result.photos.isNotEmpty()) {
+                    _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
+                }
+                if (interactiveGenJob?.isActive != true) {
+                    val spokenDone = if (canvasPayload != null) {
+                        "Your ${canvasPayload.title} preview is ready. I've pulled it up on screen and saved it in your chat."
+                    } else {
+                        "Your swarm task finished. I've dropped the full summary and sources into your chat."
+                    }
+                    voiceEngine.beginSpokenTurn(
+                        onFinished = {
+                            if (voiceState.value.isVoiceCallActive && !voiceState.value.isMuted) {
+                                listenForVoiceCallTurn()
+                            }
+                        }
+                    )
+                    voiceEngine.enqueueSentence(spokenDone, isParagraphBreakAfter = false)
+                    voiceEngine.markSpokenTurnComplete()
+                }
+            }
+        }
+    }
+
     private fun finishAndPersist(
         threadId: Long,
         entryId: Long,
@@ -2203,9 +2468,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         heroPhoto: WebPhoto?,
         status: String,
         tps: Double = 0.0,
-        clearInteractiveGenerating: Boolean = true
+        clearInteractiveGenerating: Boolean = true,
+        canvasPayload: CanvasPayload? = null
     ) {
-        db.saveMessage(threadId, question, answer, sources, artifacts, heroPhoto, status, tps)
+        db.saveMessage(threadId, question, answer, sources, artifacts, heroPhoto, status, tps, canvasPayload)
         _uiState.update { state ->
             state.copy(
                 isGenerating = if (clearInteractiveGenerating) false else state.isGenerating,
@@ -2219,7 +2485,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             heroPhoto = heroPhoto,
                             statusLine = status,
                             tokensPerSec = tps,
-                            isStreaming = false
+                            isStreaming = false,
+                            canvasPayload = canvasPayload ?: it.canvasPayload
                         )
                     } else it
                 }

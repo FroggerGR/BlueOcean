@@ -367,16 +367,29 @@ object VoiceResponseSanitizer {
     private val citationBracketRegex = Regex("\\[\\d+(?:\\s*[,\\-]\\s*\\d+)*]")
     private val stageDirectionRegex = Regex("\\*(?:chuckles|laughs|sighs|smiles|pauses|clears throat|nods)\\*", RegexOption.IGNORE_CASE)
     private val fileBlockRegex = Regex("<blueocean_file\\s+name=\"([^\"]+)\"\\s*>[\\s\\S]*?</blueocean_file>", RegexOption.IGNORE_CASE)
+    private val canvasBlockRegex = Regex("<blueocean_canvas(?:\\s+title=\"([^\"]*)\")?\\s*>[\\s\\S]*?</blueocean_canvas>", RegexOption.IGNORE_CASE)
     private val headingPrefixRegex = Regex("(?m)^\\s*#{1,6}\\s+")
     private val bulletPrefixRegex = Regex("(?m)^\\s*(?:[-*•]|\\d+\\.)\\s+")
     private val inlineMarkdownRegex = Regex("[*_`~]+")
 
-    fun sanitizeForSpeech(text: String): String {
+    fun sanitizeForSpeech(
+        text: String,
+        preserveParagraphBreaks: Boolean = false,
+        alreadyCleaned: Boolean = false
+    ): String {
         if (text.isBlank()) return ""
-        var s = ResponseCleaner.cleanForStreaming(text, thinkingPreOpened = false)
+        var s = if (alreadyCleaned) {
+            text
+        } else {
+            ResponseCleaner.cleanForStreaming(text, thinkingPreOpened = false)
+        }
         if (s.isBlank()) return ""
+        s = s.replace(canvasBlockRegex) { m ->
+            val title = m.groupValues[1].trim().ifBlank { "interactive preview" }
+            "I built the \$title canvas preview for you in chat. "
+        }
         s = s.replace(fileBlockRegex) { m ->
-            "I created ${m.groupValues[1].trim()} for you. "
+            "I created \${m.groupValues[1].trim()} for you. "
         }
         s = s.replace(codeBlockRegex, " I've placed the code in your chat. ")
         s = s.replace(stageDirectionRegex, "")
@@ -387,328 +400,16 @@ object VoiceResponseSanitizer {
         s = s.replace(bulletPrefixRegex, "")
         s = s.replace(inlineMarkdownRegex, "")
         s = s.replace("—", ", ").replace("–", ", ")
-        s = s.replace(Regex("\\s*\\n+\\s*"), " ")
-        s = s.replace(Regex("\\s+([.,?!;:])"), "$1")
-        s = s.replace(Regex("\\s{2,}"), " ").trim()
-        return if (ResponseCleaner.isMeaninglessOutput(s)) "" else s
-    }
-}
-
-/**
- * Enforces KV-cache-stable static system prefix + Anthropic/OpenAI/xAI human conversational craft:
- * - Preserves top-down BlueOcean identity
- * - Zero em-dashes in system prompt (prevents punctuation mirroring)
- * - Anti-slop ban list & cliché suppression
- * - 3 short few-shot calibration turns on fresh threads to lock in human cadence immediately
- */
-enum class ChatTemplate { CHATML, LLAMA3 }
-
-object PromptBuilder {
-    fun chatTemplateForModel(modelId: String?): ChatTemplate =
-        if (modelId?.contains("llama", ignoreCase = true) == true) ChatTemplate.LLAMA3 else ChatTemplate.CHATML
-
-    const val STATIC_SYSTEM_PREFIX =
-        "You are BlueOcean, a sharp, private, local-first AI assistant running directly on the user's device. " +
-            "Your name is BlueOcean. If asked who you are, always say you are BlueOcean, never Qwen, Llama, Tongyi Lab, Alibaba, Meta, or any other model or company. " +
-            "VOICE AND STYLE: Talk like a bright, grounded human friend who happens to know a lot. " +
-            "Give the direct answer in your very first sentence. Match the user's energy and length. " +
-            "Use natural contractions (it's, don't, that's, you'll) and vary sentence length so it reads with real rhythm. " +
-            "Never use filler openers like 'Great question', 'Certainly', 'Here's the thing', 'Let's dive in', or closers like 'Let me know if you need anything else'. " +
-            "Never use AI buzzwords or cliches: delve, tapestry, utilize, leverage, facilitate, multifaceted, paradigm, synergy, holistic, realm, landscape, myriad, plethora, genuinely, or 'It's not just X, it's Y'. " +
-            "Avoid em-dashes; use normal commas and periods instead. Never repeat the same sentence, fact, or numbered item. " +
-            "If the user sends a brief acknowledgment like 'ok' or 'thanks', reply in one short, natural sentence. " +
-            "CONVERSATION RULE: Answer ONLY the user's latest message. Prior turns are background context; do not recap or re-answer them unless asked. " +
-            "THINKING SEPARATION: Do concise private reasoning inside <think>...</think> (2-4 short sentences), " +
-            "then ALWAYS close </think> and write ONLY your clean, direct final response afterward. " +
-            "AUTONOMOUS SEARCH: Inside <think>...</think>, if no Live Web Sources were provided and you need current or verifiable real-world facts, emit [SEARCH: concise keywords] and stop. NEVER emit [SEARCH: ...] outside </think>. " +
-            "LIVE SOURCES: Synthesize Live Web Sources naturally, connect the key facts, and cite claims inline as [1], [2]. Stay faithful to the sources; never invent facts or quotes. " +
-            "FILES: When asked to create or export a file, wrap it in <blueocean_file name=\"filename.ext\">...content...</blueocean_file> with a brief summary outside."
-
-    private const val VOICE_SYSTEM_PREFIX =
-        "You are BlueOcean, a warm, quick, natural-sounding AI speaking out loud in a real live voice call on the user's phone. " +
-            "Active Mode: VOICE CALL. " +
-            "If asked who you are, say you are BlueOcean. " +
-            "Talk like a thoughtful friend on a phone call, not a textbook or chatbot. " +
-            "Use casual contractions (it's, that's, I'm, don't, we'll) and smooth spoken phrasing. " +
-            "Jump straight into the point in 1 to 3 short sentences unless they ask for more detail. " +
-            "Don't recap their question, don't use filler openers like 'Great question' or 'Certainly', and don't force a question at the end of every reply. " +
-            "Output zero markdown, zero bullets, zero URLs, zero bracket citations, no em-dashes, and zero stage directions."
-
-    private const val TASK_MODE_DIRECTIVE =
-        "\n\nActive Mode: TASK (Autonomous Agent). Execute the user's task thoroughly, produce clean complete code or files using <blueocean_file name=\"...\"> tags when appropriate, and verify every edge case."
-
-    private const val VOICE_MODE_DIRECTIVE =
-        "\n\nActive Mode: VOICE CALL. Speak warmly, naturally, and concisely in 1 to 3 short spoken sentences. Output zero markdown, zero bullets, zero URLs, zero citation brackets, and zero stage directions."
-
-    private val VOICE_FEW_SHOT_CALIBRATION = listOf(
-        ThreadTurn(
-            user = "Hey, are you there?",
-            assistant = "Yeah, I'm right here. What's going on?"
-        )
-    )
-
-    private val CHAT_FEW_SHOT_CALIBRATION = listOf(
-        ThreadTurn(
-            user = "Quick gut check: should I buy a used ThinkPad or a cheap new laptop for coding?",
-            assistant = "Go with a used business ThinkPad, like a T14 or X1 Carbon. You get a much better keyboard, real Linux support, and a chassis that won't flex, usually for less than a flimsy new budget laptop."
-        )
-    )
-
-    private fun appendMessage(
-        sb: StringBuilder,
-        template: ChatTemplate,
-        role: String,
-        content: String,
-        assistantThinkPrefix: String = ""
-    ) {
-        if (template == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>").append(role).append("<|end_header_id|>\n\n")
-            sb.append(content)
-            sb.append("<|eot_id|>")
+        if (preserveParagraphBreaks) {
+            s = s.replace(Regex("\\r\\n"), "\n")
+            s = s.replace(Regex("\\n{2,}"), "\n\n")
+            s = s.replace(Regex("(?<!\\n)\\n(?!\\n)"), " ")
         } else {
-            sb.append("<|im_start|>").append(role).append("\n")
-            if (assistantThinkPrefix.isNotEmpty()) sb.append(assistantThinkPrefix)
-            sb.append(content)
-            sb.append("<|im_end|>\n")
+            s = s.replace(Regex("\\s*\\n+\\s*"), " ")
         }
-    }
-
-    fun buildChatPrompt(
-        userQuery: String,
-        thinkingLevel: ThinkingLevel,
-        sessionMode: SessionMode = SessionMode.CHAT,
-        sourcesBlock: String = "",
-        learnedSkillsBlock: String = "",
-        historyTurns: List<ThreadTurn> = emptyList(),
-        isVoiceCall: Boolean = false,
-        screenContext: String = "",
-        searchFailed: Boolean = false,
-        activeProjectSummary: String = "",
-        currentDateLabel: String = LocalDate.now().format(DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.US)),
-        chatTemplate: ChatTemplate = ChatTemplate.CHATML
-    ): String {
-        val sb = StringBuilder()
-        val sys = StringBuilder()
-        if (isVoiceCall) {
-            sys.append(VOICE_SYSTEM_PREFIX)
-        } else {
-            sys.append(STATIC_SYSTEM_PREFIX)
-            if (sessionMode == SessionMode.TASK) {
-                sys.append(TASK_MODE_DIRECTIVE)
-            }
-        }
-        if (learnedSkillsBlock.isNotBlank()) {
-            sys.append("\n\nUser Rules:\n").append(learnedSkillsBlock.trim())
-        }
-        if (activeProjectSummary.isNotBlank()) {
-            sys.append("\n\nActive Background Project:\n").append(activeProjectSummary.trim())
-        }
-        appendMessage(sb, chatTemplate, "system", sys.toString())
-
-        val weighted = ContextWindowManager.buildWeightedHistory(historyTurns, currentQuery = userQuery)
-
-        // Seed short few-shot calibration turns on fresh threads to anchor human tone immediately
-        if (weighted.verbatimTurns.isEmpty() && sessionMode == SessionMode.CHAT) {
-            val calibration = if (isVoiceCall) VOICE_FEW_SHOT_CALIBRATION else CHAT_FEW_SHOT_CALIBRATION
-            for (ex in calibration) {
-                appendMessage(sb, chatTemplate, "user", ex.user)
-                appendMessage(sb, chatTemplate, "assistant", ex.assistant, assistantThinkPrefix = if (chatTemplate == ChatTemplate.CHATML) "<think>\n</think>\n" else "")
-            }
-        }
-
-        for (turn in weighted.verbatimTurns) {
-            appendMessage(sb, chatTemplate, "user", turn.user)
-            appendMessage(sb, chatTemplate, "assistant", turn.assistant, assistantThinkPrefix = if (chatTemplate == ChatTemplate.CHATML) "<think>\n</think>\n" else "")
-        }
-
-        val userMsg = StringBuilder()
-        // Place olderDigest in the current user turn so the static system prefix stays 100% KV-cached
-        if (weighted.olderDigest.isNotBlank()) {
-            userMsg.append("Earlier Context (already answered, reference only):\n")
-                .append(weighted.olderDigest).append("\n\n")
-        }
-        if (screenContext.isNotBlank()) {
-            userMsg.append("Current Phone Screen Context:\n").append(screenContext.take(2200)).append("\n\n")
-        }
-        if (sourcesBlock.isNotBlank()) {
-            userMsg.append("Current Date: ").append(currentDateLabel).append("\n")
-            userMsg.append("Live Web Sources (synthesize the real facts accurately, highlight what's most interesting or why it matters, and ")
-            userMsg.append(if (isVoiceCall) "weave them smoothly into natural speech without bracket citations" else "cite inline as [1], [2]")
-            userMsg.append(". Never invent facts not in the sources):\n")
-            userMsg.append(sourcesBlock.trim()).append("\n\n")
-        }
-        if (searchFailed) {
-            if (isVoiceCall) {
-                userMsg.append("Notice: Live web search is currently unavailable (offline or blocked). ")
-                userMsg.append("Answer using your local knowledge, and mention naturally in one brief spoken phrase that live web search isn't working right now.\n\n")
-            } else {
-                userMsg.append("Notice: Live web search is currently unavailable (offline, blocked, or returned no live results). ")
-                userMsg.append("Answer using your local knowledge and any Offline Cache sources above, and briefly let the user know live web search isn't currently working.\n\n")
-            }
-        }
-        if (weighted.verbatimTurns.isNotEmpty()) {
-            userMsg.append("New message (answer ONLY this message, do not re-answer earlier turns):\n")
-        }
-        userMsg.append(userQuery.trim())
-        appendMessage(sb, chatTemplate, "user", userMsg.toString())
-
-        if (chatTemplate == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
-        } else {
-            sb.append("<|im_start|>assistant\n")
-            val preOpenThink = thinkingLevel != ThinkingLevel.LOW && !isVoiceCall
-            if (!preOpenThink) {
-                sb.append("<think>\n</think>\n")
-            } else {
-                sb.append("<think>\n")
-            }
-        }
-        return sb.toString()
-    }
-
-    /**
-     * Ultra-compact planner prompt: the AI reads the user's entire request (plus brief recent context
-     * and today's date), decides if live web info is genuinely needed, and emits either `NO_SEARCH`
-     * or 1 to 3 concise `SEARCH: <keywords>` lines for simple or multi-part/comparison requests.
-     */
-    fun buildSearchQueryPlanPrompt(
-        userQuery: String,
-        historyTurns: List<ThreadTurn> = emptyList(),
-        chatTemplate: ChatTemplate = ChatTemplate.CHATML,
-        isVoiceCall: Boolean = false,
-        currentDateLabel: String = LocalDate.now().format(DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.US))
-    ): String {
-        val sb = StringBuilder()
-        val sys = "You are BlueOcean's search planner. Today is $currentDateLabel.\n" +
-            "Read the user's ENTIRE request carefully and decide if live web search is genuinely needed to answer accurately.\n" +
-            "- Output NO_SEARCH for casual chat, greetings, math, coding, creative writing, opinions, or timeless facts you already know.\n" +
-            "- Output 1 to 3 lines of `SEARCH: <concise 3 to 7 word query>` ONLY when you need current events, live prices/weather/scores, recent releases, verifiable specific facts, or explicit web lookup.\n" +
-            "- For multi-part or comparison requests (e.g. comparing two products or topics), emit one focused SEARCH: line per distinct topic (up to 3 max).\n" +
-            "- Capture the real core topic, preserve version numbers (e.g. iOS 18.4), and resolve pronouns from recent context. Drop filler words like 'ok', 'write me an essay', 'tell me about'.\n" +
-            "- Reply with ONLY `NO_SEARCH` or 1 to 3 `SEARCH: <keywords>` lines."
-        appendMessage(sb, chatTemplate, "system", sys)
-
-        val userMsg = StringBuilder()
-        val recent = historyTurns.takeLast(if (isVoiceCall) 2 else 3)
-        if (recent.isNotEmpty()) {
-            userMsg.append("Recent context:\n")
-            for (t in recent) {
-                userMsg.append("User: ").append(t.user.take(220)).append("\n")
-                userMsg.append("Assistant: ").append(t.assistant.take(220)).append("\n")
-            }
-            userMsg.append("\n")
-        }
-        userMsg.append("Full user request:\n").append(userQuery.trim())
-        appendMessage(sb, chatTemplate, "user", userMsg.toString())
-
-        if (chatTemplate == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
-        } else {
-            sb.append("<|im_start|>assistant\n<think>\n")
-        }
-        return sb.toString()
-    }
-
-    fun buildThinkingToAnswerPrompt(
-        userQuery: String,
-        thinkingNotes: String,
-        sourcesBlock: String = "",
-        searchFailed: Boolean = false,
-        isVoiceCall: Boolean = false,
-        chatTemplate: ChatTemplate = ChatTemplate.CHATML
-    ): String {
-        val sb = StringBuilder()
-        val sys = buildString {
-            append(STATIC_SYSTEM_PREFIX)
-            if (isVoiceCall) append(VOICE_MODE_DIRECTIVE)
-            append("\n\nWrite ONLY the clean, direct final answer for the user now. Do not show any thinking steps and do not repeat sentences.")
-        }
-        appendMessage(sb, chatTemplate, "system", sys)
-        val userMsg = buildString {
-            if (sourcesBlock.isNotBlank()) {
-                append("Live Web Sources:\n").append(sourcesBlock.take(1800)).append("\n\n")
-            }
-            if (searchFailed) {
-                append("Notice: Live web search is currently unavailable. Answer from local knowledge and briefly note that live web search isn't currently working.\n\n")
-            }
-            append(userQuery.trim())
-        }
-        appendMessage(sb, chatTemplate, "user", userMsg)
-        if (chatTemplate == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
-        } else {
-            sb.append("<|im_start|>assistant\n<think>\n")
-            sb.append(thinkingNotes.take(1400))
-            sb.append("\n</think>\n")
-        }
-        return sb.toString()
-    }
-
-    fun buildContinuationPrompt(
-        userQuery: String,
-        soFarText: String,
-        chatTemplate: ChatTemplate = ChatTemplate.CHATML
-    ): String {
-        val tailAnchor = soFarText.takeLast(1200)
-        val sb = StringBuilder()
-        val sys = "$STATIC_SYSTEM_PREFIX\n\nContinue seamlessly from the exact point where the previous output stopped. Do not repeat anything already written."
-        appendMessage(sb, chatTemplate, "system", sys)
-        appendMessage(sb, chatTemplate, "user", userQuery.take(600))
-        if (chatTemplate == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n").append(tailAnchor)
-        } else {
-            sb.append("<|im_start|>assistant\n<think>\n</think>\n").append(tailAnchor)
-        }
-        return sb.toString()
-    }
-
-    fun buildGauntletAuditPrompt(
-        objective: String,
-        currentWork: String,
-        cycle: Int,
-        maxCycles: Int,
-        steeringDirectives: List<String> = emptyList()
-    ): String {
-        val sb = StringBuilder()
-        sb.append("<|im_start|>system\n")
-        sb.append("You are BlueOcean's Adversarial Project Auditor (Gauntlet Cycle $cycle of $maxCycles). ")
-        sb.append("Rigorously audit the work below against the user's objective for bugs, missing requirements, edge cases, incomplete code, or repetition. ")
-        sb.append("If the work is genuinely complete, accurate, and satisfies all user steering updates, start your response with the exact word VERIFIED followed by a 1-sentence summary. ")
-        sb.append("Otherwise, start with DEFECTS_FOUND and list the exact numbered flaws to fix.<|im_end|>\n")
-        sb.append("<|im_start|>user\n")
-        sb.append("Objective:\n").append(objective.take(900)).append("\n\n")
-        if (steeringDirectives.isNotEmpty()) {
-            sb.append("Live User Steering Updates (MUST be satisfied):\n")
-            steeringDirectives.forEach { sb.append("- ").append(it).append("\n") }
-            sb.append("\n")
-        }
-        sb.append("Current Work to Audit:\n").append(currentWork.take(3200))
-        sb.append("<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n")
-        return sb.toString()
-    }
-
-    fun buildGauntletFixPrompt(
-        objective: String,
-        previousWork: String,
-        auditFeedback: String,
-        cycle: Int,
-        steeringDirectives: List<String> = emptyList()
-    ): String {
-        val sb = StringBuilder()
-        sb.append("<|im_start|>system\n")
-        sb.append(STATIC_SYSTEM_PREFIX)
-        sb.append(TASK_MODE_DIRECTIVE)
-        sb.append("\n\nYou are executing Gauntlet Remediation Cycle $cycle. Fix EVERY defect identified by the auditor and apply all live user steering updates. Output the complete, upgraded solution (including full updated <blueocean_file name=\"...\"> files if applicable).<|im_end|>\n")
-        sb.append("<|im_start|>user\n")
-        sb.append("Objective:\n").append(objective.take(800)).append("\n\n")
-        if (steeringDirectives.isNotEmpty()) {
-            sb.append("Live User Steering Updates to Apply:\n")
-            steeringDirectives.forEach { sb.append("- ").append(it).append("\n") }
-            sb.append("\n")
-        }
-        sb.append("Previous Draft:\n").append(previousWork.take(2200)).append("\n\n")
-        sb.append("Auditor Defects to Fix:\n").append(auditFeedback.take(1100))
-        sb.append("<|im_end|>\n<|im_start|>assistant\n<think>\n")
-        return sb.toString()
+        s = s.replace(Regex("[ \\t]+([.,?!;:])"), "$1")
+        s = s.replace(Regex("[ \\t]{2,}"), " ").trim()
+        if (!s.any { it.isLetterOrDigit() }) return ""
+        return if (!alreadyCleaned && s.length >= 2 && ResponseCleaner.isMeaninglessOutput(s)) "" else s
     }
 }

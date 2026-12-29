@@ -55,6 +55,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.blueocean.ai.agent.SwarmWorkerState
+import com.blueocean.ai.engine.CanvasPayload
 import com.blueocean.ai.engine.GeneratedArtifact
 import com.blueocean.ai.search.WebPhoto
 import com.blueocean.ai.search.WebSource
@@ -91,6 +93,9 @@ fun VoiceCallOverlay(
     onSelectSource: (WebSource) -> Unit = {},
     onSaveArtifact: (GeneratedArtifact) -> Unit = {},
     onOpenArtifact: (GeneratedArtifact) -> Unit = {},
+    swarmWorkers: List<SwarmWorkerState> = emptyList(),
+    previewCanvas: CanvasPayload? = null,
+    onExportCanvas: (CanvasPayload) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val liveStatus = when {
@@ -261,6 +266,9 @@ fun VoiceCallOverlay(
                 activeProject = activeProject,
                 previewPhotos = resolvedPhotos,
                 previewSources = previewSources,
+                swarmWorkers = swarmWorkers,
+                previewCanvas = previewCanvas,
+                onExportCanvas = onExportCanvas,
                 gyro = gyro,
                 savedArtifactPaths = savedArtifactPaths,
                 onDismiss = onDismissPreview,
@@ -523,6 +531,9 @@ private fun LiveWorkspacePreviewSheet(
     activeProject: ActiveProjectState?,
     previewPhotos: List<WebPhoto>,
     previewSources: List<WebSource>,
+    swarmWorkers: List<SwarmWorkerState> = emptyList(),
+    previewCanvas: CanvasPayload? = null,
+    onExportCanvas: (CanvasPayload) -> Unit = {},
     gyro: GyroParallax,
     savedArtifactPaths: Set<String>,
     onDismiss: () -> Unit,
@@ -620,7 +631,19 @@ private fun LiveWorkspacePreviewSheet(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (previewPhotos.isNotEmpty()) {
+            if (swarmWorkers.isNotEmpty()) {
+            SwarmWorkerStrip(workers = swarmWorkers)
+            Spacer(Modifier.height(10.dp))
+        }
+        if (previewCanvas != null) {
+            CanvasPreviewCard(
+                payload = previewCanvas,
+                onExportHtml = onExportCanvas,
+                previewHeight = 260.dp
+            )
+            Spacer(Modifier.height(10.dp))
+        }
+        if (previewPhotos.isNotEmpty()) {
                 OnlinePhotoGallery(
                     photos = previewPhotos,
                     gyro = gyro,

@@ -189,4 +189,41 @@ object BlueOceanCoreRuntime {
             inferenceMutex.unlock()
         }
     }
+
+    @Volatile
+    private var sharedLeaseManager: com.blueocean.ai.hardware.ModelLeaseManager? = null
+
+    fun leaseManager(context: Context): com.blueocean.ai.hardware.ModelLeaseManager {
+        return sharedLeaseManager ?: synchronized(this) {
+            sharedLeaseManager ?: com.blueocean.ai.hardware.ModelLeaseManager(context.applicationContext).also {
+                sharedLeaseManager = it
+            }
+        }
+    }
+
+    suspend fun <T> withSerializedLlmTurn(
+        context: Context,
+        modelId: String,
+        isBackground: Boolean,
+        block: suspend () -> T
+    ): T {
+        val lm = leaseManager(context)
+        val runner: suspend (suspend () -> T) -> T = if (isBackground) {
+            { inner -> withBackgroundLock(inner) }
+        } else {
+            { inner -> withInteractivePriority(inner) }
+        }
+        return runner {
+            lm.withModelLease(
+                modelId = modelId,
+                onSwitchRequired = {
+                    if (activeInferenceOwner != InferenceOwner.INTERACTIVE || !isBackground) {
+                        llamaBridge.unloadModel()
+                    }
+                },
+                block = block
+            )
+        }
+    }
+
 }

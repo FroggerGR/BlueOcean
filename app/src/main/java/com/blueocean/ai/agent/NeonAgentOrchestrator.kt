@@ -163,6 +163,7 @@ object NeonAgentOrchestrator {
                 val cycles = extractCycleCount(trimmed)
                 NeonCommand.Gauntlet(trimmed, cycles)
             }
+            isSwarmIntent(trimmed) -> NeonCommand.Swarm(trimmed)
             else -> NeonCommand.StandardAsk(trimmed)
         }
     }
@@ -299,4 +300,98 @@ object NeonAgentOrchestrator {
             }
         }
     }
+
+    private val swarmIntentRegex = Regex(
+        "\\b(deploy|spawn|launch|spin\\s+up|use|run|start)\\s+(sub[- ]?agents?|agents?|workers?|a\\s+swarm|swarm|parallel\\s+workers?)\\b|\\b/swarm\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val researchVerbRegex = Regex(
+        "\\b(research|investigate|look\\s+up|search|gather|compare|analyze|audit|timeline|history\\s+of|latest\\s+on|find\\s+sources|when\\s+and\\s+where|where\\s+.{1,24}\\s+came\\s+from)\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val buildVerbRegex = Regex(
+        "\\b(build|create|generate|design|make|code|scaffold|animate|visualize|overlay|simulate|plot)\\b.{0,50}\\b(app|page|site|dashboard|canvas|html|ui|screen|component|script|tool|chart|tracker|game|visualizer|widget|animation|map|timeline|preview|file|report)\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val multiPartConnectorRegex = Regex(
+        "\\b(and\\s+then|then\\s+build|then\\s+create|then\\s+write|then\\s+summarize|and\\s+build|and\\s+create|and\\s+make|and\\s+generate|and\\s+design|and\\s+overlay|and\\s+summarize|plus\\s+a|along\\s+with|do\\s+research)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isSwarmIntent(rawInput: String): Boolean {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return false
+        if (swarmIntentRegex.containsMatchIn(trimmed)) return true
+        if (com.blueocean.ai.engine.CanvasPreviewEngine.detectCanvasIntent(trimmed).isCanvasRequest) return true
+        val wantsResearch = researchVerbRegex.containsMatchIn(trimmed)
+        val wantsBuild = buildVerbRegex.containsMatchIn(trimmed)
+        val isMultiPart = multiPartConnectorRegex.containsMatchIn(trimmed)
+        return (wantsResearch && wantsBuild) || (wantsResearch && isMultiPart) || (wantsBuild && isMultiPart)
+    }
+
+    fun needsResearchWorker(objective: String): Boolean =
+        researchVerbRegex.containsMatchIn(objective) ||
+            com.blueocean.ai.engine.CanvasPreviewEngine.detectCanvasIntent(objective).needsResearch ||
+            com.blueocean.ai.search.WebSearchEngine.isTimeSensitiveQuery(objective) ||
+            com.blueocean.ai.search.WebSearchEngine.isPhotoQuery(objective) ||
+            !buildVerbRegex.containsMatchIn(objective)
+
+    fun needsBuilderWorker(objective: String): Boolean =
+        buildVerbRegex.containsMatchIn(objective) ||
+            com.blueocean.ai.engine.CanvasPreviewEngine.detectCanvasIntent(objective).isCanvasRequest
+
+    fun decomposeSwarmWorkers(objective: String): List<SwarmWorkerSpec> {
+        val workers = mutableListOf<SwarmWorkerSpec>()
+        val includeResearch = needsResearchWorker(objective)
+        val includeBuilder = needsBuilderWorker(objective)
+
+        if (includeResearch) {
+            workers += SwarmWorkerSpec(
+                id = "worker_research",
+                role = SwarmWorkerRole.WEB_RESEARCH,
+                title = "Web Research",
+                lane = WorkerExecutionLane.IO_PARALLEL,
+                queryOrObjective = objective
+            )
+            workers += SwarmWorkerSpec(
+                id = "worker_extractor",
+                role = SwarmWorkerRole.FACT_TIMELINE_EXTRACTOR,
+                title = "Facts & Timeline",
+                lane = WorkerExecutionLane.IO_PARALLEL,
+                queryOrObjective = objective
+            )
+        }
+
+        if (includeBuilder) {
+            workers += SwarmWorkerSpec(
+                id = "worker_builder",
+                role = SwarmWorkerRole.CANVAS_BUILDER,
+                title = "Canvas Builder",
+                lane = WorkerExecutionLane.LLM_SERIALIZED,
+                queryOrObjective = objective
+            )
+        }
+
+        workers += SwarmWorkerSpec(
+            id = "worker_synthesis",
+            role = SwarmWorkerRole.SYNTHESIS,
+            title = "Synthesis",
+            lane = WorkerExecutionLane.LLM_SERIALIZED,
+            queryOrObjective = objective
+        )
+
+        return workers.take(4)
+    }
+
+    fun buildSpokenSwarmLaunchNotice(workers: List<SwarmWorkerSpec>): String {
+        val labels = workers.map { it.role.spokenLabel }.distinct()
+        val joined = when (labels.size) {
+            0 -> "helper workers"
+            1 -> "\${labels[0]} worker"
+            2 -> "\${labels[0]} and \${labels[1]} workers"
+            else -> labels.dropLast(1).joinToString(", ") + ", and \${labels.last()} workers"
+        }
+        return "I've spun up \$joined on that in the background. You can keep talking to me while they work, and I'll drop the live result right into your chat."
+    }
+
 }

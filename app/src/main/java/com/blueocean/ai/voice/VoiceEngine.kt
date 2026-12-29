@@ -224,8 +224,12 @@ class VoiceEngine(private val context: Context) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val kokoroTts = KokoroOfflineTtsClient(context.applicationContext)
     private val ttsExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "BlueOcean-OfflineNeuralTTS").apply { isDaemon = true }
+        Thread(r, "BlueOcean-TTS-Synth").apply { isDaemon = true }
     }
+    private val playbackExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "BlueOcean-TTS-Playback").apply { isDaemon = true }
+    }
+    private val pausePolicy = DynamicPausePolicy()
 
     private var audioFocusRequest: AudioFocusRequest? = null
     private var speechRecognizer: SpeechRecognizer? = null
@@ -1121,8 +1125,12 @@ class VoiceEngine(private val context: Context) {
      * Tier 1: On-Device Kokoro-82M neural female voice (Ava/Emma/Jenny/Aria)
      * Tier 2: Offline local Google TTS female voice (only while Kokoro downloads on first boot)
      */
-    fun enqueueSentence(sentence: String) {
-        val clean = VoiceResponseSanitizer.sanitizeForSpeech(sentence)
+    fun enqueueSentence(sentence: String, isParagraphBreakAfter: Boolean = false) {
+        val clean = VoiceResponseSanitizer.sanitizeForSpeech(
+            text = sentence,
+            preserveParagraphBreaks = false,
+            alreadyCleaned = true
+        )
             .replace("—", ", ")
             .replace(Regex("\\s+"), " ")
             .trim()
@@ -1131,11 +1139,16 @@ class VoiceEngine(private val context: Context) {
         val preset = activePreset
         val (myTurn, id) = synchronized(turnLock) {
             val t = turnEpoch.get()
-            val uid = "bo_t${t}_${System.nanoTime()}"
+            val uid = "bo_t\${t}_\${System.nanoTime()}"
             utteranceTexts[uid] = clean
             activeUtteranceCount.incrementAndGet()
             t to uid
         }
+        val pauseAfterMs = pausePolicy.nextPauseMs(
+            completedSentence = clean,
+            nextSentence = null,
+            isParagraphBreak = isParagraphBreakAfter
+        )
 
         ttsExecutor.execute {
             if (myTurn != turnEpoch.get()) {
@@ -1144,41 +1157,73 @@ class VoiceEngine(private val context: Context) {
             }
 
             if (!kokoroFailedForTurn.get() && kokoroTts.isModelInstalled()) {
-                val played = kokoroTts.speakBlocking(
+                val myPlayEpoch = kokoroTts.currentPlaybackEpoch()
+                val synth = kokoroTts.synthesizePcm(
                     text = clean,
                     speakerId = preset.kokoroSpeakerId,
                     speed = preset.kokoroSpeed,
-                    onPlaybackStarted = {
-                        if (myTurn == turnEpoch.get()) {
-                            currentUtteranceId = id
-                            currentUtteranceStartMs = SystemClock.elapsedRealtime()
-                            currentUtteranceCharEnd = 0
-                            _state.update {
-                                it.copy(
-                                    isSpeaking = true,
-                                    isOfflineNeuralVoiceReady = true,
-                                    selectedVoiceName = preset.displayName,
-                                    phase = if (it.isVoiceCallActive && !it.isMuted) VoiceCallPhase.SPEAKING else it.phase,
-                                    statusText = if (it.isVoiceCallActive) "Speaking…" else it.statusText
-                                )
-                            }
-                            if (_state.value.isVoiceCallActive && !_state.value.isMuted) {
-                                startBargeInMonitor()
-                            }
-                        }
-                    },
                     externalCancelled = { myTurn != turnEpoch.get() }
                 )
                 if (myTurn != turnEpoch.get()) {
                     utteranceTexts.remove(id)
                     return@execute
                 }
-                if (played) {
-                    utteranceTexts.remove(id)?.let { t ->
-                        synchronized(completedSpokenChunks) { completedSpokenChunks += t }
+                if (synth != null) {
+                    playbackExecutor.execute {
+                        if (myTurn != turnEpoch.get()) {
+                            utteranceTexts.remove(id)
+                            return@execute
+                        }
+                        val played = kokoroTts.writePcmBlocking(
+                            utterance = synth,
+                            pauseAfterMs = pauseAfterMs,
+                            myPlaybackEpoch = myPlayEpoch,
+                            onPlaybackStarted = {
+                                if (myTurn == turnEpoch.get()) {
+                                    currentUtteranceId = id
+                                    currentUtteranceStartMs = SystemClock.elapsedRealtime()
+                                    currentUtteranceCharEnd = 0
+                                    _state.update {
+                                        it.copy(
+                                            isSpeaking = true,
+                                            isOfflineNeuralVoiceReady = true,
+                                            selectedVoiceName = preset.displayName,
+                                            phase = if (it.isVoiceCallActive && !it.isMuted) VoiceCallPhase.SPEAKING else it.phase,
+                                            statusText = if (it.isVoiceCallActive) "Speaking…" else it.statusText
+                                        )
+                                    }
+                                    if (_state.value.isVoiceCallActive && !_state.value.isMuted) {
+                                        startBargeInMonitor()
+                                    }
+                                }
+                            },
+                            externalCancelled = { myTurn != turnEpoch.get() }
+                        )
+                        if (myTurn != turnEpoch.get()) {
+                            utteranceTexts.remove(id)
+                            return@execute
+                        }
+                        if (played) {
+                            utteranceTexts.remove(id)?.let { t ->
+                                synchronized(completedSpokenChunks) { completedSpokenChunks += t }
+                            }
+                            if (currentUtteranceId == id) currentUtteranceId = null
+                            val shouldDrain = synchronized(turnLock) {
+                                generationCompleteForCall && activeUtteranceCount.get() <= 1
+                            }
+                            if (shouldDrain) {
+                                kokoroTts.awaitDrain(
+                                    myPlaybackEpoch = myPlayEpoch,
+                                    maxWaitMs = 900L,
+                                    externalCancelled = { myTurn != turnEpoch.get() }
+                                )
+                            }
+                            onUtteranceCompleted(myTurn)
+                        } else {
+                            kokoroFailedForTurn.set(true)
+                            speakViaLocalFallbackTts(clean, id, myTurn)
+                        }
                     }
-                    if (currentUtteranceId == id) currentUtteranceId = null
-                    onUtteranceCompleted(myTurn)
                     return@execute
                 } else {
                     kokoroFailedForTurn.set(true)
@@ -1251,6 +1296,7 @@ class VoiceEngine(private val context: Context) {
             runCatching { tts?.shutdown() }
             tts = null
         }
-        runCatching { ttsExecutor.shutdownNow() }
+        runCatching { ttsExecutor.shutdownNow()
+        runCatching { playbackExecutor.shutdownNow() } }
     }
 }

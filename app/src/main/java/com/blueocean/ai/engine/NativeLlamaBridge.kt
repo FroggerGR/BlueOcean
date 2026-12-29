@@ -126,9 +126,26 @@ class NativeLlamaBridge {
         }
         val startNs = System.nanoTime()
         var count = 0
+        val utf8Decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+        val pendingBytes = java.io.ByteArrayOutputStream(16)
         val cb = object : TokenCallback {
             override fun onTokenBytes(utf8: ByteArray) {
-                val piece = String(utf8, Charsets.UTF_8)
+                pendingBytes.write(utf8)
+                val all = pendingBytes.toByteArray()
+                val inBuf = java.nio.ByteBuffer.wrap(all)
+                val outBuf = java.nio.CharBuffer.allocate(all.size * 2 + 1)
+                utf8Decoder.decode(inBuf, outBuf, false)
+                outBuf.flip()
+                pendingBytes.reset()
+                if (inBuf.hasRemaining()) {
+                    val rem = ByteArray(inBuf.remaining())
+                    inBuf.get(rem)
+                    pendingBytes.write(rem)
+                }
+                val piece = outBuf.toString()
+                if (piece.isEmpty()) return
                 count++
                 val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.001)
                 trySend(
