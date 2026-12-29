@@ -778,11 +778,11 @@ $html
         if (!html.contains("Content-Security-Policy", ignoreCase = true)) {
             html = when {
                 html.contains("<head>", ignoreCase = true) ->
-                    html.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head>\n$OFFLINE_CSP_META")
+                    Regex("<head>", RegexOption.IGNORE_CASE).replaceFirst(html) { "<head>\n$OFFLINE_CSP_META" }
                 html.contains("<head ", ignoreCase = true) ->
-                    html.replaceFirst(Regex("<head[^>]*>", RegexOption.IGNORE_CASE)) { "${it.value}\n$OFFLINE_CSP_META" }
+                    Regex("<head[^>]*>", RegexOption.IGNORE_CASE).replaceFirst(html) { "${it.value}\n$OFFLINE_CSP_META" }
                 html.contains("<html", ignoreCase = true) ->
-                    html.replaceFirst(Regex("<html[^>]*>", RegexOption.IGNORE_CASE)) { "${it.value}\n<head>\n$OFFLINE_CSP_META\n</head>" }
+                    Regex("<html[^>]*>", RegexOption.IGNORE_CASE).replaceFirst(html) { "${it.value}\n<head>\n$OFFLINE_CSP_META\n</head>" }
                 else -> "$OFFLINE_CSP_META\n$html"
             }
         }
@@ -790,9 +790,9 @@ $html
         if (!html.contains(KIT_MARKER_ATTR)) {
             html = when {
                 html.contains("</head>", ignoreCase = true) ->
-                    html.replaceFirst(Regex("</head>", RegexOption.IGNORE_CASE), "$kitTag\n</head>")
+                    Regex("</head>", RegexOption.IGNORE_CASE).replaceFirst(html) { "$kitTag\n</head>" }
                 html.contains("<body", ignoreCase = true) ->
-                    html.replaceFirst(Regex("<body[^>]*>", RegexOption.IGNORE_CASE)) { "${it.value}\n$kitTag" }
+                    Regex("<body[^>]*>", RegexOption.IGNORE_CASE).replaceFirst(html) { "${it.value}\n$kitTag" }
                 else -> "$kitTag\n$html"
             }
         }
