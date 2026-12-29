@@ -414,6 +414,16 @@ object VoiceResponseSanitizer {
     }
 }
 
+
+/**
+ * Enforces KV-cache-stable static system prefix + Anthropic/OpenAI/xAI human conversational craft:
+ * - Preserves top-down BlueOcean identity
+ * - Zero em-dashes in system prompt (prevents punctuation mirroring)
+ * - Anti-slop ban list & cliché suppression
+ * - 3 short few-shot calibration turns on fresh threads to lock in human cadence immediately
+ */
+enum class ChatTemplate { CHATML, LLAMA3 }
+
 object PromptBuilder {
     fun chatTemplateForModel(modelId: String?): ChatTemplate =
         if (modelId?.contains("llama", ignoreCase = true) == true) ChatTemplate.LLAMA3 else ChatTemplate.CHATML
