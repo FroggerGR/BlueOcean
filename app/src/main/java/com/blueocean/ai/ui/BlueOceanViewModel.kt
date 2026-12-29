@@ -748,7 +748,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     thinkingNotes = notes,
                     sourcesBlock = activeWebCtx.sourcesBlock,
                     searchFailed = activeWebCtx.searchFailed,
-                    isVoiceCall = true
+                    isVoiceCall = true,
+                    chatTemplate = voiceTemplate
                 )
                 spokenCursor.set(0)
                 pass = streamSinglePass(
@@ -1329,8 +1330,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
                             // Real-time repetition loop circuit breaker
                             val checkNow = tokenCount % 4 == 0 || ev.piece.contains('\n') || ev.piece.contains('.')
+                            val maxThinkBudget = (maxTokens / 4).coerceIn(520, 1200)
                             if (checkNow) {
-                                if (isThinking && (tokenCount > 520 || RepetitionGuard.checkStreaming(rawNow).tripped)) {
+                                if (isThinking && (tokenCount > maxThinkBudget || RepetitionGuard.checkStreaming(rawNow).tripped)) {
                                     loopAborted = true
                                     llamaBridge.cancel()
                                 } else if (visibleChunk.length > 80) {
@@ -1464,7 +1466,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             waitForInteractiveVoiceTurn()
             if (!backgroundCancelled) {
                 val resumePrompt = if (pass1.frontendText.length > 120) {
-                    PromptBuilder.buildContinuationPrompt(userQuery, pass1.frontendText)
+                    PromptBuilder.buildContinuationPrompt(userQuery, pass1.frontendText, chatTemplate)
                 } else initialPrompt
                 val resumed = streamSinglePass(
                     prompt = resumePrompt,
@@ -1479,7 +1481,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     isBackgroundProject = true
                 )
                 pass1 = pass1.copy(
-                    frontendText = if (pass1.frontendText.length > 120) pass1.frontendText + resumed.frontendText else resumed.frontendText,
+                    frontendText = if (pass1.frontendText.length > 120) {
+                        joinContinuationChunks(pass1.frontendText, resumed.frontendText)
+                    } else resumed.frontendText,
                     tokensGenerated = pass1.tokensGenerated + resumed.tokensGenerated,
                     lastTps = if (resumed.lastTps > 0.1) resumed.lastTps else pass1.lastTps,
                     loopAborted = resumed.loopAborted,
@@ -1499,7 +1503,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 userQuery = userQuery,
                 thinkingNotes = thinkingNotes,
                 sourcesBlock = effectiveSourcesBlock,
-                searchFailed = effectiveSearchFailed
+                searchFailed = effectiveSearchFailed,
+                chatTemplate = chatTemplate
             )
             val synthPass = streamSinglePass(
                 prompt = synthPrompt,
@@ -1522,7 +1527,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var contPass = 0
         while (contPass < maxContinuationPasses && !isCancelledCheck() && !wasLoopAborted && lastPassTokens >= continuationThreshold && accumulatedFrontend.isNotBlank()) {
             contPass++
-            val contPrompt = PromptBuilder.buildContinuationPrompt(userQuery, accumulatedFrontend)
+            val contPrompt = PromptBuilder.buildContinuationPrompt(userQuery, accumulatedFrontend, chatTemplate)
             val contRes = streamSinglePass(
                 prompt = contPrompt,
                 maxTokens = thinkingLevel.maxOutputTokens,
@@ -1536,7 +1541,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 isBackgroundProject = isBackgroundProject
             )
             if (contRes.frontendText.isBlank()) break
-            accumulatedFrontend = RepetitionGuard.sanitize(accumulatedFrontend + contRes.frontendText)
+            accumulatedFrontend = RepetitionGuard.sanitize(joinContinuationChunks(accumulatedFrontend, contRes.frontendText))
             if (contRes.lastTps > 0.1) lastTps = contRes.lastTps
             lastPassTokens = contRes.tokensGenerated
             if (contRes.loopAborted) break
@@ -2232,6 +2237,18 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     companion object {
+        internal fun joinContinuationChunks(prefix: String, suffix: String): String {
+            if (prefix.isBlank()) return suffix.trimStart()
+            if (suffix.isBlank()) return prefix
+            val p = prefix.trimEnd()
+            val s = suffix.trimStart()
+            val lastChar = p.last()
+            val firstChar = s.first()
+            val needsSpace = (lastChar.isLetterOrDigit() || lastChar in listOf('.', ',', ';', ':', '!', '?', ')')) &&
+                firstChar.isLetterOrDigit()
+            return if (needsSpace) "$p $s" else "$p$s"
+        }
+
         /** Deterministic guarantee: whenever live search fails, always inform the user in addition to answering. */
         fun appendSearchFailureNoticeIfNeeded(
             answer: String,
