@@ -16,8 +16,9 @@ data class ModelSpec(
 )
 
 object ModelCatalog {
-    const val BUNDLED_MODEL_ID = "huihui-qwen3.5-0.8b-abliterated-q4_k_m"
-    const val SWARM_ROUTER_MODEL_ID = "lfm3-1.7b-q4_k_m"
+    const val BUNDLED_MODEL_ID = "lfm3-1.7b-q4_k_m"
+    const val SWARM_ROUTER_MODEL_ID = BUNDLED_MODEL_ID
+    const val STARTER_0_8B_MODEL_ID = "huihui-qwen3.5-0.8b-abliterated-q4_k_m"
     const val FAST_2B_VOICE_MODEL_ID = "huihui-qwen3.5-2b-abliterated-q4_k_m"
     const val FLAGSHIP_4B_MODEL_ID = "huihui-qwen3.5-4b-opus-abliterated-q3_k_m"
     const val ALT_4B_ABLITERATED_Q4_MODEL_ID = "huihui-qwen3.5-4b-abliterated-q4_0"
@@ -27,32 +28,32 @@ object ModelCatalog {
     val allModels: List<ModelSpec> = listOf(
         ModelSpec(
             id = BUNDLED_MODEL_ID,
+            displayName = "Liquid LFM3-1.7B · Q4_K_M",
+            fileName = "LFM3-1.7B-Q4_K_M.gguf",
+            role = "Default Core & Swarm Router",
+            sizeMb = 1049,
+            minRamGb = 6,
+            bundledInApk = false,
+            downloadUrl = "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf",
+            summary = "Default on-device Liquid LFM3-1.7B: #1 mobile tool-calling (BFCL-V4 71.4), 92.9% non-hallucination, tri-hybrid ultra-low KV."
+        ),
+        ModelSpec(
+            id = STARTER_0_8B_MODEL_ID,
             displayName = "Qwen3.5-0.8B Abliterated · Q4_K_M",
             fileName = "Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf",
-            role = "Fast Starter Core (Abliterated)",
+            role = "Ultra-Light Starter Core (Abliterated)",
             sizeMb = 503,
             minRamGb = 6,
             bundledInApk = false,
             assetPath = "models/Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf",
             downloadUrl = "https://huggingface.co/mradermacher/Huihui-Qwen3.5-0.8B-abliterated-GGUF/resolve/main/Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf",
-            summary = "Instant-boot starter core (~45+ tok/s) while flagship and swarm models provision automatically."
-        ),
-        ModelSpec(
-            id = SWARM_ROUTER_MODEL_ID,
-            displayName = "Liquid LFM3-1.7B · Q4_K_M",
-            fileName = "LFM3-1.7B-Q4_K_M.gguf",
-            role = "Swarm Worker & Tool Router",
-            sizeMb = 1100,
-            minRamGb = 8,
-            bundledInApk = false,
-            downloadUrl = "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf",
-            summary = "#1 mobile tool-calling (BFCL-V4 71.4), 92.9% non-hallucination, tri-hybrid ultra-low KV."
+            summary = "Ultra-light 503 MB abliterated starter core (~45+ tok/s) for low-storage or constrained-RAM devices."
         ),
         ModelSpec(
             id = FAST_2B_VOICE_MODEL_ID,
             displayName = "Qwen3.5-2B Abliterated · Q4_K_M",
             fileName = "Huihui-Qwen3.5-2B-abliterated.Q4_K_M.gguf",
-            role = "Ultra-Fast Primary & Voice (Abliterated)",
+            role = "Fast Optional Primary & Voice (Abliterated)",
             sizeMb = 1212,
             minRamGb = 8,
             bundledInApk = false,
@@ -109,10 +110,9 @@ object ModelCatalog {
 
     /**
      * Returns the lean ordered list of models to provision automatically on first start
-     * for this device's RAM tier so chat and voice work immediately with minimal disk/RAM overhead:
-     * 1) Fast starter core (0.8B) for immediate usability within seconds
-     * 2) Device's flagship primary model (Opus-distilled abliterated 4B on 12 GB S24 Ultra, 9B on 16 GB tier)
-     * Optional secondary models (like LFM3-1.7B router) remain available on demand in the catalog.
+     * for this device's RAM tier:
+     * 1) Default Liquid LFM3-1.7B · Q4_K_M (fast tri-hybrid core, tool-calling, swarm & voice)
+     * 2) Device's flagship primary model (same Liquid LFM3-1.7B on 6–12 GB tiers; 9B on 16 GB Elite tier)
      */
     fun requiredStartupModels(profile: DeviceHardwareProfile): List<ModelSpec> {
         val ordered = LinkedHashMap<String, ModelSpec>()

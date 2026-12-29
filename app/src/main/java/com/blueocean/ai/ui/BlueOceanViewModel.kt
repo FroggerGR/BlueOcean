@@ -2307,143 +2307,190 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             }
             refreshStateFromDb()
 
-            val executor = SwarmExecutor(
-                searchFn = { q ->
-                    val cfg = SearchConfig(
-                        searxngBaseUrl = _uiState.value.searxngUrl,
-                        braveApiKey = _uiState.value.braveApiKey,
-                        maxResults = 4
-                    )
-                    val out = BlueOceanCoreRuntime.searchEngine.searchAndFetch(q, cfg)
-                    out.sources to out.photos
-                },
-                generateFn = { worker, sourcesBlock, extractedFactsBlock, priorBuildOutput ->
-                    val template = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
-                    val workerQuery = when (worker.role) {
-                        SwarmWorkerRole.CANVAS_BUILDER -> {
-                            buildString {
-                                append(worker.queryOrObjective)
-                                append("\n\n")
-                                append(CanvasPreviewEngine.buildCanvasPromptInstruction(canvasIntent))
-                                if (extractedFactsBlock.isNotBlank()) {
-                                    append("\n\nVerified facts to incorporate:\n")
-                                    append(extractedFactsBlock)
-                                }
-                            }
-                        }
-                        SwarmWorkerRole.SYNTHESIS -> {
-                            buildString {
-                                append("Summarize the research findings and interactive preview built for: ")
-                                append(worker.queryOrObjective)
-                                if (extractedFactsBlock.isNotBlank()) {
-                                    append("\n\nExtracted facts:\n")
-                                    append(extractedFactsBlock)
-                                }
-                                if (priorBuildOutput.isNotBlank()) {
-                                    append("\n\nAn interactive HTML5 canvas preview was already generated. Give a clear, concise summary of what was found and what the preview shows (do not dump raw HTML).")
-                                }
-                            }
-                        }
-                        else -> worker.queryOrObjective
-                    }
-                    val prompt = PromptBuilder.buildChatPrompt(
-                        userQuery = workerQuery,
-                        thinkingLevel = ThinkingLevel.LOW,
-                        sessionMode = SessionMode.TASK,
-                        sourcesBlock = sourcesBlock,
-                        learnedSkillsBlock = "",
-                        historyTurns = emptyList(),
-                        isVoiceCall = false,
-                        searchFailed = sourcesBlock.isBlank(),
-                        activeProjectSummary = "",
-                        chatTemplate = template
-                    )
-                    val pass = streamSinglePass(
-                        prompt = prompt,
-                        maxTokens = if (worker.role == SwarmWorkerRole.CANVAS_BUILDER) 1400 else 420,
-                        temperature = if (worker.role == SwarmWorkerRole.CANVAS_BUILDER) 0.35f else 0.65f,
-                        topP = 0.86f,
-                        topK = 28,
-                        thinkingPreOpened = false,
-                        entryId = entryId,
-                        statusPrefix = "Swarm · ${worker.title}",
-                        interceptSearchMarker = false,
-                        isBackgroundProject = isVoice
-                    )
-                    val rawOut = pass.rawText.ifBlank { pass.frontendText }
-                    rawOut to pass.lastTps
-                }
-            )
+            try {
+                val activeModelId = _uiState.value.activeModelId
+                val modelProfile = com.blueocean.ai.agent.SwarmModelProfile.forModelId(activeModelId)
+                val template = PromptBuilder.chatTemplateForModel(activeModelId)
 
-            val result = executor.execute(
-                workers = workers,
-                onTelemetry = { states ->
-                    val activeLabel = states.firstOrNull { it.status == AgentTaskStatus.RUNNING }
-                        ?.let { "${it.title}: ${it.summary}" }
-                        ?: "Swarm (${states.size} workers) · Complete"
-                    _uiState.update { st ->
-                        st.copy(
-                            activeSwarmWorkers = states,
-                            entries = st.entries.map { e ->
-                                if (e.id == entryId) e.copy(
-                                    statusLine = activeLabel,
-                                    swarmWorkers = states
-                                ) else e
-                            }
+                val executor = SwarmExecutor(
+                    searchFn = { q ->
+                        val cfg = SearchConfig(
+                            searxngBaseUrl = _uiState.value.searxngUrl,
+                            braveApiKey = _uiState.value.braveApiKey,
+                            maxResults = 4
                         )
+                        val out = BlueOceanCoreRuntime.searchEngine.searchAndFetch(q, cfg, prePlanned = true)
+                        out.sources to out.photos
+                    },
+                    generateFn = { worker, sourcesBlock, extractedFactsBlock, priorBuildOutput ->
+                        val workerQuery = when (worker.role) {
+                            SwarmWorkerRole.CANVAS_BUILDER -> {
+                                CanvasPreviewEngine.buildCanvasBuilderPrompt(
+                                    userPrompt = worker.queryOrObjective,
+                                    factsBlock = extractedFactsBlock,
+                                    intent = canvasIntent
+                                )
+                            }
+                            SwarmWorkerRole.SYNTHESIS -> {
+                                buildString {
+                                    append("Summarize the research findings and interactive preview built for: ")
+                                    append(worker.queryOrObjective)
+                                    if (extractedFactsBlock.isNotBlank()) {
+                                        append("\n\nExtracted facts:\n")
+                                        append(extractedFactsBlock)
+                                    }
+                                    if (priorBuildOutput.isNotBlank()) {
+                                        append("\n\nAn interactive HTML5 canvas program was already coded from scratch. Give a clear, concise summary of what was found and what the interactive preview shows (do not dump raw HTML).")
+                                    }
+                                }
+                            }
+                            else -> worker.queryOrObjective
+                        }
+                        val prompt = PromptBuilder.buildChatPrompt(
+                            userQuery = workerQuery,
+                            thinkingLevel = ThinkingLevel.LOW,
+                            sessionMode = SessionMode.TASK,
+                            sourcesBlock = sourcesBlock,
+                            learnedSkillsBlock = "",
+                            historyTurns = emptyList(),
+                            isVoiceCall = false,
+                            searchFailed = sourcesBlock.isBlank(),
+                            activeProjectSummary = "",
+                            chatTemplate = template
+                        )
+                        val isBuilder = worker.role == SwarmWorkerRole.CANVAS_BUILDER
+                        val pass = streamSinglePass(
+                            prompt = prompt,
+                            maxTokens = if (isBuilder) modelProfile.builderMaxTokens else modelProfile.synthesisMaxTokens,
+                            temperature = if (isBuilder) modelProfile.builderTemperature else modelProfile.synthesisTemperature,
+                            topP = modelProfile.topP,
+                            topK = modelProfile.topK,
+                            thinkingPreOpened = false,
+                            entryId = entryId,
+                            statusPrefix = "Swarm · ${worker.title}",
+                            streamToUi = !isBuilder,
+                            interceptSearchMarker = false,
+                            isBackgroundProject = isVoice
+                        )
+                        val rawOut = pass.rawText.ifBlank { pass.frontendText }
+                        rawOut to pass.lastTps
+                    },
+                    repairFn = { worker, brokenDraft, defect, sourcesBlock, _ ->
+                        val repairQuery = CanvasPreviewEngine.buildCanvasRepairPrompt(
+                            userPrompt = worker.queryOrObjective,
+                            brokenDraft = brokenDraft,
+                            defect = defect,
+                            intent = canvasIntent
+                        )
+                        val repairPrompt = PromptBuilder.buildChatPrompt(
+                            userQuery = repairQuery,
+                            thinkingLevel = ThinkingLevel.LOW,
+                            sessionMode = SessionMode.TASK,
+                            sourcesBlock = sourcesBlock,
+                            learnedSkillsBlock = "",
+                            historyTurns = emptyList(),
+                            isVoiceCall = false,
+                            searchFailed = sourcesBlock.isBlank(),
+                            activeProjectSummary = "",
+                            chatTemplate = template
+                        )
+                        val pass = streamSinglePass(
+                            prompt = repairPrompt,
+                            maxTokens = modelProfile.repairMaxTokens,
+                            temperature = modelProfile.repairTemperature,
+                            topP = modelProfile.topP,
+                            topK = modelProfile.topK,
+                            thinkingPreOpened = false,
+                            entryId = entryId,
+                            statusPrefix = "Swarm · Repairing Canvas",
+                            streamToUi = false,
+                            interceptSearchMarker = false,
+                            isBackgroundProject = isVoice
+                        )
+                        val rawOut = pass.rawText.ifBlank { pass.frontendText }
+                        rawOut to pass.lastTps
                     }
-                },
-                onWorkerDone = { doneState ->
-                    workerDbIds[doneState.id]?.let { dbId ->
-                        db.updateTask(dbId, doneState.status, doneState.progress, doneState.summary)
-                    }
-                    refreshStateFromDb()
-                }
-            )
-
-            val canvasPayload = if (canvasIntent.isCanvasRequest) {
-                CanvasPreviewEngine.buildFallbackOrBestCanvas(
-                    rawModelOutput = result.builderOutput.ifBlank { result.finalAnswer },
-                    userPrompt = objective,
-                    sources = result.sources
                 )
-            } else null
 
-            val cleanChatAnswer = CanvasPreviewEngine.stripCanvasTagsForChatText(result.finalAnswer)
-                .ifBlank {
-                    if (canvasPayload != null) {
-                        "Built **${canvasPayload.title}** (${canvasPayload.kind.label}). ${canvasPayload.sourceSummary}"
-                    } else {
-                        "Swarm research complete across ${result.sources.size} sources."
+                val result = executor.execute(
+                    workers = workers,
+                    onTelemetry = { states ->
+                        val activeLabel = states.firstOrNull { it.status == AgentTaskStatus.RUNNING }
+                            ?.let { "${it.title}: ${it.summary}" }
+                            ?: "Swarm (${states.size} workers) · Complete"
+                        _uiState.update { st ->
+                            st.copy(
+                                activeSwarmWorkers = states,
+                                entries = st.entries.map { e ->
+                                    if (e.id == entryId) e.copy(
+                                        statusLine = activeLabel,
+                                        swarmWorkers = states
+                                    ) else e
+                                }
+                            )
+                        }
+                    },
+                    onWorkerDone = { doneState ->
+                        workerDbIds[doneState.id]?.let { dbId ->
+                            db.updateTask(dbId, doneState.status, doneState.progress, doneState.summary)
+                        }
+                        refreshStateFromDb()
                     }
-                }
+                )
 
-            val materialized = FileArtifactEngine.extractAndMaterialize(appContext, result.finalAnswer, userPrompt = objective, isTaskMode = true)
+                val canvasPayload = if (canvasIntent.isCanvasRequest) {
+                    CanvasPreviewEngine.buildFromScratchCanvas(
+                        rawModelOutput = result.builderOutput.ifBlank { result.finalAnswer },
+                        userPrompt = objective,
+                        sources = result.sources
+                    )
+                } else null
 
-            finishAndPersist(
-                threadId = threadId,
-                entryId = entryId,
-                question = rawQuestion,
-                answer = cleanChatAnswer,
-                sources = result.sources,
-                artifacts = materialized.artifacts,
-                heroPhoto = result.heroPhoto,
-                status = if (result.tokensPerSec > 0.1) "Swarm · ${String.format("%.1f", result.tokensPerSec)} tok/s" else "Swarm complete",
-                tps = result.tokensPerSec,
-                clearInteractiveGenerating = !isVoice,
-                canvasPayload = canvasPayload
-            )
-
-            if (isVoice && voiceState.value.isVoiceCallActive) {
-                if (canvasPayload != null || result.sources.isNotEmpty() || result.photos.isNotEmpty()) {
-                    _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
-                }
-                if (interactiveGenJob?.isActive != true) {
-                    val spokenDone = if (canvasPayload != null) {
-                        "Your ${canvasPayload.title} preview is ready. I've pulled it up on screen and saved it in your chat."
-                    } else {
-                        "Your swarm task finished. I've dropped the full summary and sources into your chat."
+                val cleanChatAnswer = CanvasPreviewEngine.stripCanvasTagsForChatText(result.finalAnswer)
+                    .ifBlank {
+                        when {
+                            canvasPayload != null && canvasPayload.hasRenderableMarkup ->
+                                "Built **${canvasPayload.title}** from scratch (${canvasPayload.kind.label}). ${canvasPayload.sourceSummary}"
+                            canvasPayload != null ->
+                                "Drafted **${canvasPayload.title}** (${canvasPayload.kind.label}), but a syntax issue remained: ${canvasPayload.defectMessage}. Tap **Code** to inspect."
+                            canvasIntent.isCanvasRequest ->
+                                "The local model did not emit valid HTML5/Canvas markup for this prompt. Try re-running or switching to a larger model in the catalog."
+                            else ->
+                                "Swarm research complete across ${result.sources.size} sources."
+                        }
                     }
+
+                val materialized = FileArtifactEngine.extractAndMaterialize(appContext, result.finalAnswer, userPrompt = objective, isTaskMode = true)
+
+                finishAndPersist(
+                    threadId = threadId,
+                    entryId = entryId,
+                    question = rawQuestion,
+                    answer = cleanChatAnswer,
+                    sources = result.sources,
+                    artifacts = materialized.artifacts,
+                    heroPhoto = result.heroPhoto,
+                    status = if (result.tokensPerSec > 0.1) "Swarm · ${String.format("%.1f", result.tokensPerSec)} tok/s" else "Swarm complete",
+                    tps = result.tokensPerSec,
+                    clearInteractiveGenerating = !isVoice,
+                    canvasPayload = canvasPayload
+                )
+
+                if (isVoice && voiceState.value.isVoiceCallActive) {
+                    if (canvasPayload != null || result.sources.isNotEmpty() || result.photos.isNotEmpty()) {
+                        _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
+                    }
+                    if (interactiveGenJob?.isActive != true) {
+                        val briefSummary = VoiceResponseSanitizer.sanitizeForSpeech(cleanChatAnswer)
+                            .take(260)
+                            .trim()
+                        val spokenDone = if (canvasPayload != null && canvasPayload.hasRenderableMarkup) {
+                            "Your ${canvasPayload.title} preview is ready on screen. $briefSummary".trim()
+                        } else if (briefSummary.isNotBlank()) {
+                            briefSummary
+                        } else {
+                            "Your swarm task finished. I've dropped the full summary and sources into your chat."
+                        }
                     voiceEngine.beginSpokenTurn(
                         onFinished = {
                             if (voiceState.value.isVoiceCallActive && !voiceState.value.isMuted) {
@@ -2451,9 +2498,24 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             }
                         }
                     )
-                    voiceEngine.enqueueSentence(spokenDone, isParagraphBreakAfter = false)
-                    voiceEngine.markSpokenTurnComplete()
+                        voiceEngine.enqueueSentence(spokenDone, isParagraphBreakAfter = false)
+                        voiceEngine.markSpokenTurnComplete()
+                    }
                 }
+            } catch (t: Throwable) {
+                finishAndPersist(
+                    threadId = threadId,
+                    entryId = entryId,
+                    question = rawQuestion,
+                    answer = "Swarm task stopped due to an error: ${t.message ?: t.javaClass.simpleName}.",
+                    sources = emptyList(),
+                    artifacts = emptyList(),
+                    heroPhoto = null,
+                    status = "Swarm error",
+                    tps = 0.0,
+                    clearInteractiveGenerating = !isVoice,
+                    canvasPayload = null
+                )
             }
         }
     }

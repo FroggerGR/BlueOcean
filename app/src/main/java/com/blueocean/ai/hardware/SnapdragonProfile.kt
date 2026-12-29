@@ -109,7 +109,6 @@ object SnapdragonProfileDetector {
         val gen = classifySoc(socModel)
         val totalRamGb = totalRamBytes / (1024.0 * 1024.0 * 1024.0)
         val is16Gb = totalRamGb >= 14.2
-        // Interactive KV cap keeps LPDDR5X decode bandwidth fast (21-25+ tok/s on SD 8 Gen 3)
         val interactiveCtx = when {
             is16Gb -> 8192
             else -> 4096
@@ -121,7 +120,7 @@ object SnapdragonProfileDetector {
         }
         val recommendedPrimary = when {
             is16Gb && gen != SnapdragonGen.SD_8_GEN_3 -> ModelCatalog.FLAGSHIP_9B_MODEL_ID
-            totalRamGb >= 10.5 -> ModelCatalog.FAST_2B_VOICE_MODEL_ID
+            totalRamGb >= 10.5 -> ModelCatalog.BUNDLED_MODEL_ID
             else -> ModelCatalog.BUNDLED_MODEL_ID
         }
         return DeviceHardwareProfile(

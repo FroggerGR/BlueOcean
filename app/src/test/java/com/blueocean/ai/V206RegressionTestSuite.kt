@@ -27,7 +27,7 @@ class V206RegressionTestSuite {
 
         val gb12 = 12L * 1024L * 1024L * 1024L
         val profile = SnapdragonProfileDetector.buildProfile("SM8650", gb12)
-        assertEquals(ModelCatalog.FAST_2B_VOICE_MODEL_ID, profile.recommendedPrimaryModelId)
+        assertEquals(ModelCatalog.BUNDLED_MODEL_ID, profile.recommendedPrimaryModelId)
     }
 
     @Test

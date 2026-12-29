@@ -1,6 +1,7 @@
 package com.blueocean.ai.agent
 
 import com.blueocean.ai.data.AgentTaskStatus
+import com.blueocean.ai.engine.CanvasPreviewEngine
 import com.blueocean.ai.search.WebPhoto
 import com.blueocean.ai.search.WebSource
 import kotlinx.coroutines.Dispatchers
@@ -8,11 +9,60 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 
+data class SwarmModelProfile(
+    val builderMaxTokens: Int,
+    val repairMaxTokens: Int,
+    val synthesisMaxTokens: Int,
+    val builderTemperature: Float,
+    val repairTemperature: Float,
+    val synthesisTemperature: Float,
+    val topP: Float,
+    val topK: Int
+) {
+    companion object {
+        fun forModelId(modelId: String): SwarmModelProfile {
+            val id = modelId.lowercase()
+            return when {
+                id.contains("lfm") -> SwarmModelProfile(
+                    builderMaxTokens = 2048,
+                    repairMaxTokens = 1536,
+                    synthesisMaxTokens = 512,
+                    builderTemperature = 0.22f,
+                    repairTemperature = 0.18f,
+                    synthesisTemperature = 0.50f,
+                    topP = 0.82f,
+                    topK = 20
+                )
+                id.contains("0.8b") -> SwarmModelProfile(
+                    builderMaxTokens = 1400,
+                    repairMaxTokens = 1024,
+                    synthesisMaxTokens = 384,
+                    builderTemperature = 0.25f,
+                    repairTemperature = 0.18f,
+                    synthesisTemperature = 0.55f,
+                    topP = 0.84f,
+                    topK = 24
+                )
+                else -> SwarmModelProfile(
+                    builderMaxTokens = 2048,
+                    repairMaxTokens = 1536,
+                    synthesisMaxTokens = 560,
+                    builderTemperature = 0.28f,
+                    repairTemperature = 0.20f,
+                    synthesisTemperature = 0.60f,
+                    topP = 0.86f,
+                    topK = 28
+                )
+            }
+        }
+    }
+}
+
 /**
  * Executes a decomposed SwarmWorkerSpec list:
- * - Phase 1 (IO_PARALLEL): Web Research + Fact/Timeline Extraction run truly concurrently via async/awaitAll.
- * - Phase 2 (LLM_SERIALIZED): Canvas Builder (if requested) and Synthesis run strictly sequentially
- *   through the injected serialized LLM runner (backed by BlueOceanCoreRuntime.withSerializedLlmTurn).
+ * - Phase 1 (IO_PARALLEL): Web Research + Fact/Timeline Extraction run concurrently via async/awaitAll.
+ * - Phase 2 (LLM_SERIALIZED): Canvas Builder (with 1-pass LLM self-repair on detected code defects)
+ *   and Synthesis run strictly sequentially through the injected serialized LLM runner.
  */
 class SwarmExecutor(
     private val searchFn: suspend (query: String) -> Pair<List<WebSource>, List<WebPhoto>>,
@@ -21,7 +71,14 @@ class SwarmExecutor(
         sourcesBlock: String,
         extractedFactsBlock: String,
         priorBuildOutput: String
-    ) -> Pair<String, Double>
+    ) -> Pair<String, Double>,
+    private val repairFn: (suspend (
+        worker: SwarmWorkerSpec,
+        brokenDraft: String,
+        defect: String,
+        sourcesBlock: String,
+        extractedFactsBlock: String
+    ) -> Pair<String, Double>)? = null
 ) {
     suspend fun execute(
         workers: List<SwarmWorkerSpec>,
@@ -99,12 +156,12 @@ class SwarmExecutor(
                 researchWorker.id,
                 AgentTaskStatus.VERIFIED,
                 1.0f,
-                if (searchFailed) "Offline fallback (0 sources)" else "${allSources.size} sources found",
+                if (searchFailed) "No live sources found" else "${allSources.size} sources found",
                 notifyDone = true
             )
 
             if (extractorWorker != null) {
-                extractedFactsBlock = extractFactsAndTimeline(allSources)
+                extractedFactsBlock = extractFactsAndTimeline(allSources, maxFacts = 8)
                 val factCount = extractedFactsBlock.lines().count { it.startsWith("- ") }
                 updateWorker(
                     extractorWorker.id,
@@ -117,7 +174,7 @@ class SwarmExecutor(
         }
 
         val sourcesBlock = allSources.joinToString("\n\n") { s ->
-            "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(700)}"
+            "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(750)}"
         }
 
         // Phase 2: Serialized local LLM workers
@@ -126,15 +183,41 @@ class SwarmExecutor(
         var lastTps = 0.0
 
         if (builderWorker != null) {
-            updateWorker(builderWorker.id, AgentTaskStatus.RUNNING, 0.35f, "Building interactive canvas…")
+            updateWorker(builderWorker.id, AgentTaskStatus.RUNNING, 0.35f, "Coding interactive canvas from scratch…")
             val (built, tps) = generateFn(builderWorker, sourcesBlock, extractedFactsBlock, "")
             buildOutput = built
             if (tps > 0.1) lastTps = tps
+
+            val initialDefect = CanvasPreviewEngine.detectCodeDefects(buildOutput)
+            var finalDefect = initialDefect
+            if (initialDefect != null && repairFn != null) {
+                updateWorker(builderWorker.id, AgentTaskStatus.RUNNING, 0.72f, "Self-repairing code defect…")
+                val (repaired, repairTps) = repairFn.invoke(
+                    builderWorker,
+                    buildOutput,
+                    initialDefect,
+                    sourcesBlock,
+                    extractedFactsBlock
+                )
+                if (repairTps > 0.1) lastTps = repairTps
+                if (repaired.isNotBlank()) {
+                    val repairedDefect = CanvasPreviewEngine.detectCodeDefects(repaired)
+                    if (repairedDefect == null || buildOutput.isBlank()) {
+                        buildOutput = repaired
+                        finalDefect = repairedDefect
+                    }
+                }
+            }
+
             updateWorker(
                 builderWorker.id,
                 AgentTaskStatus.VERIFIED,
                 1.0f,
-                if (built.isNotBlank()) "Preview built" else "Fallback synthesizer ready",
+                when {
+                    finalDefect == null && initialDefect != null -> "Repaired & verified"
+                    finalDefect == null -> "Interactive canvas ready"
+                    else -> "Code draft ready (check diagnostics)"
+                },
                 notifyDone = true
             )
         }
@@ -172,37 +255,73 @@ class SwarmExecutor(
     }
 
     private fun buildSubQueries(objective: String): List<String> {
-        val base = objective
-            .replace(Regex("^/swarm\\s+", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(90)
-        if (base.isBlank()) return emptyList()
-        val keywords = com.blueocean.ai.search.WebSearchEngine.extractSearchKeywords(base).ifBlank { base }
-        return listOf(keywords, "$keywords timeline locations origin").distinct()
+        val subject = NeonAgentOrchestrator.cleanResearchSubject(objective).ifBlank {
+            objective
+                .replace(Regex("^/swarm\\s+", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }.take(95)
+        if (subject.isBlank()) return emptyList()
+        val keywords = com.blueocean.ai.search.WebSearchEngine.extractSearchKeywords(subject).ifBlank { subject }
+        val secondarySuffix = when {
+            Regex("\\b(flight|plane|bomber|strike|route|map|ship|launch|attack|mission)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(subject) -> "timeline origin location details"
+            Regex("\\b(price|market|stock|rate|gdp|population|stats|data|chart)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(subject) -> "latest figures statistics breakdown"
+            else -> "key facts timeline details"
+        }
+        return listOf(keywords, "$keywords $secondarySuffix").distinct()
     }
 
     companion object {
         private val dateOrYearRegex = Regex(
-            "\\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\.?\\s+\\d{1,2},?\\s+20\\d{2}|20\\d{2}-\\d{2}-\\d{2}|\\b(19|20)\\d{2}\\b|\\d{1,2}:\\d{2}\\s*(?:AM|PM|UTC|EST|CST|EDT|CDT)?)\\b",
+            "\\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\.?\\s+\\d{1,2},?\\s+(?:18|19|20)\\d{2}|(?:18|19|20)\\d{2}-\\d{2}-\\d{2}|(?:18|19|20)\\d{2}|\\d{1,2}:\\d{2}\\s*(?:AM|PM|UTC|GMT|EST|CST|EDT|CDT)?)\\b",
             RegexOption.IGNORE_CASE
         )
+        private val metricRegex = Regex(
+            "\\b\\d+(?:[.,]\\d+)?\\s*(?:%|km|mi|miles|knots|ft|feet|meters|m|hours?|hrs?|minutes?|min|million|billion|thousand|aircraft|planes|bases?)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val properEntityRegex = Regex("\\b[A-Z][a-z]{2,}(?:\\s+[A-Z][a-zA-Z]{2,})+\\b")
 
-        fun extractFactsAndTimeline(sources: List<WebSource>, maxFacts: Int = 6): String {
+        /**
+         * Source-diverse high-signal fact extractor: prioritizes sentences containing dates/times,
+         * quantitative metrics, and named locations/entities across multiple sources (round-robin).
+         */
+        fun extractFactsAndTimeline(sources: List<WebSource>, maxFacts: Int = 8): String {
             if (sources.isEmpty()) return ""
-            val bullets = linkedSetOf<String>()
-            for (src in sources) {
+
+            data class ScoredFact(val sourceIndex: Int, val score: Int, val text: String)
+
+            val perSource = sources.map { src ->
                 val text = src.fullText.ifBlank { src.snippet }
                 val sentences = text.split(Regex("(?<=[.!?])\\s+"))
-                for (s in sentences) {
-                    val clean = s.trim()
-                    if (clean.length in 25..240 && dateOrYearRegex.containsMatchIn(clean)) {
-                        bullets += "- [${src.index}] $clean"
-                        if (bullets.size >= maxFacts) break
+                val scored = sentences.mapNotNull { raw ->
+                    val clean = raw.replace(Regex("\\s+"), " ").trim()
+                    if (clean.length !in 25..260) return@mapNotNull null
+                    var score = 0
+                    if (dateOrYearRegex.containsMatchIn(clean)) score += 3
+                    if (metricRegex.containsMatchIn(clean)) score += 2
+                    if (properEntityRegex.containsMatchIn(clean)) score += 1
+                    if (score > 0) ScoredFact(src.index, score, clean) else null
+                }.sortedByDescending { it.score }
+                scored.toMutableList()
+            }
+
+            val bullets = linkedSetOf<String>()
+            var madeProgress = true
+            while (bullets.size < maxFacts && madeProgress) {
+                madeProgress = false
+                for (bucket in perSource) {
+                    if (bullets.size >= maxFacts) break
+                    if (bucket.isNotEmpty()) {
+                        val next = bucket.removeAt(0)
+                        bullets += "- [${next.sourceIndex}] ${next.text}"
+                        madeProgress = true
                     }
                 }
-                if (bullets.size >= maxFacts) break
             }
+
             if (bullets.isEmpty()) {
                 sources.take(maxFacts).forEach { src ->
                     val snip = src.snippet.ifBlank { src.title }.trim().take(200)

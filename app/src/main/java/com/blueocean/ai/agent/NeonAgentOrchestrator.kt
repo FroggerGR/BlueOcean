@@ -340,10 +340,29 @@ object NeonAgentOrchestrator {
         buildVerbRegex.containsMatchIn(objective) ||
             com.blueocean.ai.engine.CanvasPreviewEngine.detectCanvasIntent(objective).isCanvasRequest
 
+    fun cleanResearchSubject(objective: String): String {
+        var cleaned = objective.trim()
+            .replace(Regex("^/swarm\\s+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^(?:please\\s+)?(?:deploy\\s+(?:an?\\s+)?(?:agent\\s+)?swarm\\s+to\\s+|use\\s+agents?\\s+to\\s+|swarm\\s+this\\s+and\\s+)?", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\b(?:please\\s+)?(?:build|create|make|generate|design|render|draw|animate|visualize|visualise|code|write)\\s+(?:me\\s+)?(?:a|an|the)?\\s*(?:2d\\s+)?(?:interactive\\s+)?(?:animation|canvas|visualization|visualisation|diagram|illustration|web\\s*app|mini[- ]?app|dashboard|chart|graph|map|simulator|simulation|game|preview)\\s*(?:showing|of|depicting|illustrating|for|about)?\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\b(?:and\\s+)?overlay\\s+(?:them|it|this|that)?\\s*(?:onto|on)\\s+(?:a|an|the)?\\s*(?:interactive\\s+)?map\\b[^.!?]*", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\btheme\\s+it\\b[^.!?]*", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\b(?:and\\s+)?(?:allow|include|with|add)\\s+(?:a|an)?\\s*(?:slidable|interactive|scrubbable)?\\s*(?:time\\s*scale|timeline|slider|playback|controls?)\\b[^.!?]*", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\bdo\\s+research\\s+(?:as\\s+to|on|about|into)?\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("[.!?]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.length < 6) {
+            cleaned = objective.replace(Regex("^/swarm\\s+", RegexOption.IGNORE_CASE), "").replace(Regex("\\s+"), " ").trim()
+        }
+        return cleaned.take(120)
+    }
+
     fun decomposeSwarmWorkers(objective: String): List<SwarmWorkerSpec> {
         val workers = mutableListOf<SwarmWorkerSpec>()
         val includeResearch = needsResearchWorker(objective)
         val includeBuilder = needsBuilderWorker(objective)
+        val researchSubject = cleanResearchSubject(objective)
 
         if (includeResearch) {
             workers += SwarmWorkerSpec(
@@ -351,14 +370,14 @@ object NeonAgentOrchestrator {
                 role = SwarmWorkerRole.WEB_RESEARCH,
                 title = "Web Research",
                 lane = WorkerExecutionLane.IO_PARALLEL,
-                queryOrObjective = objective
+                queryOrObjective = researchSubject
             )
             workers += SwarmWorkerSpec(
                 id = "worker_extractor",
                 role = SwarmWorkerRole.FACT_TIMELINE_EXTRACTOR,
                 title = "Facts & Timeline",
                 lane = WorkerExecutionLane.IO_PARALLEL,
-                queryOrObjective = objective
+                queryOrObjective = researchSubject
             )
         }
 

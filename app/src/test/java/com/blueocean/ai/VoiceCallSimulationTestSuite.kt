@@ -196,13 +196,10 @@ class VoiceCallSimulationTestSuite {
     @Test
     fun scenario6_startupAutoProvisioningCoversAllRequiredModelsPerDeviceTier() {
         val s24Ultra = SnapdragonProfileDetector.buildProfile("SM8650", 12L * 1024 * 1024 * 1024)
-        assertEquals(ModelCatalog.FAST_2B_VOICE_MODEL_ID, s24Ultra.recommendedPrimaryModelId)
+        assertEquals(ModelCatalog.BUNDLED_MODEL_ID, s24Ultra.recommendedPrimaryModelId)
         val s24Models = ModelCatalog.requiredStartupModels(s24Ultra).map { it.id }
         assertEquals(
-            listOf(
-                ModelCatalog.BUNDLED_MODEL_ID,
-                ModelCatalog.FAST_2B_VOICE_MODEL_ID
-            ),
+            listOf(ModelCatalog.BUNDLED_MODEL_ID),
             s24Models
         )
 

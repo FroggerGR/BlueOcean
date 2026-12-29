@@ -137,38 +137,98 @@ class V209SwarmVoiceCanvasTestSuite {
     }
 
     @Test
-    fun canvasPreviewEngine_detectsSanitizesAndBuildsOfflineUsCubaMapWithSlider() {
-        val benchmark = "please build a 2d animation showing US bomber planes striking cuba from lastnight. Do research as to when and where the planes came from and overlay them onto a map of the us and cuba. Theme it blue and minimal and allow a slidable time scale"
-        val intent = CanvasPreviewEngine.detectCanvasIntent(benchmark)
+    fun canvasPreviewEngine_zeroHardcodedTemplatesAndInjectsGeneralPurposeBoKit() {
+        val prompt = "please build a 2d animation showing orbital trajectories around Mars with a slidable time scale"
+        val intent = CanvasPreviewEngine.detectCanvasIntent(prompt)
         assertTrue(intent.isCanvasRequest)
-        assertEquals(CanvasKind.MAP_TIMELINE, intent.kind)
-        assertTrue(intent.needsResearch)
         assertTrue(intent.hasTimeSlider)
-        assertEquals("blue", intent.theme)
 
-        val brokenModelOut = "<script src=\"https://cdn.example.com/lib.js\"></script><script>function broken( {"
-        val groundedSources = listOf(
-            WebSource(
-                index = 1,
-                title = "Airbase Update",
-                url = "https://news.example.com/1",
-                domain = "news.example.com",
-                snippet = "Aircraft launched from Whiteman and Barksdale.",
-                provider = "test",
-                fullText = ""
-            )
+        // Verify ZERO hardcoded Cuba / airbase / pre-programmed cheat sheets exist in the runtime kit
+        val kit = CanvasPreviewEngine.BLUEOCEAN_CANVAS_KIT_JS
+        assertTrue(kit.contains("window.BO = BO"))
+        assertTrue(kit.contains("errorOverlay"))
+        assertTrue(kit.contains("drawOutline"))
+        assertFalse(kit.contains("cuba", ignoreCase = true))
+        assertFalse(kit.contains("WHITEMAN", ignoreCase = true))
+        assertFalse(kit.contains("BARKSDALE", ignoreCase = true))
+
+        // Verify broken/empty model output NEVER returns a fake pre-programmed template
+        assertTrue(CanvasPreviewEngine.buildFromScratchCanvas("", prompt, emptyList()) == null)
+
+        val brokenHtml = "<blueocean_canvas title=\"Broken\"><canvas id=\"c\"></canvas><script>function loop( { const a = 1;</script></blueocean_canvas>"
+        val defect = CanvasPreviewEngine.detectCodeDefects(brokenHtml)
+        assertNotNull("Expected defect message for unbalanced JS", defect)
+        val brokenPayload = CanvasPreviewEngine.buildFromScratchCanvas(brokenHtml, prompt, emptyList())
+        assertNotNull(brokenPayload)
+        assertFalse(brokenPayload!!.hasRenderableMarkup)
+        assertFalse(brokenPayload.usedFallback)
+        assertNotNull(brokenPayload.defectMessage)
+
+        // Verify valid from-scratch HTML gets offline CSP + BO.* runtime injected and external CDNs stripped
+        val validOut = """
+            <blueocean_canvas title="Mars Orbit">
+            <script src="https://cdn.example.com/evil.js"></script>
+            <canvas id="c"></canvas>
+            <script>
+            const stage = BO.canvas('c');
+            const tl = BO.ui.timeline({ duration: 60 });
+            stage.onFrame(function(dt) { tl.step(dt); BO.draw.grid(stage.ctx, stage.width, stage.height); });
+            </script>
+            </blueocean_canvas>
+        """.trimIndent()
+        assertEquals(null, CanvasPreviewEngine.detectCodeDefects(validOut))
+        val validPayload = CanvasPreviewEngine.buildFromScratchCanvas(validOut, prompt, emptyList())
+        assertNotNull(validPayload)
+        assertTrue(validPayload!!.hasRenderableMarkup)
+        assertFalse(validPayload.usedFallback)
+        assertTrue(validPayload.html.contains("Content-Security-Policy"))
+        assertTrue(validPayload.html.contains("data-bo-kit=\"1\""))
+        assertTrue(validPayload.html.contains("window.BO = BO"))
+        assertFalse(validPayload.html.contains("https://cdn.example.com"))
+    }
+
+    @Test
+    fun swarmExecutor_triggersSelfRepairPassAndCleansResearchSubject() = runBlocking {
+        val rawObjective = "please build a 2d animation showing Jupiter's moons orbiting. Do research on their orbital periods and overlay them onto a map. Theme it blue and allow a slidable time scale"
+        val cleaned = NeonAgentOrchestrator.cleanResearchSubject(rawObjective)
+        assertTrue("Cleaned subject should retain topic: '$cleaned'", cleaned.contains("Jupiter", ignoreCase = true))
+        assertFalse("Cleaned subject should strip UI theme clause: '$cleaned'", cleaned.contains("Theme it blue", ignoreCase = true))
+        assertFalse("Cleaned subject should strip slider clause: '$cleaned'", cleaned.contains("slidable time scale", ignoreCase = true))
+
+        val workers = NeonAgentOrchestrator.decomposeSwarmWorkers(rawObjective)
+        var repairCalls = 0
+        val executor = SwarmExecutor(
+            searchFn = { _ ->
+                listOf(
+                    WebSource(
+                        index = 1,
+                        title = "Galilean Moons Data",
+                        url = "https://example.org/jupiter",
+                        domain = "example.org",
+                        snippet = "Io orbits Jupiter every 1.77 days (42.5 hours), Europa every 3.55 days.",
+                        provider = "test",
+                        fullText = "Io orbits Jupiter every 1.77 days (42.5 hours), Europa every 3.55 days, discovered in 1610."
+                    )
+                ) to emptyList()
+            },
+            generateFn = { worker, _, _, _ ->
+                if (worker.role == SwarmWorkerRole.CANVAS_BUILDER) {
+                    // Intentionally truncated / unbalanced JS on first pass
+                    "<blueocean_canvas title=\"Jupiter\"><canvas id=\"c\"></canvas><script>function run() { const x = 1;</script></blueocean_canvas>" to 28.0
+                } else {
+                    "Built an interactive orbital model of Jupiter's moons." to 30.0
+                }
+            },
+            repairFn = { _, _, defect, _, _ ->
+                repairCalls++
+                assertTrue("Expected brace defect, got: $defect", defect.contains("brace", ignoreCase = true))
+                "<blueocean_canvas title=\"Jupiter\"><canvas id=\"c\"></canvas><script>function run() { const x = 1; }</script></blueocean_canvas>" to 29.0
+            }
         )
-        val payload = CanvasPreviewEngine.buildFallbackOrBestCanvas(brokenModelOut, benchmark, groundedSources)
-        assertNotNull(payload)
-        assertTrue(payload.usedFallback)
-        assertTrue(payload.html.contains("Content-Security-Policy"))
-        assertTrue(payload.html.contains("timeSlider"))
-        assertTrue(payload.html.contains("WHITEMAN"))
-        assertTrue(payload.html.contains("BARKSDALE"))
-        assertTrue(payload.html.contains("SOURCE-GROUNDED BASES"))
-        assertFalse(payload.html.contains("https://cdn.example.com"))
 
-        val unverifiedPayload = CanvasPreviewEngine.buildFallbackOrBestCanvas("", benchmark, emptyList())
-        assertTrue(unverifiedPayload.html.contains("ILLUSTRATIVE / UNVERIFIED ROUTES"))
+        val result = executor.execute(workers = workers, onTelemetry = {})
+        assertEquals(1, repairCalls)
+        assertEquals(null, CanvasPreviewEngine.detectCodeDefects(result.builderOutput))
+        assertTrue(result.extractedFactsBlock.contains("1610"))
     }
 }

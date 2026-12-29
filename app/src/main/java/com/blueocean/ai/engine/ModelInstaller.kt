@@ -31,7 +31,7 @@ data class ModelInstallProgress(
 class ModelInstaller(private val context: Context) {
 
     companion object {
-        const val DEFAULT_MODEL_EXACT_BYTES: Long = 527_503_840L
+        const val DEFAULT_MODEL_EXACT_BYTES: Long = 1_099_627_808L
         const val MIN_VALID_GGUF_BYTES: Long = 200_000_000L
         private const val FREE_SPACE_SAFETY_MARGIN_BYTES: Long = 512L * 1024L * 1024L
     }
@@ -52,11 +52,7 @@ class ModelInstaller(private val context: Context) {
 
     private fun minValidBytes(spec: ModelSpec): Long {
         val eightyFivePct = (spec.sizeMb.toLong() * 1024L * 1024L * 85L) / 100L
-        return if (spec.id == ModelCatalog.BUNDLED_MODEL_ID) {
-            minOf(MIN_VALID_GGUF_BYTES, eightyFivePct)
-        } else {
-            maxOf(MIN_VALID_GGUF_BYTES, eightyFivePct)
-        }
+        return maxOf(MIN_VALID_GGUF_BYTES, eightyFivePct)
     }
 
     fun hasGgufMagic(file: File): Boolean {

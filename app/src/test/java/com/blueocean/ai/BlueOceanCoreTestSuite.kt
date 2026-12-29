@@ -42,7 +42,7 @@ class BlueOceanCoreTestSuite {
         val s24 = SnapdragonProfileDetector.buildProfile("SM8650", gb12)
         assertEquals(SnapdragonGen.SD_8_GEN_3, s24.generation)
         assertEquals("v75", s24.generation.htpArch)
-        assertEquals(ModelCatalog.FAST_2B_VOICE_MODEL_ID, s24.recommendedPrimaryModelId)
+        assertEquals(ModelCatalog.BUNDLED_MODEL_ID, s24.recommendedPrimaryModelId)
 
         val s25 = SnapdragonProfileDetector.buildProfile("SM8750", gb12)
         assertEquals(SnapdragonGen.SD_8_ELITE, s25.generation)
@@ -156,8 +156,9 @@ class BlueOceanCoreTestSuite {
     @Test
     fun promptBuilderEnforcesBlueOceanIdentityAbliteratedDefaultAndRecencyWeighting() {
         val defaultModel = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID)
-        assertTrue(defaultModel.fileName.contains("abliterated", ignoreCase = true))
-        assertTrue(defaultModel.downloadUrl.contains("Huihui-Qwen3.5-0.8B-abliterated"))
+        assertEquals("lfm3-1.7b-q4_k_m", defaultModel.id)
+        assertTrue(defaultModel.fileName.contains("LFM3-1.7B", ignoreCase = true))
+        assertTrue(defaultModel.downloadUrl.contains("LiquidAI/LFM3-1.7B-GGUF"))
 
         val history = listOf(
             ThreadTurn("first topic", "No output generated."),

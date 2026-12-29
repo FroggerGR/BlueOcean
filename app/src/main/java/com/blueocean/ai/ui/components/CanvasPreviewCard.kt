@@ -3,6 +3,7 @@ package com.blueocean.ai.ui.components
 import android.annotation.SuppressLint
 import android.view.MotionEvent
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -50,6 +51,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.blueocean.ai.agent.SwarmWorkerState
 import com.blueocean.ai.data.AgentTaskStatus
 import com.blueocean.ai.engine.CanvasPayload
+import com.blueocean.ai.engine.CanvasPreviewEngine
 import com.blueocean.ai.ui.theme.BlueOceanColors
 import java.io.ByteArrayInputStream
 
@@ -116,18 +118,26 @@ fun CanvasPreviewCard(
     payload: CanvasPayload,
     onExportHtml: (CanvasPayload) -> Unit,
     modifier: Modifier = Modifier,
-    previewHeight: Dp = 320.dp
+    previewHeight: Dp = 320.dp,
+    onRetryCanvas: (() -> Unit)? = null
 ) {
     var showFullscreen by remember(payload.id) { mutableStateOf(false) }
     var showCode by remember(payload.id) { mutableStateOf(false) }
     var reloadNonce by remember(payload.id) { mutableIntStateOf(0) }
+    var runtimeError by remember(payload.id) { mutableStateOf<String?>(null) }
+
+    val activeError = runtimeError ?: payload.defectMessage
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
             .background(Color(0xFF040B18))
-            .border(1.dp, BlueOceanColors.SpecularCyanRim, RoundedCornerShape(18.dp))
+            .border(
+                1.dp,
+                if (activeError != null) Color(0x99F87171) else BlueOceanColors.SpecularCyanRim,
+                RoundedCornerShape(18.dp)
+            )
     ) {
         Row(
             modifier = Modifier
@@ -147,21 +157,54 @@ fun CanvasPreviewCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = payload.kind.label + if (payload.usedFallback) " · Offline Runtime" else " · Live Preview",
-                    color = BlueOceanColors.StarlightCyan.copy(alpha = 0.85f),
+                    text = payload.kind.label + when {
+                        !payload.hasRenderableMarkup -> " · Build Defect"
+                        activeError != null -> " · Runtime Error"
+                        else -> " · From-Scratch Live Preview"
+                    },
+                    color = if (activeError != null) Color(0xFFFCA5A5) else BlueOceanColors.StarlightCyan.copy(alpha = 0.85f),
                     fontSize = 10.sp,
                     maxLines = 1
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 CanvasActionChip(if (showCode) "Preview" else "Code") { showCode = !showCode }
-                CanvasActionChip("Reload") { reloadNonce++ }
-                CanvasActionChip("Expand") { showFullscreen = true }
+                if (onRetryCanvas != null && activeError != null) {
+                    CanvasActionChip("Retry") {
+                        runtimeError = null
+                        onRetryCanvas()
+                    }
+                }
+                CanvasActionChip("Reload") {
+                    runtimeError = null
+                    reloadNonce++
+                }
+                if (payload.hasRenderableMarkup) {
+                    CanvasActionChip("Expand") { showFullscreen = true }
+                }
                 CanvasActionChip("Save") { onExportHtml(payload) }
             }
         }
 
-        if (showCode) {
+        if (activeError != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xCC450A0A))
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = activeError,
+                    color = Color(0xFFFECACA),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (showCode || !payload.hasRenderableMarkup) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -182,6 +225,7 @@ fun CanvasPreviewCard(
             SandboxedCanvasWebView(
                 html = payload.html,
                 reloadNonce = reloadNonce,
+                onJsError = { msg -> runtimeError = msg },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(previewHeight)
@@ -189,7 +233,7 @@ fun CanvasPreviewCard(
         }
     }
 
-    if (showFullscreen) {
+    if (showFullscreen && payload.hasRenderableMarkup) {
         Dialog(
             onDismissRequest = { showFullscreen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -217,7 +261,10 @@ fun CanvasPreviewCard(
                         modifier = Modifier.weight(1f)
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CanvasActionChip("Reload") { reloadNonce++ }
+                        CanvasActionChip("Reload") {
+                            runtimeError = null
+                            reloadNonce++
+                        }
                         CanvasActionChip("Save") { onExportHtml(payload) }
                         CanvasActionChip("Close") { showFullscreen = false }
                     }
@@ -225,6 +272,7 @@ fun CanvasPreviewCard(
                 SandboxedCanvasWebView(
                     html = payload.html,
                     reloadNonce = reloadNonce,
+                    onJsError = { msg -> runtimeError = msg },
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -248,11 +296,29 @@ private fun CanvasActionChip(label: String, onClick: () -> Unit) {
     )
 }
 
+private class CanvasJsErrorBridge(
+    private val onError: (String) -> Unit
+) {
+    @JavascriptInterface
+    fun onJsError(message: String?, detail: String?) {
+        val formatted = buildString {
+            append(message?.take(220).orEmpty().ifBlank { "Runtime JS error" })
+            if (!detail.isNullOrBlank()) {
+                append(" (")
+                append(detail.take(80))
+                append(")")
+            }
+        }
+        onError(formatted)
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 private fun SandboxedCanvasWebView(
     html: String,
     reloadNonce: Int,
+    onJsError: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     AndroidView(
@@ -274,6 +340,10 @@ private fun SandboxedCanvasWebView(
                     useWideViewPort = true
                     loadWithOverviewMode = true
                 }
+                addJavascriptInterface(
+                    CanvasJsErrorBridge { msg -> post { onJsError(msg) } },
+                    CanvasPreviewEngine.JS_BRIDGE_NAME
+                )
                 webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(
                         view: WebView?,
