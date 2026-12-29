@@ -59,8 +59,16 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            val isCiReleaseTask = System.getenv("CI") == "true" &&
+                gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
             signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
+                ?: if (isCiReleaseTask) {
+                    throw org.gradle.api.GradleException(
+                        "Persistent release keystore is required for CI release builds (ANDROID_KEYSTORE_PATH missing)."
+                    )
+                } else {
+                    signingConfigs.getByName("debug")
+                }
         }
         debug {
             isMinifyEnabled = false

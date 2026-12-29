@@ -340,9 +340,10 @@ class GitHubAutoUpdater(private val context: Context) {
             }
         }
 
-        if (!verifyApkPackageAndSignature(apkFile)) {
+        val verificationError = verifyApkPackageAndSignature(apkFile)
+        if (verificationError != null) {
             apkFile.delete()
-            publishState(AppUpdateState(UpdatePhase.ERROR, "Update APK package/signature verification failed."))
+            publishState(AppUpdateState(UpdatePhase.ERROR, verificationError))
             return@withContext
         }
 
@@ -416,23 +417,30 @@ class GitHubAutoUpdater(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun verifyApkPackageAndSignature(apkFile: File): Boolean {
+    private fun verifyApkPackageAndSignature(apkFile: File): String? {
         return runCatching {
             val pm = context.packageManager
             val flags = PackageManager.GET_SIGNING_CERTIFICATES
-            val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: return false
-            if (archiveInfo.packageName != context.packageName) return false
-            if (archiveInfo.longVersionCode <= BuildConfig.VERSION_CODE.toLong()) return false
+            val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+                ?: return "Update APK verification failed: unable to read APK metadata."
+            if (archiveInfo.packageName != context.packageName) {
+                return "Update APK verification failed: package name mismatch (${archiveInfo.packageName})."
+            }
+            if (archiveInfo.longVersionCode <= BuildConfig.VERSION_CODE.toLong()) {
+                return "Update APK verification failed: remote versionCode (${archiveInfo.longVersionCode}) is not newer than installed (${BuildConfig.VERSION_CODE})."
+            }
 
             val installedInfo = pm.getPackageInfo(context.packageName, flags)
             val archiveSigs = archiveInfo.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
             val installedSigs = installedInfo.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet()
-            if (!archiveSigs.isNullOrEmpty() && !installedSigs.isNullOrEmpty()) {
-                archiveSigs.intersect(installedSigs).isNotEmpty()
-            } else {
-                true
+            if (!archiveSigs.isNullOrEmpty() && !installedSigs.isNullOrEmpty() && archiveSigs.intersect(installedSigs).isEmpty()) {
+                return "Update APK signing key mismatch: uninstall the old build once and install this release manually."
             }
-        }.getOrDefault(false)
+            null
+        }.getOrElse { err ->
+            Log.e(TAG, "APK verification threw: ${err.message}", err)
+            "Update APK verification failed: ${err.message ?: "unexpected error"}."
+        }
     }
 
     private fun computeSha256(file: File): String {
