@@ -1,12 +1,16 @@
 package com.blueocean.ai.engine
 
+import android.content.Context
 import com.blueocean.ai.agent.NeonAgentOrchestrator
+import com.blueocean.ai.assistant.DeviceToolsEngine
 import com.blueocean.ai.assistant.ScreenAction
-import com.blueocean.ai.assistant.ScreenInteractionBridge
+import com.blueocean.ai.data.BlueOceanDb
+import com.blueocean.ai.data.MemoryManager
+import com.blueocean.ai.data.MemorySaveOutcome
 import com.blueocean.ai.search.SearchConfig
 import com.blueocean.ai.search.WebPhoto
-import com.blueocean.ai.search.WebSearchEngine
 import com.blueocean.ai.search.WebSource
+import com.blueocean.ai.search.WebSearchEngine
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -23,11 +27,13 @@ data class ToolExecutionResult(
     val sources: List<WebSource> = emptyList(),
     val photos: List<WebPhoto> = emptyList(),
     val createdFile: ParsedFileSpec? = null,
-    val proposedScreenAction: ScreenAction? = null
+    val proposedScreenAction: ScreenAction? = null,
+    val missingPermission: String? = null,
+    val memoryEvents: List<String> = emptyList()
 )
 
 /**
- * Premier model-native Tool Calling Engine compatible with Liquid LFM3-1.7B, Qwen3.5, and Llama-3.2.
+ * Premier model-native Tool Calling Engine compatible with HauhauCS Qwen3.5 and Liquid LFM3-1.7B.
  *
  * Supports parsing BOTH frontier open-weight tool-call formats:
  * 1) Hermes JSON: `<tool_call>{"name": "web_search", "arguments": {"query": "..."}}</tool_call>`
@@ -53,29 +59,44 @@ object ToolCallEngine {
 
     fun buildToolsPromptBlock(
         includeScreenTools: Boolean = false,
-        isVoiceCall: Boolean = false
+        isVoiceCall: Boolean = false,
+        enableMemoryTools: Boolean = true,
+        enableDeviceTools: Boolean = true
     ): String = buildString {
         append("# Tools\n")
-        append("Think and answer from your own knowledge by default. ONLY call a tool when you genuinely need external live facts, exact math, URL reading, or file/code verification.\n")
-        append("NEVER call `web_search` for greetings, small talk (\"what's up\", \"how are you\"), opinions, general advice, coding, math, or timeless knowledge.\n")
-        append("To call a tool, emit `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` (or `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`) and stop.\n")
+        append("Answer directly from your own knowledge by default. ONLY call a tool when you genuinely need live web data, phone info/photos/calendar/contacts, saved memories, exact math, or a requested file.\n")
+        append("NEVER call `web_search` for greetings, small talk (\"what's up\", \"how are you\"), opinions, coding, math, or timeless facts.\n")
+        append("Emit `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` (or XML `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`) and stop.\n")
         append("Available tools:\n")
-        append("- `web_search(query, type)`: Search live web (`type`: `web`, `news`, or `images`). Use ONLY for current events, breaking news, live prices/weather, or photos.\n")
-        append("- `fetch_url(url)`: Fetch and read clean text from an https:// URL.\n")
-        append("- `calculate(expression)`: Evaluate exact math expressions (e.g. `(19.5 * 42) / 3.14`).\n")
+        append("- `web_search(query, type)`: Live web lookup (`type`: `web`, `news`, `images`, or `deep` for thorough multi-source research).\n")
+        append("- `fetch_url(url)`: Read clean text from an https:// URL.\n")
+        append("- `calculate(expression)`: Evaluate exact math expressions.\n")
+        if (enableDeviceTools) {
+            append("- `device_info()`: Get the phone's exact local time, date, timezone, battery, and network status.\n")
+            append("- `search_photos(query)`: Search the user's phone gallery by date, album, or filename.\n")
+            append("- `inspect_photo(uri, query)`: Inspect a phone photo on-device (EXIF date/camera/GPS, OCR text, and detected objects).\n")
+            append("- `calendar_events(days, query)`: Read upcoming events from the user's phone calendar.\n")
+            append("- `contacts_lookup(query)`: Look up a contact's phone number or email on the phone.\n")
+            append("- `device_action(action, target, hour, minute, seconds, label)`: Run a phone action (`set_alarm`, `set_timer`, `open_app`).\n")
+        }
+        if (enableMemoryTools) {
+            append("- `save_memory(content, category)`: Save a durable fact/preference about the user (`category`: `profile`, `preferences`, `instructions`, `projects`, `people`, `facts`). Also accepts `items` JSON array for multiple facts.\n")
+            append("- `update_memory(id, content, category)`: Update an existing memory by its numeric id.\n")
+            append("- `delete_memory(id)`: Delete a memory by id when asked to forget it.\n")
+            append("- `list_memories(query)`: Search or list saved memories about the user.\n")
+        }
         if (!isVoiceCall) {
-            append("- `create_file(filename, content)`: Create a downloadable code, HTML, JSON, CSV, Python, or document file (only when a downloadable file is requested).\n")
-            append("- `validate_code(language, code)`: Check HTML/JS/CSS/JSON/Python/Kotlin syntax and runtime defects before finalizing.\n")
+            append("- `create_file(filename, content)`: Create a downloadable code, HTML, JSON, CSV, or document file (only when requested).\n")
+            append("- `validate_code(language, code)`: Check HTML/JS/CSS/JSON/Python/Kotlin syntax before finalizing.\n")
         }
         if (includeScreenTools) {
-            append("- `screen_action(action, target, text)`: Interact with the user's phone screen (`action`: `tap`, `long_press`, `type`, `scroll_down`, `scroll_up`, `swipe_left`, `swipe_right`, `back`, `home`, `open_app`, `copy`).\n")
+            append("- `screen_action(action, target, text)`: Interact with the current screen (`tap`, `long_press`, `type`, `scroll_down`, `scroll_up`, `swipe_left`, `swipe_right`, `back`, `home`, `open_app`, `copy`).\n")
         }
         append("Wait for `<tool_response>` before answering.")
     }
 
     fun parseToolCalls(rawModelOutput: String, maxCalls: Int = 3): List<ParsedToolCall> {
         if (rawModelOutput.isBlank()) return emptyList()
-        // Strip <think>...</think> so we only execute tool calls the model actually emitted as actions
         val withoutClosedThink = rawModelOutput.replace(
             Regex("<(?:think|thought|reasoning)>[\\s\\S]*?</(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE),
             ""
@@ -148,7 +169,7 @@ object ToolCallEngine {
         val body = results.joinToString("\n") { res ->
             val payload = JSONObject().apply {
                 put("name", res.toolName)
-                put("result", res.resultSummary.take(2600))
+                put("result", res.resultSummary.take(3600))
             }
             "<tool_response>\n$payload\n</tool_response>"
         }
@@ -167,31 +188,47 @@ object ToolCallEngine {
     suspend fun executeToolCall(
         call: ParsedToolCall,
         searchEngine: WebSearchEngine,
-        searchConfig: SearchConfig
+        searchConfig: SearchConfig,
+        context: Context? = null,
+        db: BlueOceanDb? = null,
+        activeThreadId: Long? = null
     ): ToolExecutionResult {
         val normalizedName = call.name.lowercase(Locale.US).trim()
         return when (normalizedName) {
-            "web_search", "search_web", "search" -> {
+            "web_search", "search_web", "search", "deep_research" -> {
                 val q = call.arguments["query"].orEmpty().ifBlank { call.arguments["q"].orEmpty() }.trim()
                 val type = call.arguments["type"].orEmpty().lowercase(Locale.US)
                 if (q.isBlank()) {
                     ToolExecutionResult(call.name, "Error: query parameter is required.")
                 } else {
-                    val outcome = searchEngine.searchAndFetch(
-                        query = q,
-                        config = searchConfig,
-                        prePlanned = true,
-                        isTimeSensitiveOverride = type == "news" || WebSearchEngine.isTimeSensitiveQuery(q),
-                        isPhotoOverride = type == "images" || type == "image" || WebSearchEngine.isPhotoQuery(q)
-                    )
+                    val isDeep = normalizedName == "deep_research" || type == "deep"
+                    val outcome = if (isDeep) {
+                        val expandedQueries = listOf(
+                            q,
+                            "$q timeline facts details",
+                            "$q primary sources report analysis",
+                            "$q latest updates 2025 2026"
+                        )
+                        searchEngine.deepResearch(expandedQueries, searchConfig.copy(maxResults = 12), maxTotalSources = 12)
+                    } else {
+                        searchEngine.searchAndFetch(
+                            query = q,
+                            config = searchConfig,
+                            prePlanned = true,
+                            isTimeSensitiveOverride = type == "news" || WebSearchEngine.isTimeSensitiveQuery(q),
+                            isPhotoOverride = type == "images" || type == "image" || WebSearchEngine.isPhotoQuery(q)
+                        )
+                    }
+                    val maxShow = if (isDeep) 10 else 5
+                    val snippetCap = if (isDeep) 380 else 460
                     val summary = if (outcome.sources.isEmpty() && outcome.photos.isEmpty()) {
                         "No live web results found for \"$q\" (${outcome.failureReason ?: "offline or blocked"})."
                     } else {
                         buildString {
                             if (outcome.sources.isNotEmpty()) {
-                                outcome.sources.take(5).forEach { s ->
+                                outcome.sources.take(maxShow).forEach { s ->
                                     append("[${s.index}] ${s.title} (${s.domain})\n")
-                                    append(s.fullText.ifBlank { s.snippet }.take(420)).append("\n\n")
+                                    append(s.fullText.ifBlank { s.snippet }.take(snippetCap)).append("\n\n")
                                 }
                             }
                             if (outcome.photos.isNotEmpty()) {
@@ -228,7 +265,7 @@ object ToolCallEngine {
                         )
                         ToolExecutionResult(
                             toolName = call.name,
-                            resultSummary = "Title: ${page.first}\n\n${page.second.take(2200)}",
+                            resultSummary = "Title: ${page.first}\n\n${page.second.take(2600)}",
                             sources = listOf(src)
                         )
                     }
@@ -245,6 +282,183 @@ object ToolCallEngine {
                     onFailure = { "Calculation error: ${it.message}" }
                 )
                 ToolExecutionResult(call.name, msg)
+            }
+
+            // ---- Apple-Intelligence-Style On-Device Phone Tools ----
+            "device_info", "get_time", "current_time", "phone_status" -> {
+                if (context == null) {
+                    ToolExecutionResult(call.name, "Device context unavailable.")
+                } else {
+                    val res = DeviceToolsEngine.getDeviceInfo(context)
+                    ToolExecutionResult(call.name, res.summary)
+                }
+            }
+
+            "search_photos", "find_photos", "list_photos" -> {
+                if (context == null) {
+                    ToolExecutionResult(call.name, "Device context unavailable.")
+                } else {
+                    val q = call.arguments["query"].orEmpty().ifBlank { call.arguments["q"].orEmpty() }
+                    val limit = call.arguments["limit"]?.toIntOrNull()?.coerceIn(1, 12) ?: 6
+                    val res = DeviceToolsEngine.searchPhotos(context, q, limit)
+                    ToolExecutionResult(call.name, res.summary, missingPermission = res.missingPermission)
+                }
+            }
+
+            "inspect_photo", "read_photo", "analyze_photo" -> {
+                if (context == null) {
+                    ToolExecutionResult(call.name, "Device context unavailable.")
+                } else {
+                    val uri = call.arguments["uri"].orEmpty()
+                    val q = call.arguments["query"].orEmpty()
+                    val res = DeviceToolsEngine.inspectPhoto(context, uri, q)
+                    ToolExecutionResult(call.name, res.summary, missingPermission = res.missingPermission)
+                }
+            }
+
+            "calendar_events", "get_calendar", "read_calendar" -> {
+                if (context == null) {
+                    ToolExecutionResult(call.name, "Device context unavailable.")
+                } else {
+                    val days = call.arguments["days"]?.toIntOrNull() ?: 7
+                    val q = call.arguments["query"].orEmpty()
+                    val res = DeviceToolsEngine.readCalendarEvents(context, days, q)
+                    ToolExecutionResult(call.name, res.summary, missingPermission = res.missingPermission)
+                }
+            }
+
+            "contacts_lookup", "find_contact", "search_contacts" -> {
+                if (context == null) {
+                    ToolExecutionResult(call.name, "Device context unavailable.")
+                } else {
+                    val q = call.arguments["query"].orEmpty().ifBlank { call.arguments["name"].orEmpty() }
+                    val res = DeviceToolsEngine.lookupContacts(context, q)
+                    ToolExecutionResult(call.name, res.summary, missingPermission = res.missingPermission)
+                }
+            }
+
+            "device_action", "set_alarm", "set_timer", "open_app" -> {
+                if (context == null) {
+                    ToolExecutionResult(call.name, "Device context unavailable.")
+                } else {
+                    val act = if (normalizedName == "device_action") call.arguments["action"].orEmpty() else normalizedName
+                    val res = DeviceToolsEngine.performDeviceAction(
+                        context = context,
+                        action = act,
+                        target = call.arguments["target"].orEmpty().ifBlank { call.arguments["app"].orEmpty() },
+                        hour = call.arguments["hour"]?.toIntOrNull(),
+                        minute = call.arguments["minute"]?.toIntOrNull(),
+                        seconds = call.arguments["seconds"]?.toIntOrNull(),
+                        label = call.arguments["label"].orEmpty().ifBlank { call.arguments["message"].orEmpty() }
+                    )
+                    ToolExecutionResult(call.name, res.summary, missingPermission = res.missingPermission)
+                }
+            }
+
+            // ---- Persistent User Memory Tools ----
+            "save_memory", "remember", "add_memory" -> {
+                if (db == null) {
+                    ToolExecutionResult(call.name, "Memory storage unavailable.")
+                } else {
+                    val itemsRaw = call.arguments["items"].orEmpty().trim()
+                    val toSave = mutableListOf<Pair<String, String?>>()
+                    if (itemsRaw.startsWith("[")) {
+                        runCatching {
+                            val arr = JSONArray(itemsRaw)
+                            for (i in 0 until arr.length().coerceAtMost(20)) {
+                                when (val el = arr.get(i)) {
+                                    is JSONObject -> {
+                                        val c = el.optString("content").trim()
+                                        val cat = el.optString("category").takeIf { it.isNotBlank() }
+                                        if (c.isNotBlank()) toSave += c to cat
+                                    }
+                                    is String -> if (el.isNotBlank()) toSave += el.trim() to null
+                                }
+                            }
+                        }
+                    }
+                    if (toSave.isEmpty()) {
+                        val single = call.arguments["content"].orEmpty()
+                            .ifBlank { call.arguments["memory"].orEmpty() }
+                            .ifBlank { call.arguments["fact"].orEmpty() }
+                            .trim()
+                        val cat = call.arguments["category"]?.takeIf { it.isNotBlank() }
+                        if (single.isNotBlank()) toSave += single to cat
+                    }
+                    if (toSave.isEmpty()) {
+                        ToolExecutionResult(call.name, "Error: content or items parameter is required.")
+                    } else {
+                        val saved = mutableListOf<String>()
+                        val events = mutableListOf<String>()
+                        var skipped = 0
+                        for ((content, cat) in toSave) {
+                            when (val out = db.saveMemory(content, cat, isPinned = cat == "instructions" || cat == "profile", source = "chat", sourceChatId = activeThreadId)) {
+                                is MemorySaveOutcome.Saved -> {
+                                    saved += "[${out.memory.id}] (${out.memory.category}) ${out.memory.content}"
+                                    events += "Saved: ${out.memory.content}"
+                                }
+                                is MemorySaveOutcome.AlreadyExists -> skipped++
+                                is MemorySaveOutcome.SimilarExists -> {
+                                    saved += "Similar already exists [${out.existing.id}]: ${out.existing.content}"
+                                }
+                                is MemorySaveOutcome.Rejected -> skipped++
+                            }
+                        }
+                        val msg = buildString {
+                            if (events.isNotEmpty()) append("Saved ${events.size} memory item(s): ${saved.joinToString("; ")}")
+                            else append("No new memories saved.")
+                            if (skipped > 0) append(" ($skipped duplicate/skipped)")
+                        }
+                        ToolExecutionResult(call.name, msg, memoryEvents = events)
+                    }
+                }
+            }
+
+            "update_memory" -> {
+                if (db == null) {
+                    ToolExecutionResult(call.name, "Memory storage unavailable.")
+                } else {
+                    val id = call.arguments["id"]?.toLongOrNull()
+                    val content = call.arguments["content"].orEmpty().trim()
+                    val cat = call.arguments["category"]?.takeIf { it.isNotBlank() }
+                    if (id == null || content.isBlank()) {
+                        ToolExecutionResult(call.name, "Error: numeric id and content are required.")
+                    } else if (db.updateMemory(id, newContent = content, newCategory = cat)) {
+                        ToolExecutionResult(call.name, "Updated memory [$id]: $content", memoryEvents = listOf("Updated: $content"))
+                    } else {
+                        ToolExecutionResult(call.name, "Memory [$id] not found.")
+                    }
+                }
+            }
+
+            "delete_memory", "forget_memory" -> {
+                if (db == null) {
+                    ToolExecutionResult(call.name, "Memory storage unavailable.")
+                } else {
+                    val id = call.arguments["id"]?.toLongOrNull()
+                    if (id == null) {
+                        ToolExecutionResult(call.name, "Error: numeric id is required.")
+                    } else if (db.deleteMemory(id)) {
+                        ToolExecutionResult(call.name, "Deleted memory [$id].", memoryEvents = listOf("Removed memory #$id"))
+                    } else {
+                        ToolExecutionResult(call.name, "Memory [$id] not found.")
+                    }
+                }
+            }
+
+            "list_memories", "search_memories" -> {
+                if (db == null) {
+                    ToolExecutionResult(call.name, "Memory storage unavailable.")
+                } else {
+                    val q = call.arguments["query"].orEmpty().trim()
+                    val list = if (q.isBlank()) db.listMemories(limit = 30) else db.searchMemories(q, limit = 20)
+                    val summary = if (list.isEmpty()) {
+                        "No saved memories found${if (q.isNotBlank()) " matching \"$q\"" else ""}."
+                    } else {
+                        list.joinToString("\n") { m -> "[${m.id}] (${m.category}) ${m.content}" }
+                    }
+                    ToolExecutionResult(call.name, summary)
+                }
             }
 
             "create_file", "write_file" -> {
@@ -356,19 +570,17 @@ object ToolCallEngine {
             if (inSingle || inDouble) continue
             when (ch) {
                 '(' -> parens++
-                ')' -> parens--
+                ')' -> if (--parens < 0) return "Unmatched closing ')'"
                 '{' -> braces++
-                '}' -> braces--
+                '}' -> if (--braces < 0) return "Unmatched closing '}'"
                 '[' -> brackets++
-                ']' -> brackets--
+                ']' -> if (--brackets < 0) return "Unmatched closing ']'"
             }
-            if (parens < 0 || braces < 0 || brackets < 0) return "Unexpected closing delimiter '$ch'."
         }
         return when {
-            inSingle || inDouble -> "Unclosed string literal."
-            parens != 0 -> "Unbalanced parentheses (delta=$parens)."
-            braces != 0 -> "Unbalanced curly braces (delta=$braces)."
-            brackets != 0 -> "Unbalanced square brackets (delta=$brackets)."
+            parens != 0 -> "Unclosed '(' ($parens remaining)"
+            braces != 0 -> "Unclosed '{' ($braces remaining)"
+            brackets != 0 -> "Unclosed '[' ($brackets remaining)"
             else -> null
         }
     }

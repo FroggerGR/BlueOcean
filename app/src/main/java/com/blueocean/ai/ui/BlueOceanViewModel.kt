@@ -21,7 +21,12 @@ import com.blueocean.ai.data.AgentTaskRecord
 import com.blueocean.ai.data.AgentTaskStatus
 import com.blueocean.ai.data.BlueOceanDb
 import com.blueocean.ai.data.HybridRagEngine
+import com.blueocean.ai.data.MemoryManager
+import com.blueocean.ai.data.MemorySaveOutcome
+import com.blueocean.ai.data.ParsedImportMemory
+import com.blueocean.ai.data.UserMemory
 import com.blueocean.ai.data.ThreadSummary
+import com.blueocean.ai.engine.ChatTemplate
 import com.blueocean.ai.engine.BlueOceanCoreRuntime
 import com.blueocean.ai.engine.FileArtifactEngine
 import com.blueocean.ai.engine.GeneratedArtifact
@@ -154,7 +159,15 @@ data class BlueOceanUiState(
     val selectedVoicePresetId: String = FemaleVoicePresets.DEFAULT_PRESET_ID,
     val githubUpdateRepo: String = "",
     val githubUpdateToken: String = "",
-    val activeSwarmWorkers: List<SwarmWorkerState> = emptyList()
+    val activeSwarmWorkers: List<SwarmWorkerState> = emptyList(),
+    val memories: List<UserMemory> = emptyList(),
+    val isMemoryEnabled: Boolean = true,
+    val customPersona: String = "",
+    val maxContextOverride: Int = 0,
+    val activeContextTokens: Int = 4096,
+    val pendingPermissionRequest: String? = null,
+    val showImportMemoriesSheet: Boolean = false,
+    val prefillImportText: String = ""
 )
 
 private data class PassResult(
@@ -206,20 +219,46 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     @Volatile
     private var activeVoiceEntryId: Long? = null
 
+    private val corePrefs = appContext.getSharedPreferences("blueocean_core_prefs", Context.MODE_PRIVATE)
+
     init {
         val prefs = appContext.getSharedPreferences(FemaleVoicePresets.PREFS_NAME, Context.MODE_PRIVATE)
         val savedPreset = FemaleVoicePresets.byId(prefs.getString(FemaleVoicePresets.KEY_PRESET_ID, FemaleVoicePresets.DEFAULT_PRESET_ID))
         voiceEngine.setVoicePreset(savedPreset)
+
+        val savedThinking = ThinkingLevel.fromName(corePrefs.getString("thinking_level", null))
+        val savedMaxCtx = corePrefs.getInt("max_context_override", 0)
+        val savedPersona = corePrefs.getString("custom_persona", "").orEmpty()
+        val savedMemEnabled = corePrefs.getBoolean("memory_enabled", true)
+        val rawSavedModel = corePrefs.getString("active_model_id", null)
+        val migratedModelId = if (rawSavedModel != null && ModelCatalog.isKnownModelId(rawSavedModel)) {
+            rawSavedModel
+        } else {
+            corePrefs.edit().putString("active_model_id", ModelCatalog.BUNDLED_MODEL_ID).apply()
+            ModelCatalog.BUNDLED_MODEL_ID
+        }
+        val migratedSpec = ModelCatalog.byId(migratedModelId)
+        val initialTargetCtx = computeTargetContextTokens(savedThinking, savedMaxCtx)
+
         _uiState.update {
             it.copy(
                 selectedVoicePresetId = savedPreset.id,
                 githubUpdateRepo = autoUpdater.getConfiguredRepo(),
-                githubUpdateToken = autoUpdater.getConfiguredToken()
+                githubUpdateToken = autoUpdater.getConfiguredToken(),
+                thinkingLevel = savedThinking,
+                maxContextOverride = savedMaxCtx,
+                activeContextTokens = initialTargetCtx,
+                customPersona = savedPersona,
+                isMemoryEnabled = savedMemEnabled,
+                activeModelId = migratedSpec.id,
+                activeModelLabel = migratedSpec.displayName
             )
         }
         thermalController.start()
         BlueOceanCoreRuntime.attachThermalController(thermalController)
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { installer.purgeUnsupportedModels() }
+            runCatching { GitHubAutoUpdater.cleanupStaleApks(appContext) }
             autoUpdater.checkAndInstallOnLaunch(manualTrigger = false)
         }
         viewModelScope.launch {
@@ -233,16 +272,43 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         bootstrapDefaultModel()
     }
 
+    private fun computeTargetContextTokens(
+        thinkingLevel: ThinkingLevel = _uiState.value.thinkingLevel,
+        overrideTokens: Int = _uiState.value.maxContextOverride
+    ): Int {
+        val ceiling = BlueOceanCoreRuntime.safeMaxContextTokens(hardwareProfile)
+        return when {
+            overrideTokens > 0 -> overrideTokens.coerceIn(2048, ceiling)
+            thinkingLevel == ThinkingLevel.XHIGH -> ceiling
+            thinkingLevel == ThinkingLevel.HIGH -> (ceiling.coerceAtMost(8192)).coerceAtLeast(hardwareProfile.recommendedContextTokens)
+            else -> hardwareProfile.recommendedContextTokens
+        }
+    }
+
+    private fun buildCurrentMemoriesBlock(query: String): String {
+        if (!_uiState.value.isMemoryEnabled) return ""
+        return runCatching {
+            val all = db.listMemories()
+            if (all.isEmpty()) return ""
+            val (block, usedIds) = MemoryManager.buildMemoriesPromptBlock(all, query, BlueOceanCoreRuntime.loadedContextTokens)
+            if (usedIds.isNotEmpty()) db.recordMemoryUsage(usedIds)
+            block
+        }.getOrDefault("")
+    }
+
     private fun refreshStateFromDb() {
         runCatching {
             val installed = ModelCatalog.allModels.filter { installer.isInstalled(it) }.map { it.id }.toSet()
             val tasks = db.listTasks()
             val threads = db.listThreads()
+            val memories = db.listMemories()
             _uiState.update {
                 it.copy(
                     installedModelIds = installed,
                     tasks = tasks,
-                    threads = threads
+                    threads = threads,
+                    memories = memories,
+                    activeContextTokens = BlueOceanCoreRuntime.loadedContextTokens
                 )
             }
         }
@@ -251,7 +317,13 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     private fun bootstrapDefaultModel() {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val loaded = BlueOceanCoreRuntime.ensureModelLoaded(appContext) { prog ->
+                val preferredId = _uiState.value.activeModelId
+                val targetCtx = computeTargetContextTokens()
+                val loaded = BlueOceanCoreRuntime.ensureModelLoaded(
+                    context = appContext,
+                    preferredModelId = preferredId,
+                    requestedContextTokens = targetCtx
+                ) { prog ->
                     _uiState.update {
                         it.copy(
                             isInitializingModel = true,
@@ -267,6 +339,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         isInitializingModel = false,
                         activeModelId = loadedSpec.id,
                         activeModelLabel = loadedSpec.displayName,
+                        activeContextTokens = BlueOceanCoreRuntime.loadedContextTokens,
                         initStatusText = if (loaded) "Ready" else "Model ready (tap to reload)",
                         downloadProgress = null
                     )
@@ -367,7 +440,156 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun onInputChange(value: String) = _uiState.update { it.copy(inputText = value) }
-    fun setThinkingLevel(level: ThinkingLevel) = _uiState.update { it.copy(thinkingLevel = level) }
+    fun setThinkingLevel(level: ThinkingLevel) {
+        corePrefs.edit().putString("thinking_level", level.name).apply()
+        val targetCtx = computeTargetContextTokens(thinkingLevel = level)
+        _uiState.update { it.copy(thinkingLevel = level) }
+        if (targetCtx != BlueOceanCoreRuntime.loadedContextTokens) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val ok = BlueOceanCoreRuntime.ensureContextCapacity(appContext, targetCtx)
+                if (ok) {
+                    _uiState.update { it.copy(activeContextTokens = BlueOceanCoreRuntime.loadedContextTokens) }
+                }
+            }
+        }
+    }
+
+    fun setMaxContextOverride(tokens: Int) {
+        corePrefs.edit().putInt("max_context_override", tokens).apply()
+        val targetCtx = computeTargetContextTokens(overrideTokens = tokens)
+        _uiState.update { it.copy(maxContextOverride = tokens) }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(initStatusText = "Adjusting context to ${targetCtx / 1024}K…") }
+            val ok = BlueOceanCoreRuntime.ensureContextCapacity(appContext, targetCtx)
+            _uiState.update {
+                it.copy(
+                    activeContextTokens = BlueOceanCoreRuntime.loadedContextTokens,
+                    initStatusText = if (ok) "Context: ${BlueOceanCoreRuntime.loadedContextTokens} tokens" else "Ready"
+                )
+            }
+            if (ok) showTransientNotice("Context window set to ${BlueOceanCoreRuntime.loadedContextTokens} tokens.")
+        }
+    }
+
+    fun setCustomPersona(persona: String) {
+        val trimmed = persona.take(1200)
+        corePrefs.edit().putString("custom_persona", trimmed).apply()
+        _uiState.update { it.copy(customPersona = trimmed) }
+    }
+
+    fun setMemoryEnabled(enabled: Boolean) {
+        corePrefs.edit().putBoolean("memory_enabled", enabled).apply()
+        _uiState.update { it.copy(isMemoryEnabled = enabled) }
+    }
+
+    fun openImportMemoriesSheet(prefill: String = "") {
+        _uiState.update { it.copy(showImportMemoriesSheet = true, prefillImportText = prefill) }
+    }
+
+    fun closeImportMemoriesSheet() {
+        _uiState.update { it.copy(showImportMemoriesSheet = false, prefillImportText = "") }
+    }
+
+    fun addMemory(content: String, category: String = "facts", pinned: Boolean = false) {
+        val clean = MemoryManager.sanitizeContent(content)
+        if (clean.length < 4) return
+        viewModelScope.launch(Dispatchers.IO) {
+            when (val res = db.saveMemory(clean, category, isPinned = pinned, source = "user")) {
+                is MemorySaveOutcome.Saved -> showTransientNotice("Memory saved.")
+                is MemorySaveOutcome.AlreadyExists -> {
+                    db.updateMemory(res.existing.id, clean, category, isPinned = res.existing.isPinned || pinned)
+                    showTransientNotice("Updated existing memory.")
+                }
+                is MemorySaveOutcome.SimilarExists -> {
+                    db.updateMemory(res.existing.id, clean, category, isPinned = res.existing.isPinned || pinned)
+                    showTransientNotice("Updated similar memory.")
+                }
+                is MemorySaveOutcome.Rejected -> showTransientNotice(res.reason)
+            }
+            refreshStateFromDb()
+        }
+    }
+
+    fun updateMemory(id: Long, content: String, category: String, pinned: Boolean) {
+        val clean = MemoryManager.sanitizeContent(content)
+        if (clean.length < 4) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.updateMemory(id, clean, category, isPinned = pinned)
+            refreshStateFromDb()
+        }
+    }
+
+    fun togglePinMemory(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val target = db.listMemories().firstOrNull { it.id == id } ?: return@launch
+            db.updateMemory(id, target.content, target.category, isPinned = !target.isPinned)
+            refreshStateFromDb()
+        }
+    }
+
+    fun deleteMemory(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteMemory(id)
+            refreshStateFromDb()
+        }
+    }
+
+    fun clearAllMemories() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.clearAllMemories()
+            refreshStateFromDb()
+            showTransientNotice("All memories cleared.")
+        }
+    }
+
+    fun importMemoriesBatch(items: List<ParsedImportMemory>) {
+        if (items.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var added = 0
+            var updated = 0
+            for (item in items) {
+                when (val outcome = db.saveMemory(item.content, item.category, isPinned = false, source = "imported", allowLongImport = true)) {
+                    is MemorySaveOutcome.Saved -> added++
+                    is MemorySaveOutcome.AlreadyExists -> {
+                        db.updateMemory(outcome.existing.id, item.content, item.category, outcome.existing.isPinned)
+                        updated++
+                    }
+                    is MemorySaveOutcome.SimilarExists -> {
+                        db.updateMemory(outcome.existing.id, item.content, item.category, outcome.existing.isPinned)
+                        updated++
+                    }
+                    is MemorySaveOutcome.Rejected -> Unit
+                }
+            }
+            refreshStateFromDb()
+            _uiState.update { it.copy(showImportMemoriesSheet = false, prefillImportText = "") }
+            showTransientNotice("Imported $added memories" + if (updated > 0) " ($updated updated)." else ".")
+        }
+    }
+
+    fun deleteDownloadedModel(spec: ModelSpec) {
+        if (_uiState.value.activeModelId == spec.id) {
+            showTransientNotice("Switch to another model before deleting ${spec.displayName}.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val deleted = installer.deleteModel(spec)
+            refreshStateFromDb()
+            if (deleted) showTransientNotice("Deleted ${spec.displayName} from device storage.")
+        }
+    }
+
+    fun clearPendingPermission() {
+        _uiState.update { it.copy(pendingPermissionRequest = null) }
+    }
+
+    fun restartAppAfterUpdate() {
+        GitHubAutoUpdater.restartApp(appContext)
+    }
+
+    fun dismissUpdateBanner() {
+        GitHubAutoUpdater.dismissBanner()
+    }
 
     fun selectVoicePreset(preset: FemaleVoicePreset) {
         val prefs = appContext.getSharedPreferences(FemaleVoicePresets.PREFS_NAME, Context.MODE_PRIVATE)
@@ -665,7 +887,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val projSummary = formatActiveProjectForPrompt(state.activeProject)
 
             val voiceTemplate = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
-            val allowVoiceTools = searchNeed != SearchDecision.NEVER_SEARCH
+            val allowVoiceTools = true
+            val voiceMemoriesBlock = buildCurrentMemoriesBlock(spokenQuery)
             val prompt = PromptBuilder.buildChatPrompt(
                 userQuery = spokenQuery,
                 thinkingLevel = ThinkingLevel.LOW,
@@ -677,7 +900,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 searchFailed = webCtx.searchFailed,
                 activeProjectSummary = projSummary,
                 chatTemplate = voiceTemplate,
-                enableTools = allowVoiceTools
+                enableTools = allowVoiceTools,
+                customPersona = state.customPersona,
+                memoriesBlock = voiceMemoriesBlock
             )
 
             val isMiniModel = _uiState.value.activeModelId == ModelCatalog.BUNDLED_MODEL_ID
@@ -725,7 +950,24 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 if (calls.isEmpty()) break
                 voiceToolRound++
                 updateEntry(entryId) { it.copy(statusLine = "Voice Call · Running ${calls.first().name}…") }
-                val results = calls.map { ToolCallEngine.executeToolCall(it, searchEngine, voiceSearchCfg) }
+                val results = calls.map {
+                    ToolCallEngine.executeToolCall(
+                        call = it,
+                        searchEngine = searchEngine,
+                        searchConfig = voiceSearchCfg,
+                        context = appContext,
+                        db = if (state.isMemoryEnabled) db else null,
+                        activeThreadId = threadId
+                    )
+                }
+                results.firstNotNullOfOrNull { it.missingPermission }?.let { perm ->
+                    _uiState.update { it.copy(pendingPermissionRequest = perm) }
+                }
+                val voiceMemEvents = results.flatMap { it.memoryEvents }
+                if (voiceMemEvents.isNotEmpty()) {
+                    refreshStateFromDb()
+                    showTransientNotice(voiceMemEvents.first())
+                }
                 val newSources = results.flatMap { it.sources }
                 val newPhotos = results.flatMap { it.photos }
                 if (newSources.isNotEmpty() || newPhotos.isNotEmpty()) {
@@ -1159,11 +1401,13 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             _uiState.update { it.copy(isInitializingModel = true, initStatusText = "Loading ${spec.displayName}…") }
-            val switched = BlueOceanCoreRuntime.switchActiveModel(appContext, spec)
+            val switched = BlueOceanCoreRuntime.switchActiveModel(appContext, spec, computeTargetContextTokens())
             if (switched) {
+                corePrefs.edit().putString("active_model_id", spec.id).apply()
                 _uiState.update {
                     it.copy(
                         activeModelId = spec.id,
+                        activeContextTokens = BlueOceanCoreRuntime.loadedContextTokens,
                         activeModelLabel = spec.displayName,
                         isInitializingModel = false,
                         downloadProgress = null,
@@ -1272,6 +1516,14 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
+        // Detect pasted AI memory exports (e.g., from ChatGPT / Gemini / Claude) and open 1-tap Import Review
+        if (_uiState.value.isMemoryEnabled && MemoryManager.looksLikeBulkMemoryPaste(raw)) {
+            _uiState.update { it.copy(inputText = "") }
+            openImportMemoriesSheet(raw)
+            showTransientNotice("Detected a memory list — review & import in one tap.")
+            return
+        }
+
         val currentMode = _uiState.value.sessionMode
         val parsedCmd = NeonAgentOrchestrator.parseCommand(raw)
         if (parsedCmd is NeonCommand.Gauntlet) {
@@ -1325,7 +1577,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             when (parsedCmd) {
                 is NeonCommand.Learn -> {
                     db.addLearnedSkill(parsedCmd.rule)
-                    finishAndPersist(threadId, entryId, raw, "Saved permanent rule to local BlueOcean memory: “${parsedCmd.rule}”. All future prompts will inherit it.", emptyList(), emptyList(), null, "")
+                    refreshStateFromDb()
+                    finishAndPersist(threadId, entryId, raw, "Saved permanent instruction to Memories: “${parsedCmd.rule}”. You can view or edit it anytime in Settings → Memories.", emptyList(), emptyList(), null, "")
                 }
                 is NeonCommand.LocalCalc -> {
                     val res = NeonAgentOrchestrator.evaluateSafeMath(parsedCmd.expression)
@@ -1449,7 +1702,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
                             // Real-time repetition loop circuit breaker
                             val checkNow = tokenCount % 4 == 0 || ev.piece.contains('\n') || ev.piece.contains('.')
-                            val maxThinkBudget = (maxTokens / 4).coerceIn(520, 1200)
+                            val activeCtx = BlueOceanCoreRuntime.loadedContextTokens.coerceAtLeast(hardwareProfile.recommendedContextTokens)
+                            val maxThinkBudget = _uiState.value.thinkingLevel.maxThinkTokens(activeCtx)
                             if (checkNow) {
                                 if (isThinking && (tokenCount > maxThinkBudget || RepetitionGuard.checkStreaming(rawNow).tripped)) {
                                     loopAborted = true
@@ -1529,7 +1783,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         onFinalRawText: ((String) -> Unit)? = null
     ): Triple<String, Double, WebContextResult?> {
         val chatTemplate = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
-        val thinkingPreOpened = thinkingLevel != ThinkingLevel.LOW && chatTemplate == com.blueocean.ai.engine.ChatTemplate.CHATML
+        val thinkingPreOpened = thinkingLevel.allowsThinking && chatTemplate == ChatTemplate.CHATML
         var effectiveSourcesBlock = sourcesBlock
         var effectiveSearchFailed = searchFailedInitially
         var midSearchResult: WebContextResult? = null
@@ -1644,7 +1898,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             wasLoopAborted = synthPass.loopAborted
         }
 
-        val continuationThreshold = (hardwareProfile.recommendedContextTokens - 768).coerceAtLeast(1536)
+        val continuationThreshold = (BlueOceanCoreRuntime.loadedContextTokens - 768).coerceAtLeast(1536)
         var contPass = 0
         while (contPass < maxContinuationPasses && !isCancelledCheck() && !wasLoopAborted && lastPassTokens >= continuationThreshold && accumulatedFrontend.isNotBlank()) {
             contPass++
@@ -2109,78 +2363,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Runs a fast greedy planner pass using the loaded local model so the AI thinks
-     * through the user's entire request + recent context + today's date and crafts
-     * 0 to 3 focused search queries (empty list when no web search is necessary).
-     */
-    private suspend fun planSearchQueriesWithAi(
-        userQuery: String,
-        historyTurns: List<ThreadTurn>,
-        isVoiceCall: Boolean
-    ): List<String> {
-        val tier1 = WebSearchEngine.classifySearchNeed(userQuery)
-        if (tier1 == SearchDecision.NEVER_SEARCH) return emptyList()
-
-        val activeModel = _uiState.value.activeModelId
-        val template = PromptBuilder.chatTemplateForModel(activeModel)
-        val planPrompt = PromptBuilder.buildSearchQueryPlanPrompt(
-            userQuery = userQuery,
-            historyTurns = historyTurns,
-            chatTemplate = template,
-            isVoiceCall = isVoiceCall
-        )
-
-        val rawDecision = try {
-            BlueOceanCoreRuntime.ensureModelLoaded(appContext)
-            BlueOceanCoreRuntime.withInteractivePriority {
-                val sb = StringBuilder()
-                llamaBridge.generateStream(
-                    prompt = planPrompt,
-                    maxTokens = 80,
-                    temperature = 0.0f,
-                    topP = 1.0f,
-                    topK = 1
-                ).collect { ev ->
-                    if (interactiveCancelled) {
-                        llamaBridge.cancel()
-                        return@collect
-                    }
-                    if (ev.piece.isNotEmpty()) {
-                        sb.append(ev.piece)
-                        if (sb.length >= 360) llamaBridge.cancel()
-                    }
-                }
-                sb.toString()
-            }
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            null
-        }
-
-        if (interactiveCancelled) return emptyList()
-
-        if (!rawDecision.isNullOrBlank()) {
-            val planned = WebSearchEngine.parsePlannedSearchQueries(rawDecision, maxQueries = if (isVoiceCall) 2 else 3)
-            if (planned.isNotEmpty()) return planned
-            if (tier1 == SearchDecision.AUTO_SEARCH &&
-                Regex("\\b(search the web|search online|look up|google|web search|check online|fact[- ]check)\\b", RegexOption.IGNORE_CASE)
-                    .containsMatchIn(userQuery)
-            ) {
-                return listOfNotNull(WebSearchEngine.extractSearchKeywords(userQuery).ifBlank { null })
-            }
-            return emptyList()
-        }
-
-        // Fallback when model wasn't ready yet: only search if Tier 1 explicitly marked AUTO_SEARCH
-        return if (tier1 == SearchDecision.AUTO_SEARCH) {
-            listOfNotNull(WebSearchEngine.extractSearchKeywords(userQuery).ifBlank { null })
-        } else {
-            emptyList()
-        }
-    }
-
     private suspend fun runInferencePipeline(
         threadId: Long,
         entryId: Long,
@@ -2226,7 +2408,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
         val projSummary = formatActiveProjectForPrompt(state.activeProject)
         val chatTemplate = PromptBuilder.chatTemplateForModel(state.activeModelId)
-        val allowChatTools = searchNeed != SearchDecision.NEVER_SEARCH || state.sessionMode == SessionMode.TASK
+        val allowChatTools = true
+        val memoriesBlock = buildCurrentMemoriesBlock(query)
         val prompt = PromptBuilder.buildChatPrompt(
             userQuery = query,
             thinkingLevel = state.thinkingLevel,
@@ -2237,7 +2420,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             searchFailed = webCtx.searchFailed,
             activeProjectSummary = projSummary,
             chatTemplate = chatTemplate,
-            enableTools = allowChatTools
+            enableTools = allowChatTools,
+            customPersona = state.customPersona,
+            memoriesBlock = memoriesBlock
         )
 
         val allowTier2Search = !webCtx.searchAttempted &&
@@ -2284,7 +2469,24 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             if (calls.isEmpty()) break
             toolRound++
             updateEntry(entryId) { it.copy(statusLine = "Tool · ${calls.joinToString(", ") { c -> c.name }}…") }
-            val results = calls.map { ToolCallEngine.executeToolCall(it, searchEngine, chatSearchCfg) }
+            val results = calls.map {
+                ToolCallEngine.executeToolCall(
+                    call = it,
+                    searchEngine = searchEngine,
+                    searchConfig = chatSearchCfg,
+                    context = appContext,
+                    db = if (state.isMemoryEnabled) db else null,
+                    activeThreadId = threadId
+                )
+            }
+            results.firstNotNullOfOrNull { it.missingPermission }?.let { perm ->
+                _uiState.update { it.copy(pendingPermissionRequest = perm) }
+            }
+            val memEvents = results.flatMap { it.memoryEvents }
+            if (memEvents.isNotEmpty()) {
+                refreshStateFromDb()
+                showTransientNotice(memEvents.first())
+            }
             val newSources = results.flatMap { it.sources }
             val newPhotos = results.flatMap { it.photos }
             results.mapNotNullTo(toolCreatedFiles) { it.createdFile }
@@ -2504,6 +2706,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
             try {
                 val activeModelId = _uiState.value.activeModelId
+                val activeThinking = _uiState.value.thinkingLevel
+                val customPersona = _uiState.value.customPersona
+                val isDeepResearch = NeonAgentOrchestrator.isDeepResearchIntent(objective)
+                val isDetailedCanvas = NeonAgentOrchestrator.isDetailedCanvasIntent(objective)
                 val modelProfile = com.blueocean.ai.agent.SwarmModelProfile.forModelId(activeModelId)
                 val template = PromptBuilder.chatTemplateForModel(activeModelId)
 
@@ -2512,7 +2718,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         val cfg = SearchConfig(
                             searxngBaseUrl = _uiState.value.searxngUrl,
                             braveApiKey = _uiState.value.braveApiKey,
-                            maxResults = 4
+                            maxResults = if (isDeepResearch) 6 else 4
                         )
                         val out = BlueOceanCoreRuntime.searchEngine.searchAndFetch(q, cfg, prePlanned = true)
                         out.sources to out.photos
@@ -2528,7 +2734,11 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             }
                             SwarmWorkerRole.SYNTHESIS -> {
                                 buildString {
-                                    append("Summarize the research findings and interactive preview built for: ")
+                                    if (isDeepResearch) {
+                                        append("Write a thorough, well-structured, multi-section research report with concrete dates, figures, and source citations [1][2] for: ")
+                                    } else {
+                                        append("Summarize the research findings and interactive preview built for: ")
+                                    }
                                     append(worker.queryOrObjective)
                                     if (extractedFactsBlock.isNotBlank()) {
                                         append("\n\nExtracted facts:\n")
@@ -2541,9 +2751,11 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             }
                             else -> worker.queryOrObjective
                         }
+                        val isBuilder = worker.role == SwarmWorkerRole.CANVAS_BUILDER
+                        val workerThinking = if (isBuilder) ThinkingLevel.LOW else activeThinking
                         val prompt = PromptBuilder.buildChatPrompt(
                             userQuery = workerQuery,
-                            thinkingLevel = ThinkingLevel.LOW,
+                            thinkingLevel = workerThinking,
                             sessionMode = SessionMode.TASK,
                             sourcesBlock = sourcesBlock,
                             learnedSkillsBlock = "",
@@ -2551,16 +2763,27 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             isVoiceCall = false,
                             searchFailed = sourcesBlock.isBlank(),
                             activeProjectSummary = "",
-                            chatTemplate = template
+                            chatTemplate = template,
+                            enableTools = false,
+                            customPersona = customPersona
                         )
-                        val isBuilder = worker.role == SwarmWorkerRole.CANVAS_BUILDER
+                        val builderBudget = if (isDetailedCanvas) {
+                            modelProfile.builderMaxTokens.coerceAtLeast(3600)
+                        } else {
+                            modelProfile.builderMaxTokens
+                        }
+                        val synthBudget = if (isDeepResearch) {
+                            activeThinking.maxOutputTokens.coerceAtLeast(2048)
+                        } else {
+                            activeThinking.maxOutputTokens.coerceAtLeast(modelProfile.synthesisMaxTokens)
+                        }
                         val pass = streamSinglePass(
                             prompt = prompt,
-                            maxTokens = if (isBuilder) modelProfile.builderMaxTokens else modelProfile.synthesisMaxTokens,
-                            temperature = if (isBuilder) modelProfile.builderTemperature else modelProfile.synthesisTemperature,
-                            topP = modelProfile.topP,
-                            topK = modelProfile.topK,
-                            thinkingPreOpened = false,
+                            maxTokens = if (isBuilder) builderBudget else synthBudget,
+                            temperature = if (isBuilder) modelProfile.builderTemperature else workerThinking.temperature,
+                            topP = if (isBuilder) modelProfile.topP else workerThinking.topP,
+                            topK = if (isBuilder) modelProfile.topK else workerThinking.topK,
+                            thinkingPreOpened = !isBuilder && workerThinking.allowsThinking && template == ChatTemplate.CHATML,
                             entryId = entryId,
                             statusPrefix = "Swarm · ${worker.title}",
                             streamToUi = !isBuilder,
@@ -2587,7 +2810,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             isVoiceCall = false,
                             searchFailed = sourcesBlock.isBlank(),
                             activeProjectSummary = "",
-                            chatTemplate = template
+                            chatTemplate = template,
+                            enableTools = false
                         )
                         val pass = streamSinglePass(
                             prompt = repairPrompt,
@@ -2604,7 +2828,62 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         )
                         val rawOut = pass.rawText.ifBlank { pass.frontendText }
                         rawOut to pass.lastTps
-                    }
+                    },
+                    gapQueryFn = { obj, wave1Summary ->
+                        val gapPrompt = PromptBuilder.buildChatPrompt(
+                            userQuery = "We are doing deep research on: $obj\n\nWave 1 sources found:\n${wave1Summary.take(1200)}\n\nList 2 focused follow-up web search queries (one per line, no numbering, no quotes) to fill missing dates, figures, or primary-source details.",
+                            thinkingLevel = ThinkingLevel.OFF,
+                            sessionMode = SessionMode.CHAT,
+                            chatTemplate = template,
+                            enableTools = false
+                        )
+                        val pass = streamSinglePass(
+                            prompt = gapPrompt,
+                            maxTokens = 96,
+                            temperature = 0.2f,
+                            topP = 0.85f,
+                            topK = 20,
+                            thinkingPreOpened = false,
+                            entryId = entryId,
+                            statusPrefix = "Deep Research · Planning Wave 2",
+                            streamToUi = false,
+                            interceptSearchMarker = false,
+                            isBackgroundProject = isVoice
+                        )
+                        pass.frontendText.lines()
+                            .map { it.replace(Regex("""^[\-•*0-9.)\s]+"""), "").trim().trim('"') }
+                            .filter { it.length in 5..110 }
+                            .distinct()
+                            .take(2)
+                    },
+                    architectureFn = if (isDetailedCanvas) {
+                        { worker, facts ->
+                            val archPrompt = PromptBuilder.buildChatPrompt(
+                                userQuery = "Design a concise technical architecture blueprint (layout geometry, color palette, interactive controls, animation state machine, data points) for an HTML5 Canvas visualization of: ${worker.queryOrObjective}\n\nVerified facts:\n${facts.take(1600)}\n\nKeep it under 180 words.",
+                                thinkingLevel = ThinkingLevel.LOW,
+                                sessionMode = SessionMode.TASK,
+                                chatTemplate = template,
+                                enableTools = false
+                            )
+                            val pass = streamSinglePass(
+                                prompt = archPrompt,
+                                maxTokens = 320,
+                                temperature = 0.35f,
+                                topP = 0.85f,
+                                topK = 24,
+                                thinkingPreOpened = false,
+                                entryId = entryId,
+                                statusPrefix = "Canvas · Designing Blueprint",
+                                streamToUi = false,
+                                interceptSearchMarker = false,
+                                isBackgroundProject = isVoice
+                            )
+                            pass.frontendText
+                        }
+                    } else null,
+                    isDeepResearch = isDeepResearch,
+                    isDetailedCanvas = isDetailedCanvas,
+                    desiredSubQueryCount = activeThinking.searchSubQueries
                 )
 
                 val result = executor.execute(

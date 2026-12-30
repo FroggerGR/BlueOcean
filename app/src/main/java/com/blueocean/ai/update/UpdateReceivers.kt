@@ -14,7 +14,7 @@ import com.blueocean.ai.MainActivity
 
 /**
  * Receives PackageInstaller commit status callbacks. Launches system confirmation UI if
- * Android requires one-time user confirmation, or updates UI status on success/failure.
+ * Android requires one-time user confirmation, or transitions cleanly to RESTART_READY on success.
  */
 class UpdateInstallReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -36,10 +36,11 @@ class UpdateInstallReceiver : BroadcastReceiver() {
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {
+                GitHubAutoUpdater.cleanupStaleApks(context)
                 GitHubAutoUpdater.publishState(
                     AppUpdateState(
-                        phase = UpdatePhase.INSTALLING,
-                        statusText = "Update installed — restarting BlueOcean…",
+                        phase = UpdatePhase.RESTART_READY,
+                        statusText = "Update installed — tap Restart Now to launch the new version.",
                         progress = 1f
                     )
                 )
@@ -57,8 +58,9 @@ class UpdateInstallReceiver : BroadcastReceiver() {
 }
 
 /**
- * Automatically restarts BlueOcean immediately after Android replaces our APK via PackageInstaller.
- * Includes a high-priority notification fallback if Android 15 background activity launch rules defer startActivity.
+ * Runs after Android replaces our APK via PackageInstaller.
+ * Always cleans up temp APKs and posts a high-priority tap-to-reopen notification because
+ * Android 14–16 / Samsung One UI silently suppresses background startActivity() from receivers.
  */
 class PackageReplacedReceiver : BroadcastReceiver() {
     companion object {
@@ -68,21 +70,19 @@ class PackageReplacedReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-        Log.i("BlueOceanUpdater", "MY_PACKAGE_REPLACED received — restarting BlueOcean")
+        Log.i("BlueOceanUpdater", "MY_PACKAGE_REPLACED received — cleaning up & notifying relaunch")
+
+        GitHubAutoUpdater.cleanupStaleApks(context)
+        GitHubAutoUpdater.dismissBanner()
 
         val launchIntent = (context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?: Intent(context, MainActivity::class.java)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
 
-        val started = runCatching {
-            context.startActivity(launchIntent)
-            true
-        }.getOrDefault(false)
-
-        if (!started) {
-            postRestartNotification(context, launchIntent)
-        }
+        // Always post the tap-to-reopen notification first (Android 14–16 BAL silently blocks startActivity without throwing)
+        postRestartNotification(context, launchIntent)
+        runCatching { context.startActivity(launchIntent) }
     }
 
     private fun postRestartNotification(context: Context, launchIntent: Intent) {

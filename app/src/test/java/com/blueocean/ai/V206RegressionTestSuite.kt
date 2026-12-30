@@ -18,11 +18,11 @@ class V206RegressionTestSuite {
 
     @Test
     fun qwen35TwoBModelIsConfiguredFastAndUsesChatMl() {
-        val spec = ModelCatalog.byId(ModelCatalog.FAST_2B_VOICE_MODEL_ID)
-        assertEquals("huihui-qwen3.5-2b-abliterated-q4_k_m", spec.id)
+        val spec = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID)
+        assertEquals("hauhau-qwen3.5-2b-uncensored-q4_k_m", spec.id)
         assertTrue(spec.displayName.contains("Qwen3.5-2B", ignoreCase = true))
-        assertTrue(spec.displayName.contains("Abliterated", ignoreCase = true))
-        assertTrue("2B Q4_K_M must be much smaller than 1828 MB 3B model", spec.sizeMb in 1000..1350)
+        assertTrue(spec.displayName.contains("Uncensored", ignoreCase = true))
+        assertTrue("2B Q4_K_M must be compact (~1212 MB)", spec.sizeMb in 1000..1350)
         assertEquals(ChatTemplate.CHATML, PromptBuilder.chatTemplateForModel(spec.id))
 
         val gb12 = 12L * 1024L * 1024L * 1024L

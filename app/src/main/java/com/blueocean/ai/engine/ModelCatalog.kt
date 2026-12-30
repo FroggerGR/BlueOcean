@@ -8,6 +8,7 @@ data class ModelSpec(
     val fileName: String,
     val role: String,
     val sizeMb: Int,
+    val exactBytes: Long,
     val minRamGb: Int,
     val bundledInApk: Boolean,
     val assetPath: String? = null,
@@ -15,104 +16,84 @@ data class ModelSpec(
     val summary: String
 )
 
+/**
+ * Curated 4-model Snapdragon flagship catalog (Samsung Galaxy S24/S25/S26 Ultra, 8 Gen 3 / 8 Elite):
+ * - Default: HauhauCS Qwen3.5-2B Uncensored (fast uncensored daily driver)
+ * - Ultra-Fast Router/Voice: Liquid LFM3-1.7B
+ * - 12 GB Flagship: HauhauCS Qwen3.5-4B Uncensored
+ * - 16 GB Heavyweight: HauhauCS Qwen3.5-9B Uncensored
+ */
 object ModelCatalog {
-    const val BUNDLED_MODEL_ID = "lfm3-1.7b-q4_k_m"
+    const val BUNDLED_MODEL_ID = "hauhau-qwen3.5-2b-uncensored-q4_k_m"
+    const val LFM3_FAST_MODEL_ID = "lfm3-1.7b-q4_k_m"
     const val SWARM_ROUTER_MODEL_ID = BUNDLED_MODEL_ID
-    const val STARTER_0_8B_MODEL_ID = "huihui-qwen3.5-0.8b-abliterated-q4_k_m"
-    const val FAST_2B_VOICE_MODEL_ID = "huihui-qwen3.5-2b-abliterated-q4_k_m"
-    const val FLAGSHIP_4B_MODEL_ID = "huihui-qwen3.5-4b-opus-abliterated-q3_k_m"
-    const val ALT_4B_ABLITERATED_Q4_MODEL_ID = "huihui-qwen3.5-4b-abliterated-q4_0"
-    const val FAST_3B_VOICE_MODEL_ID = "llama-3.2-3b-instruct-abliterated-q4_0"
-    const val FLAGSHIP_9B_MODEL_ID = "qwen3.5-9b-q4_0"
+    const val FLAGSHIP_4B_MODEL_ID = "hauhau-qwen3.5-4b-uncensored-q4_k_m"
+    const val FLAGSHIP_9B_MODEL_ID = "hauhau-qwen3.5-9b-uncensored-q4_k_m"
 
     val allModels: List<ModelSpec> = listOf(
         ModelSpec(
             id = BUNDLED_MODEL_ID,
+            displayName = "Qwen3.5-2B Uncensored · Q4_K_M",
+            fileName = "Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+            role = "Default Fast Core (Uncensored)",
+            sizeMb = 1212,
+            exactBytes = 1_270_808_032L,
+            minRamGb = 6,
+            bundledInApk = false,
+            downloadUrl = "https://huggingface.co/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/resolve/main/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+            summary = "Default HauhauCS Qwen3.5-2B Uncensored: ultra-fast, zero-refusal everyday chat, voice, and tool calling."
+        ),
+        ModelSpec(
+            id = LFM3_FAST_MODEL_ID,
             displayName = "Liquid LFM3-1.7B · Q4_K_M",
             fileName = "LFM3-1.7B-Q4_K_M.gguf",
-            role = "Default Core & Swarm Router",
+            role = "Ultra-Fast Voice & Tool Router",
             sizeMb = 1049,
+            exactBytes = 1_099_627_808L,
             minRamGb = 6,
             bundledInApk = false,
             downloadUrl = "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf",
-            summary = "Default on-device Liquid LFM3-1.7B: #1 mobile tool-calling (BFCL-V4 71.4), 92.9% non-hallucination, tri-hybrid ultra-low KV."
-        ),
-        ModelSpec(
-            id = STARTER_0_8B_MODEL_ID,
-            displayName = "Qwen3.5-0.8B Abliterated · Q4_K_M",
-            fileName = "Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf",
-            role = "Ultra-Light Starter Core (Abliterated)",
-            sizeMb = 503,
-            minRamGb = 6,
-            bundledInApk = false,
-            assetPath = "models/Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf",
-            downloadUrl = "https://huggingface.co/mradermacher/Huihui-Qwen3.5-0.8B-abliterated-GGUF/resolve/main/Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf",
-            summary = "Ultra-light 503 MB abliterated starter core (~45+ tok/s) for low-storage or constrained-RAM devices."
-        ),
-        ModelSpec(
-            id = FAST_2B_VOICE_MODEL_ID,
-            displayName = "Qwen3.5-2B Abliterated · Q4_K_M",
-            fileName = "Huihui-Qwen3.5-2B-abliterated.Q4_K_M.gguf",
-            role = "Fast Optional Primary & Voice (Abliterated)",
-            sizeMb = 1212,
-            minRamGb = 8,
-            bundledInApk = false,
-            downloadUrl = "https://huggingface.co/mradermacher/Huihui-Qwen3.5-2B-abliterated-GGUF/resolve/main/Huihui-Qwen3.5-2B-abliterated.Q4_K_M.gguf",
-            summary = "2026-gen abliterated Qwen3.5 2B (Q4_K_M): 616 MB smaller and far faster than 3B Llama with native ChatML."
+            summary = "Tri-hybrid Liquid LFM3-1.7B (~39.5 tok/s on Snapdragon): #1 mobile tool-calling (BFCL-V4 71.4) & ultra-low KV."
         ),
         ModelSpec(
             id = FLAGSHIP_4B_MODEL_ID,
-            displayName = "Qwen3.5-4B Opus-Distilled Abliterated · Q3_K_M",
-            fileName = "Huihui-Qwen3.5-4B-Claude-4.6-Opus-abliterated.Q3_K_M.gguf",
-            role = "12 GB Flagship Primary (21–25 tok/s)",
-            sizeMb = 2157,
+            displayName = "Qwen3.5-4B Uncensored · Q4_K_M",
+            fileName = "Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+            role = "12 GB Flagship Daily Driver",
+            sizeMb = 2582,
+            exactBytes = 2_707_513_696L,
             minRamGb = 12,
             bundledInApk = false,
-            downloadUrl = "https://huggingface.co/mradermacher/Huihui-Qwen3.5-4B-Claude-4.6-Opus-abliterated-GGUF/resolve/main/Huihui-Qwen3.5-4B-Claude-4.6-Opus-abliterated.Q3_K_M.gguf",
-            summary = "Abliterated & frontier-distilled 4B flagship tuned for Snapdragon 8 Gen 3 (~21–25 tok/s, natural voice & reasoning)."
-        ),
-        ModelSpec(
-            id = FAST_3B_VOICE_MODEL_ID,
-            displayName = "Llama-3.2-3B Abliterated · Q4_0",
-            fileName = "Llama-3.2-3B-Instruct-abliterated.Q4_0.gguf",
-            role = "Ultra-Fast Voice Core (25–29 tok/s)",
-            sizeMb = 1828,
-            minRamGb = 8,
-            bundledInApk = false,
-            downloadUrl = "https://huggingface.co/QuantFactory/Llama-3.2-3B-Instruct-abliterated-GGUF/resolve/main/Llama-3.2-3B-Instruct-abliterated.Q4_0.gguf",
-            summary = "Ultra-fast abliterated 3B model delivering 25–29 tok/s on Snapdragon 8 Gen 3 for instant voice calls."
-        ),
-        ModelSpec(
-            id = ALT_4B_ABLITERATED_Q4_MODEL_ID,
-            displayName = "Qwen3.5-4B Abliterated · i1-Q4_0",
-            fileName = "Huihui-Qwen3.5-4B-abliterated.i1-Q4_0.gguf",
-            role = "High-Precision 4B (19–22 tok/s)",
-            sizeMb = 2432,
-            minRamGb = 12,
-            bundledInApk = false,
-            downloadUrl = "https://huggingface.co/mradermacher/Huihui-Qwen3.5-4B-abliterated-i1-GGUF/resolve/main/Huihui-Qwen3.5-4B-abliterated.i1-Q4_0.gguf",
-            summary = "Importance-matrix Q4_0 abliterated 4B for higher precision coding & analysis on 12 GB Snapdragon."
+            downloadUrl = "https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/main/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+            summary = "HauhauCS Qwen3.5-4B Uncensored (0/465 refusals, GPQA-D 75.8, MMLU-Pro 79.1): ideal balance for 12 GB Snapdragon."
         ),
         ModelSpec(
             id = FLAGSHIP_9B_MODEL_ID,
-            displayName = "Qwen3.5-9B · Q4_0",
-            fileName = "Qwen3.5-9B-Q4_0.gguf",
-            role = "16 GB Flagship Primary",
-            sizeMb = 5380,
+            displayName = "Qwen3.5-9B Uncensored · Q4_K_M",
+            fileName = "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+            role = "16 GB Flagship Heavyweight",
+            sizeMb = 5366,
+            exactBytes = 5_627_044_224L,
             minRamGb = 16,
             bundledInApk = false,
-            downloadUrl = "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_0.gguf",
-            summary = "Frontier 16 GB Snapdragon flagship model (1 TB S26 Ultra / OnePlus 15). GPQA-D 81.7."
+            downloadUrl = "https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive/resolve/main/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+            summary = "Frontier HauhauCS Qwen3.5-9B Uncensored for 16 GB Snapdragon flagships (GPQA-D 81+): deep research & complex builds."
         )
     )
+
+    fun isKnownModelId(id: String?): Boolean =
+        !id.isNullOrBlank() && allModels.any { it.id == id }
+
+    fun allowedFileNames(): Set<String> =
+        allModels.map { it.fileName }.toSet()
 
     fun byId(id: String): ModelSpec = allModels.firstOrNull { it.id == id } ?: allModels.first()
 
     /**
      * Returns the lean ordered list of models to provision automatically on first start
      * for this device's RAM tier:
-     * 1) Default Liquid LFM3-1.7B · Q4_K_M (fast tri-hybrid core, tool-calling, swarm & voice)
-     * 2) Device's flagship primary model (same Liquid LFM3-1.7B on 6–12 GB tiers; 9B on 16 GB Elite tier)
+     * 1) Default HauhauCS Qwen3.5-2B Uncensored · Q4_K_M
+     * 2) Device's flagship primary model (same 2B on 6–12 GB tiers; 9B on 16 GB Elite tier)
      */
     fun requiredStartupModels(profile: DeviceHardwareProfile): List<ModelSpec> {
         val ordered = LinkedHashMap<String, ModelSpec>()

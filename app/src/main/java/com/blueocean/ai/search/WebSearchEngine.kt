@@ -132,7 +132,7 @@ class WebSearchEngine(
         )
 
         private val timeSensitiveRegex = Regex(
-            "\\b(right now|today|tonight|yesterday|this week|this month|this year|latest|currently|breaking|news|happening|recently|strikes|conflict|scores|standings|weather|forecast|hurricane|stock price|stock|ticker|crypto|bitcoin|eth|exchange rate|release date|just announced|election|202[5-9])\\b|\\b(current|live|recent|updated?)\\s+(price|prices|news|events|status|results|score|scores|weather|standings|version|release)\\b",
+            "\\b(right now|today|tonight|yesterday|this week|this month|this year|latest|currently|breaking|news|happening|recently|strikes?|striked|struck|bombings?|bombed|bombers?|airstrikes?|attacks?|attacked|raid|raids|missile|missiles|conflict|war|operation|scores|standings|weather|forecast|hurricane|stock price|stock|ticker|crypto|bitcoin|eth|exchange rate|release date|just announced|election|202[5-9])\\b|\\b(current|live|recent|updated?)\\s+(price|prices|news|events|status|results|score|scores|weather|standings|version|release)\\b",
             RegexOption.IGNORE_CASE
         )
 
@@ -253,6 +253,55 @@ class WebSearchEngine(
             parsePlannedSearchQueries(modelOutput, maxQueries = 1).firstOrNull()
     }
 
+    /**
+     * Extensive Gemini/OpenAI-style Deep Research aggregator:
+     * runs 4-6 distinct sub-queries in parallel across Web + News + Wikipedia, deduplicates by URL,
+     * and returns up to maxTotalSources full-text readable sources.
+     */
+    suspend fun deepResearch(
+        queries: List<String>,
+        config: SearchConfig,
+        maxTotalSources: Int = 14
+    ): SearchOutcome = withContext(Dispatchers.IO) {
+        val cleanQueries = queries.map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.length >= 3 }
+            .distinctBy { it.lowercase(Locale.US) }
+            .take(6)
+        if (cleanQueries.isEmpty()) {
+            return@withContext SearchOutcome(emptyList(), "Skipped", null, emptyList(), false, "")
+        }
+        val perQueryCfg = config.copy(maxResults = 6)
+        val outcomes = coroutineScope {
+            cleanQueries.map { q ->
+                async(Dispatchers.IO) {
+                    runCatching { searchAndFetch(q, perQueryCfg, prePlanned = true) }.getOrNull()
+                }
+            }.awaitAll().filterNotNull()
+        }
+        val mergedSources = mutableListOf<WebSource>()
+        val seenUrls = HashSet<String>()
+        val mergedPhotos = mutableListOf<WebPhoto>()
+        for (out in outcomes) {
+            for (src in out.sources) {
+                val key = src.url.lowercase(Locale.US).substringBefore("#").trimEnd('/')
+                if (seenUrls.add(key)) mergedSources += src
+            }
+            mergedPhotos += out.photos
+        }
+        val finalSources = mergedSources.take(maxTotalSources).mapIndexed { idx, s -> s.copy(index = idx + 1) }
+        val finalPhotos = mergedPhotos.distinctBy { it.imageUrl }.take(4)
+        val providers = finalSources.map { it.provider }.distinct().joinToString(" + ").ifBlank { "Offline Local Index" }
+        SearchOutcome(
+            sources = finalSources,
+            providerUsed = providers,
+            heroPhoto = finalPhotos.firstOrNull(),
+            photos = finalPhotos,
+            degradedOffline = finalSources.isEmpty(),
+            statusNote = if (finalSources.isEmpty()) "Deep research returned no live sources." else "Deep research gathered ${finalSources.size} sources across ${cleanQueries.size} queries.",
+            failureReason = if (finalSources.isEmpty()) "no_results" else null
+        )
+    }
+
     suspend fun searchAndFetch(
         query: String,
         config: SearchConfig,
@@ -357,25 +406,48 @@ class WebSearchEngine(
             .toSet()
         val phraseLower = cleanQuery.lowercase(Locale.US)
         val rawInterleaved = interleaveDistinct(engineBuckets.map { it.second }, config.maxResults * 3)
-        val minRequiredHits = if (queryTokens.size >= 2) (queryTokens.size + 1) / 2 else 1
-        val tokenRegexes = queryTokens.associateWith { tok ->
-            if (tok.length >= 3) Regex("\\b${Regex.escape(tok)}\\b", RegexOption.IGNORE_CASE)
-            else Regex("\\b${Regex.escape(tok)}\\b", RegexOption.IGNORE_CASE)
+        // Normalize hyphens/slashes so "b2" matches "B-2" and "f35" matches "F-35"
+        val normalizedQueryTokens = queryTokens.map { it.replace("-", "") }.toSet()
+        val minRequiredHits = when {
+            normalizedQueryTokens.size >= 5 -> 2
+            normalizedQueryTokens.size >= 2 -> (normalizedQueryTokens.size + 1) / 2
+            else -> 1
         }
-        val ranked = if (queryTokens.isNotEmpty()) {
-            rawInterleaved.mapNotNull { src ->
+        val tokenRegexes = normalizedQueryTokens.associateWith { tok ->
+            val pattern = if (tok.length in 2..4 && tok.any { it.isLetter() } && tok.any { it.isDigit() }) {
+                val letters = tok.takeWhile { it.isLetter() }
+                val digits = tok.drop(letters.length)
+                if (letters.isNotEmpty() && digits.isNotEmpty()) {
+                    "\\b${Regex.escape(letters)}[-\\s]?${Regex.escape(digits)}\\b"
+                } else "\\b${Regex.escape(tok)}\\b"
+            } else {
+                "\\b${Regex.escape(tok)}"
+            }
+            Regex(pattern, RegexOption.IGNORE_CASE)
+        }
+        val scoredAll = if (normalizedQueryTokens.isNotEmpty()) {
+            rawInterleaved.map { src ->
                 val haystack = "${src.title} ${src.snippet} ${src.domain}".lowercase(Locale.US)
                 val hits = tokenRegexes.count { (_, rx) -> rx.containsMatchIn(haystack) }
-                if (hits < minRequiredHits) return@mapNotNull null
-                val coverage = hits.toDouble() / queryTokens.size.toDouble()
+                val coverage = hits.toDouble() / normalizedQueryTokens.size.toDouble()
                 val phraseBonus = if (phraseLower.length >= 6 && haystack.contains(phraseLower)) 0.5 else 0.0
                 val newsBonus = if (isNewsQuery && src.provider.contains("News", ignoreCase = true)) 0.4 else 0.0
-                src to (coverage + phraseBonus + newsBonus)
-            }.sortedByDescending { it.second }.map { it.first }
+                Triple(src, hits, coverage + phraseBonus + newsBonus)
+            }
         } else {
-            rawInterleaved
+            rawInterleaved.map { Triple(it, 1, 1.0) }
         }
-        val pool = if (queryTokens.isNotEmpty()) ranked else rawInterleaved
+        val strictRanked = scoredAll.filter { it.second >= minRequiredHits }
+            .sortedByDescending { it.third }
+            .map { it.first }
+        // Soft fallback: if strict >=50% dropped every live hit, retain >=1-token matches before declaring offline
+        val pool = when {
+            strictRanked.isNotEmpty() -> strictRanked
+            normalizedQueryTokens.isNotEmpty() -> scoredAll.filter { it.second >= 1 }
+                .sortedByDescending { it.third }
+                .map { it.first }
+            else -> rawInterleaved
+        }
         val interleaved = mutableListOf<WebSource>()
         val domainCounts = HashMap<String, Int>()
         for (src in pool) {
@@ -416,7 +488,7 @@ class WebSearchEngine(
                 !u.contains("news.google.com/rss/articles") &&
                 !u.contains("duckduckgo.com/l/") &&
                 !u.contains("en.wikipedia.org/wiki/")
-        }.take(3).toSet()
+        }.take(config.maxResults.coerceIn(4, 10)).toSet()
 
         val enriched = coroutineScope {
             interleaved.mapIndexed { idx, src ->

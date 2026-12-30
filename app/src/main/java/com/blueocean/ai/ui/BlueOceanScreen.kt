@@ -87,6 +87,7 @@ import com.blueocean.ai.ui.components.OnlinePhotoGallery
 import com.blueocean.ai.ui.components.SwarmWorkerStrip
 import com.blueocean.ai.ui.components.OnlinePhotoLightbox
 import com.blueocean.ai.ui.components.SourceCardStrip
+import com.blueocean.ai.ui.components.ImportMemoriesModal
 import com.blueocean.ai.ui.components.SpatialControlPanel
 import com.blueocean.ai.ui.components.VoiceCallOverlay
 import com.blueocean.ai.ui.motion.rememberGyroParallax
@@ -104,7 +105,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
     val updateState by viewModel.updateState.collectAsState()
     val gyro by rememberGyroParallax(enabled = !state.thermalBand.pauseAmbientShader)
     val listState = rememberLazyListState()
-    val isOverlayOpen = state.showControlPanel || state.peekedSource != null || state.peekedPhoto != null || (voiceState.isVoiceCallActive && !state.isVoiceCallMinimized)
+    val isOverlayOpen = state.showControlPanel || state.showImportMemoriesSheet || state.peekedSource != null || state.peekedPhoto != null || (voiceState.isVoiceCallActive && !state.isVoiceCallMinimized)
     val isBusy = state.isInitializingModel || state.isGenerating || (state.activeProject?.isRunning == true)
 
     var pendingAudioAction by remember { mutableStateOf(PendingAudioAction.NONE) }
@@ -168,6 +169,45 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         viewModel.resumePendingUpdateInstall()
+    }
+
+    val devicePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val anyGranted = results.values.any { it }
+        if (anyGranted) {
+            viewModel.showTransientNotice("Permission granted — ask again to read your device data.")
+        } else {
+            viewModel.showTransientNotice("Permission denied. You can enable it anytime in App Settings.")
+        }
+        viewModel.clearPendingPermission()
+    }
+
+    LaunchedEffect(state.pendingPermissionRequest) {
+        val req = state.pendingPermissionRequest ?: return@LaunchedEffect
+        val perms = when (req) {
+            "photos", Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_EXTERNAL_STORAGE -> buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    add(Manifest.permission.READ_MEDIA_IMAGES)
+                } else {
+                    add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(Manifest.permission.ACCESS_MEDIA_LOCATION)
+                }
+            }.toTypedArray()
+            "calendar", Manifest.permission.READ_CALENDAR -> arrayOf(Manifest.permission.READ_CALENDAR)
+            "contacts", Manifest.permission.READ_CONTACTS -> arrayOf(Manifest.permission.READ_CONTACTS)
+            else -> emptyArray()
+        }
+        if (perms.isNotEmpty()) {
+            devicePermLauncher.launch(perms)
+        } else {
+            viewModel.clearPendingPermission()
+        }
     }
 
     val roleRequestLauncher = rememberLauncherForActivityResult(
@@ -310,6 +350,31 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                     }
                                     .padding(horizontal = 10.dp, vertical = 5.dp)
                             )
+                        } else if (updateState.phase == UpdatePhase.RESTART_READY) {
+                            Spacer(Modifier.width(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "Restart Now",
+                                    color = Color.White,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(BlueOceanColors.CeruleanGlow)
+                                        .clickable { viewModel.restartAppAfterUpdate() }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                                Text(
+                                    text = "Dismiss",
+                                    color = BlueOceanColors.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0x3364748B))
+                                        .clickable { viewModel.dismissUpdateBanner() }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
                         }
                     }
                     if (updateState.phase == UpdatePhase.DOWNLOADING || updateState.phase == UpdatePhase.INSTALLING) {
@@ -547,6 +612,11 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                     hardwareProfile = state.hardwareProfile,
                     thermalBand = state.thermalBand,
                     thinkingLevel = state.thinkingLevel,
+                    maxContextOverride = state.maxContextOverride,
+                    activeContextTokens = state.activeContextTokens,
+                    customPersona = state.customPersona,
+                    memories = state.memories,
+                    isMemoryEnabled = state.isMemoryEnabled,
                     selectedVoicePresetId = state.selectedVoicePresetId,
                     activeModelId = state.activeModelId,
                     installedModelIds = state.installedModelIds,
@@ -562,6 +632,15 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                     isDefaultAssistantHeld = isDefaultAssistantHeld,
                     isScreenAgentEnabled = ScreenInteractionBridge.isConnectedFlow.collectAsState().value,
                     onSelectThinking = viewModel::setThinkingLevel,
+                    onSelectMaxContext = viewModel::setMaxContextOverride,
+                    onCustomPersonaChange = viewModel::setCustomPersona,
+                    onToggleMemoryEnabled = viewModel::setMemoryEnabled,
+                    onAddMemory = viewModel::addMemory,
+                    onUpdateMemory = viewModel::updateMemory,
+                    onTogglePinMemory = viewModel::togglePinMemory,
+                    onDeleteMemory = viewModel::deleteMemory,
+                    onClearAllMemories = viewModel::clearAllMemories,
+                    onOpenImportMemories = { viewModel.openImportMemoriesSheet() },
                     onSelectVoicePreset = viewModel::selectVoicePreset,
                     onOpenAssistantSettings = {
                         val launchedRole = runCatching {
@@ -598,6 +677,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                         }
                     },
                     onSelectOrDownloadModel = viewModel::selectOrDownloadModel,
+                    onDeleteDownloadedModel = viewModel::deleteDownloadedModel,
                     onImportLocalGguf = { ggufPicker.launch(arrayOf("*/*")) },
                     onNewThread = viewModel::startNewThread,
                     onOpenThread = viewModel::openThread,
@@ -609,6 +689,30 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                     onGithubTokenChange = viewModel::setGithubUpdateToken,
                     onCheckForUpdates = viewModel::checkForUpdatesNow,
                     onClose = { viewModel.setShowControlPanel(false) },
+                    modifier = Modifier.clickable(enabled = false) {}
+                )
+            }
+        }
+
+        // Plane 2D: Import Memories Modal (from Settings -> Memories or chat bulk paste)
+        AnimatedVisibility(
+            visible = state.showImportMemoriesSheet,
+            enter = fadeIn() + scaleIn(initialScale = 0.90f, animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f)),
+            exit = fadeOut() + scaleOut(targetScale = 0.92f),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x66000000))
+                    .clickable { viewModel.closeImportMemoriesSheet() },
+                contentAlignment = Alignment.Center
+            ) {
+                ImportMemoriesModal(
+                    existingMemories = state.memories,
+                    prefillText = state.prefillImportText,
+                    onImport = viewModel::importMemoriesBatch,
+                    onDismiss = viewModel::closeImportMemoriesSheet,
                     modifier = Modifier.clickable(enabled = false) {}
                 )
             }

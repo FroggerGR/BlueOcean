@@ -9,9 +9,9 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.Region
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
@@ -21,14 +21,18 @@ import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -37,6 +41,8 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.blueocean.ai.MainActivity
 import com.blueocean.ai.R
+import com.blueocean.ai.data.BlueOceanDb
+import com.blueocean.ai.data.MemoryManager
 import com.blueocean.ai.engine.BlueOceanCoreRuntime
 import com.blueocean.ai.engine.ChatTemplate
 import com.blueocean.ai.engine.PromptBuilder
@@ -60,6 +66,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.lang.ref.WeakReference
+import java.util.function.Consumer
 
 /**
  * Android 15 Default Digital Assistant entry point (Settings -> Default apps -> Digital assistant app).
@@ -110,7 +117,7 @@ class BlueOceanRecognitionService : RecognitionService() {
 }
 
 /**
- * Creates the minimal Gemini-style floating overlay session when the user holds the AI / power / home button.
+ * Creates the premium Gemini/Siri-style floating overlay session when the user holds the AI / power / home button.
  */
 class BlueOceanSessionService : VoiceInteractionSessionService() {
     override fun onNewSession(args: Bundle?): VoiceInteractionSession {
@@ -118,12 +125,20 @@ class BlueOceanSessionService : VoiceInteractionSessionService() {
     }
 }
 
+/** ScrollView that properly caps its height while allowing internal scrolling of long answers. */
+private class MaxHeightScrollView(context: Context, private val maxHeightPx: Int) : ScrollView(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val cappedSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+        super.onMeasure(widthMeasureSpec, cappedSpec)
+    }
+}
+
 /**
- * Minimal Gemini-style floating dark-blue pelagic bottom sheet over ANY app screen:
- * - Compact ~120dp floating pill by default with true touch passthrough above it (onComputeInsets)
- * - Real Circle to Search: captures/crops screen region, extracts spatial text, runs live web/image search,
- *   shows cropped thumbnail + rich clickable cards + 1-tap Visual Match + optional "Ask BlueOcean"
- * - Native Tool Calling & user-confirmed Screen Agent actions
+ * Premium Gemini/Siri-style floating assistant overlay:
+ * - Full-screen Android 14+ AGSL RuntimeShader luminous edge glow rendered OUTSIDE the card bounds
+ * - Compact frosted-glass pill (~64dp core bar) with API 31+ cross-window blur + One UI fallback
+ * - Spring entrance animation + subtle haptics + true touch passthrough above the capsule
+ * - Circle to Search, Screen Analysis, Device Tools (photos, calendar, contacts, alarms), & Memories
  */
 class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(context) {
 
@@ -133,10 +148,12 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var voiceEngine: VoiceEngine? = null
+    private var db: BlueOceanDb? = null
     private var genJob: Job? = null
 
     private var glowView: PelagicGlowView? = null
     private var sheetContainerView: FrameLayout? = null
+    private var sheetGlassBg: GradientDrawable? = null
     private var circleOverlayView: CircleToSearchOverlayView? = null
     private var screenBadgeView: TextView? = null
     private var responseScrollBox: ScrollView? = null
@@ -144,7 +161,6 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     private var circlePreviewCard: LinearLayout? = null
     private var circleCropThumb: ImageView? = null
     private var circleExtractedTv: TextView? = null
-    private var askBlueOceanBtn: Button? = null
     private var visualMatchBtn: Button? = null
     private var sourcesStripRow: LinearLayout? = null
     private var sourcesScroll: HorizontalScrollView? = null
@@ -152,6 +168,8 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     private var inputField: EditText? = null
     private var actionConfirmRow: LinearLayout? = null
     private var confirmActionBtn: Button? = null
+
+    private var blurEnabledListener: Consumer<Boolean>? = null
 
     private var capturedScreenContext: String = ""
     private var capturedAppLabel: String = ""
@@ -171,6 +189,15 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         context.setTheme(R.style.Theme_BlueOcean_AssistantOverlay)
         super.onCreate()
         voiceEngine = VoiceEngine(context)
+        db = BlueOceanDb(context.applicationContext)
+    }
+
+    private fun applyGlassTint(blurActive: Boolean) {
+        // Real cross-window blur uses translucent frosted dark glass; fallback uses rich high-opacity obsidian
+        val fill = if (blurActive) Color.parseColor("#B8061224") else Color.parseColor("#F0061224")
+        val stroke = if (blurActive) Color.parseColor("#8038BDF8") else Color.parseColor("#6638BDF8")
+        sheetGlassBg?.setColor(fill)
+        sheetGlassBg?.setStroke(dp(1), stroke)
     }
 
     private fun dismissWithAnimation() {
@@ -182,12 +209,15 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
         isDismissing = true
         circleOverlayView?.visibility = View.GONE
+        glowView?.animate()?.alpha(0f)?.setDuration(150L)?.start()
         sheet.animate().cancel()
         sheet.animate()
-            .translationY(dp(200).toFloat())
+            .translationY(dp(140).toFloat())
+            .scaleX(0.95f)
+            .scaleY(0.95f)
             .alpha(0f)
-            .setDuration(180L)
-            .setInterpolator(android.view.animation.AccelerateInterpolator())
+            .setDuration(170L)
+            .setInterpolator(AccelerateInterpolator())
             .withEndAction {
                 isDismissing = false
                 finish()
@@ -213,20 +243,54 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                 w.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
             }
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val wm = context.getSystemService(WindowManager::class.java)
+                val blurSupported = wm?.isCrossWindowBlurEnabled == true
+                applyGlassTint(blurSupported)
+                if (blurSupported) {
+                    w.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                    w.attributes = w.attributes.apply {
+                        blurBehindRadius = 28
+                    }
+                }
+                if (blurEnabledListener == null && wm != null) {
+                    val listener = Consumer<Boolean> { enabled ->
+                        sheetContainerView?.post { applyGlassTint(enabled) }
+                    }
+                    blurEnabledListener = listener
+                    runCatching { wm.addCrossWindowBlurEnabledListener(listener) }
+                }
+            } else {
+                applyGlassTint(false)
+            }
         }
+
+        glowView?.let { gv ->
+            gv.alpha = 0f
+            gv.visibility = View.VISIBLE
+            gv.startAnimation()
+            gv.animate().alpha(1f).setDuration(260L).start()
+        }
+
         sheetContainerView?.let { sheet ->
             sheet.visibility = View.VISIBLE
             sheet.animate().cancel()
-            sheet.translationY = dp(160).toFloat()
+            sheet.translationY = dp(110).toFloat()
+            sheet.scaleX = 0.94f
+            sheet.scaleY = 0.94f
             sheet.alpha = 0f
+            sheet.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             sheet.animate()
                 .translationY(0f)
+                .scaleX(1f)
+                .scaleY(1f)
                 .alpha(1f)
-                .setDuration(240L)
-                .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .setDuration(280L)
+                .setInterpolator(OvershootInterpolator(0.75f))
                 .start()
         }
-        glowView?.startAnimation()
+
         if (capturedScreenContext.isBlank() && ScreenInteractionBridge.isConnected()) {
             capturedScreenContext = ScreenInteractionBridge.readActiveScreenSummary(2400)
             updateScreenBadge()
@@ -252,6 +316,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
 
     override fun onHide() {
         sheetContainerView?.animate()?.cancel()
+        glowView?.animate()?.cancel()
         circleOverlayView?.visibility = View.GONE
         if (isDismissing) {
             isDismissing = false
@@ -280,6 +345,15 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            blurEnabledListener?.let { listener ->
+                runCatching {
+                    context.getSystemService(WindowManager::class.java)
+                        ?.removeCrossWindowBlurEnabledListener(listener)
+                }
+            }
+            blurEnabledListener = null
+        }
         sheetContainerView?.animate()?.cancel()
         glowView?.stopAnimation()
         if (genJob?.isActive == true) {
@@ -316,10 +390,9 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
 
     private fun updateScreenBadge() {
         val label = when {
-            capturedAppLabel.isNotBlank() && capturedScreenshot != null -> "BlueOcean · $capturedAppLabel"
-            capturedAppLabel.isNotBlank() -> "BlueOcean · $capturedAppLabel"
-            capturedScreenContext.isNotBlank() -> "BlueOcean · Screen ready"
-            else -> "BlueOcean"
+            capturedAppLabel.isNotBlank() -> capturedAppLabel.replaceFirstChar { it.uppercase() }
+            capturedScreenContext.isNotBlank() -> "Screen ready"
+            else -> "Ready"
         }
         screenBadgeView?.text = label
     }
@@ -332,6 +405,18 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             )
             setBackgroundColor(Color.TRANSPARENT)
         }
+
+        // Full-screen Gemini/Siri luminous perimeter glow rendered OUTSIDE the floating capsule
+        val pelagic = PelagicGlowView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isClickable = false
+            isFocusable = false
+        }
+        glowView = pelagic
+        root.addView(pelagic)
 
         // Full-screen Circle to Search canvas (shown on demand)
         val circleOverlay = CircleToSearchOverlayView(
@@ -350,32 +435,37 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
         circleOverlayView = circleOverlay
 
-        // Minimal Gemini-style floating dark-glass bottom sheet
+        // Sleek frosted-glass floating capsule (Gemini / Apple Intelligence style)
+        val glassBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#E6061224"))
+            cornerRadius = dp(28).toFloat()
+            setStroke(dp(1), Color.parseColor("#7338BDF8"))
+        }
+        sheetGlassBg = glassBg
+
         val sheetContainer = FrameLayout(context).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM
             ).apply {
-                setMargins(dp(10), 0, dp(10), dp(10))
+                setMargins(dp(14), 0, dp(14), dp(14))
             }
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EB061328"))
-                cornerRadius = dp(26).toFloat()
-                setStroke(dp(1), Color.parseColor("#6638BDF8"))
-            }
+            background = glassBg
+            elevation = dp(14).toFloat()
             clipToOutline = true
             isClickable = true
             isFocusable = true
         }
         sheetContainerView = sheetContainer
+
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(sheetContainer) { view, insets ->
             val bars = insets.getInsets(
                 androidx.core.view.WindowInsetsCompat.Type.navigationBars() or
                     androidx.core.view.WindowInsetsCompat.Type.ime()
             )
             val lp = view.layoutParams as? FrameLayout.LayoutParams
-            val targetBottom = bars.bottom + dp(10)
+            val targetBottom = bars.bottom + dp(14)
             if (lp != null && lp.bottomMargin != targetBottom) {
                 lp.bottomMargin = targetBottom
                 view.requestLayout()
@@ -383,25 +473,16 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             insets
         }
 
-        val pelagic = PelagicGlowView(context).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        glowView = pelagic
-        sheetContainer.addView(pelagic)
-
         val contentCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            setPadding(dp(14), dp(10), dp(14), dp(12))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
         }
 
-        // Top row: compact status badge + Live + App + Close
+        // Top compact header strip: subtle glowing dot + context pill + minimal action pills
         val topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -410,9 +491,18 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
+        val statusDot = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#38BDF8"))
+            }
+        }
+        topRow.addView(statusDot)
+
         val badge = TextView(context).apply {
-            text = "BlueOcean"
-            setTextColor(Color.parseColor("#7DD3FC"))
+            text = "Ready"
+            setTextColor(Color.parseColor("#93C5FD"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -421,71 +511,43 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         screenBadgeView = badge
         topRow.addView(badge)
 
-        topRow.addView(makePillButton("Live", "#0284C7") {
+        topRow.addView(makeGlassChip("◎ Circle", "#2638BDF8", "#E0F2FE") {
+            startCircleToSearchMode()
+        })
+        topRow.addView(makeGlassChip("Screen", "#1FFFFFFF", "#E2E8F0") {
+            runAssistantQuery("Analyze what is on my screen right now and summarize the key points.")
+        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
+
+        topRow.addView(makeGlassChip("Live", "#330284C7", "#BAE6FD") {
             val intent = Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(EXTRA_LAUNCH_VOICE_CALL, true)
             }
             context.startActivity(intent)
             finish()
-        })
+        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
 
-        topRow.addView(makePillButton("App", "#1E3A8A") {
+        topRow.addView(makeGlassChip("App", "#1FFFFFFF", "#CBD5E1") {
             val intent = Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             context.startActivity(intent)
             finish()
-        }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
-        })
+        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
 
-        topRow.addView(makePillButton("✕", "#1E293B") { dismissWithAnimation() }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
-        })
+        topRow.addView(makeIconCircleButton(android.R.drawable.ic_menu_close_clear_cancel, "#1AFFFFFF", "#94A3B8") {
+            dismissWithAnimation()
+        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
+
         contentCol.addView(topRow)
-
-        // Slim action chips row
-        val chipsScroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        }
-        val chipsRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        chipsRow.addView(makePillButton("◎ Circle to Search", "#0369A1") {
-            startCircleToSearchMode()
-        })
-        chipsRow.addView(makePillButton("Analyze screen", "#0E294D") {
-            runAssistantQuery("Analyze what is on my screen right now and summarize key points.")
-        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
-        chipsRow.addView(makePillButton("Copy screen", "#0E294D") {
-            val txt = capturedScreenContext.ifBlank { ScreenInteractionBridge.readActiveScreenSummary(2400) }
-            if (txt.isNotBlank()) {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Screen Text", txt))
-                Toast.makeText(context, "Copied screen text", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(context, "No screen text captured", Toast.LENGTH_SHORT).show()
-            }
-        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
-        chipsRow.addView(makePillButton("Scroll", "#0E294D") {
-            proposeScreenAction(ScreenAction.ScrollDown, "Scroll down")
-        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
-        chipsScroll.addView(chipsRow)
-        contentCol.addView(chipsScroll)
 
         // Circle-to-Search preview card (hidden until user circles something)
         val circleCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#990A1C38"))
-                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#880A1C38"))
+                cornerRadius = dp(18).toFloat()
                 setStroke(dp(1), Color.parseColor("#4438BDF8"))
             }
             setPadding(dp(10), dp(10), dp(10), dp(10))
@@ -501,7 +563,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         val thumb = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply {
                 marginEnd = dp(10)
             }
         }
@@ -526,18 +588,16 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
-        val askBtn = makePillButton("Ask BlueOcean", "#0284C7") {
+        circleActions.addView(makeGlassChip("Explain", "#330284C7", "#E0F2FE") {
             val q = if (lastCircledText.isNotBlank()) {
                 "Explain what the user circled on screen: \"$lastCircledText\""
             } else {
                 "Explain what is on the circled part of the screen."
             }
             runAssistantQuery(q, forceWebSearch = lastCircledText.isNotBlank(), explicitSearchQuery = lastCircledText.ifBlank { null })
-        }
-        askBlueOceanBtn = askBtn
-        circleActions.addView(askBtn)
+        })
 
-        val visualBtn = makePillButton("Visual Match", "#1E3A8A") {
+        val visualBtn = makeGlassChip("Visual Match", "#261E3A8A", "#BAE6FD") {
             shareCropForVisualMatch()
         }.apply {
             (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
@@ -545,7 +605,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         visualMatchBtn = visualBtn
         circleActions.addView(visualBtn)
 
-        val copyCircledBtn = makePillButton("Copy", "#1E293B") {
+        circleActions.addView(makeGlassChip("Copy", "#1FFFFFFF", "#E2E8F0") {
             if (lastCircledText.isNotBlank()) {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Circled Text", lastCircledText))
@@ -553,27 +613,27 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             }
         }.apply {
             (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
-        }
-        circleActions.addView(copyCircledBtn)
+        })
         circleCard.addView(circleActions)
         circlePreviewCard = circleCard
         contentCol.addView(circleCard)
 
-        // Response ScrollView: GONE by default so overlay stays compact (~120dp) until results arrive
-        val maxRespHeight = (context.resources.displayMetrics.heightPixels * 0.40f).toInt().coerceIn(dp(140), dp(280))
-        val scrollBox = ScrollView(context).apply {
+        // Response ScrollView: properly capped via MaxHeightScrollView so long answers scroll smoothly
+        val maxRespHeight = (context.resources.displayMetrics.heightPixels * 0.42f).toInt().coerceIn(dp(150), dp(320))
+        val scrollBox = MaxHeightScrollView(context, maxRespHeight).apply {
             visibility = View.GONE
+            isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
         val respTv = TextView(context).apply {
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setLineSpacing(dp(3).toFloat(), 1.0f)
             setTextIsSelectable(true)
-            maxHeight = maxRespHeight
+            setPadding(dp(2), dp(2), dp(2), dp(4))
         }
         responseView = respTv
         scrollBox.addView(respTv)
@@ -598,10 +658,10 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         sourcesScroll = sourcesHScroll
         contentCol.addView(sourcesHScroll)
 
-        val copyResponseBtn = makePillButton("Copy Answer", "#1E293B") {
+        val copyResponseBtn = makeGlassChip("Copy Answer", "#1FFFFFFF", "#CBD5E1") {
             if (lastFinalAnswer.isNotBlank()) {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("BlueOcean Answer", lastFinalAnswer))
+                cm.setPrimaryClip(ClipData.newPlainText("Answer", lastFinalAnswer))
                 Toast.makeText(context, "Copied answer", Toast.LENGTH_SHORT).show()
             }
         }.apply {
@@ -621,8 +681,8 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
-        val execBtn = makePillButton("Confirm Action", "#0284C7") {
-            val act = pendingAction ?: return@makePillButton
+        val execBtn = makeGlassChip("Confirm Action", "#CC0284C7", "#FFFFFF") {
+            val act = pendingAction ?: return@makeGlassChip
             pendingAction = null
             confirmRow.visibility = View.GONE
             hide()
@@ -637,7 +697,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         confirmActionBtn = execBtn
         confirmRow.addView(execBtn)
 
-        confirmRow.addView(makePillButton("Cancel", "#334155") {
+        confirmRow.addView(makeGlassChip("Cancel", "#26FFFFFF", "#CBD5E1") {
             pendingAction = null
             confirmRow.visibility = View.GONE
         }.apply {
@@ -646,16 +706,16 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         actionConfirmRow = confirmRow
         contentCol.addView(confirmRow)
 
-        // Compact glass input capsule: EditText + Mic + Go
+        // Sleek Gemini/Siri floating glass input pill (~48dp inner height)
         val inputRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC091830"))
-                cornerRadius = dp(22).toFloat()
-                setStroke(dp(1), Color.parseColor("#6638BDF8"))
+                setColor(Color.parseColor("#800C1A33"))
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(1), Color.parseColor("#5538BDF8"))
             }
-            setPadding(dp(14), dp(4), dp(6), dp(4))
+            setPadding(dp(16), dp(4), dp(6), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -663,12 +723,12 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
 
         val edit = EditText(context).apply {
-            hint = "Ask BlueOcean…"
+            hint = "Ask anything…"
             setHintTextColor(Color.parseColor("#94A3B8"))
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             background = null
-            maxLines = 2
+            maxLines = 3
             imeOptions = EditorInfo.IME_ACTION_SEND
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -686,7 +746,8 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         inputField = edit
         inputRow.addView(edit)
 
-        inputRow.addView(makePillButton("Mic", "#1D4ED8") {
+        inputRow.addView(makeIconCircleButton(android.R.drawable.ic_btn_speak_now, "#331D4ED8", "#7DD3FC") {
+            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             voiceEngine?.startListening(
                 onPartial = { partial -> edit.setText(partial) },
                 onFinal = { finalText ->
@@ -696,9 +757,10 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             )
         })
 
-        inputRow.addView(makePillButton("Go", "#0EA5E9") {
+        inputRow.addView(makeIconCircleButton(android.R.drawable.ic_menu_send, "#CC0EA5E9", "#FFFFFF") {
             val q = edit.text.toString().trim()
             if (q.isNotEmpty()) {
+                it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 edit.setText("")
                 runAssistantQuery(q)
             }
@@ -724,7 +786,6 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             }
             return
         }
-        // Fallback: capture via AccessibilityService after hiding sheet for 1 frame
         ScreenInteractionBridge.captureScreenBitmap { bmp ->
             if (bmp != null) {
                 capturedScreenshot = bmp
@@ -756,11 +817,10 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
 
         if (extracted.isNotBlank()) {
             circleExtractedTv?.text = extracted
-            screenBadgeView?.text = "BlueOcean · “${extracted.take(24)}”"
-            // Direct Web + Image Search without forcing an unnecessary LLM pass first
+            screenBadgeView?.text = "“${extracted.take(24)}”"
             sourcesScroll?.visibility = View.GONE
             responseScrollBox?.visibility = View.VISIBLE
-            responseView?.text = "Searching web for “${extracted.take(40)}”…"
+            responseView?.text = "Searching live web for “${extracted.take(40)}”…"
             genJob?.cancel()
             genJob = scope.launch {
                 val outcome = withContext(Dispatchers.IO) {
@@ -777,12 +837,12 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                         "${s.title}\n${s.domain} · ${s.snippet.take(140)}"
                     }
                 } else {
-                    responseView?.text = "No web matches found for “${extracted.take(40)}”. Tap Ask BlueOcean or Visual Match."
+                    responseView?.text = "No web matches found for “${extracted.take(40)}”. Tap Explain or Visual Match."
                 }
             }
         } else {
             circleExtractedTv?.text = if (cropped != null) {
-                "Visual region selected — tap Visual Match or Ask BlueOcean."
+                "Visual region selected — tap Visual Match or Explain."
             } else {
                 "No text detected in selection. Tap Visual Match or type a query below."
             }
@@ -823,7 +883,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
         sourcesScroll?.visibility = View.VISIBLE
         sources.take(5).forEachIndexed { idx, src ->
-            val chip = makePillButton("${src.domain.take(16)} · ${src.title.take(20)}", "#0F294A") {
+            val chip = makeGlassChip("${src.domain.take(16)} · ${src.title.take(20)}", "#260F294A", "#BAE6FD") {
                 runCatching {
                     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(src.url)).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -838,26 +898,42 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
     }
 
-    private fun makePillButton(label: String, hexBg: String, onClick: () -> Unit): Button {
+    private fun makeGlassChip(label: String, hexBg: String, hexText: String, onClick: () -> Unit): Button {
         return Button(context).apply {
             text = label
             isAllCaps = false
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor(hexText))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             minHeight = 0
             minimumHeight = 0
             minWidth = 0
             minimumWidth = 0
-            setPadding(dp(11), dp(5), dp(11), dp(5))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(hexBg))
                 cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#26FFFFFF"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
             setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeIconCircleButton(iconRes: Int, hexBg: String, hexTint: String, onClick: (View) -> Unit): ImageButton {
+        return ImageButton(context).apply {
+            setImageResource(iconRes)
+            setColorFilter(Color.parseColor(hexTint))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor(hexBg))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            setOnClickListener { onClick(it) }
         }
     }
 
@@ -923,8 +999,21 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                 }
             }
 
+            val prefs = context.getSharedPreferences("blueocean_core_prefs", Context.MODE_PRIVATE)
+            val customPersona = prefs.getString("custom_persona", "").orEmpty()
+            val memoryEnabled = prefs.getBoolean("memory_enabled", true)
+            val memoriesBlock = if (memoryEnabled) {
+                withContext(Dispatchers.IO) {
+                    val database = db ?: return@withContext ""
+                    val all = database.listMemories()
+                    val (block, usedIds) = MemoryManager.buildMemoriesPromptBlock(all, query, BlueOceanCoreRuntime.loadedContextTokens)
+                    if (usedIds.isNotEmpty()) database.recordMemoryUsage(usedIds)
+                    block
+                }
+            } else ""
+
             val overlayTemplate = PromptBuilder.chatTemplateForModel(BlueOceanCoreRuntime.loadedModelId)
-            val allowTools = searchNeed != SearchDecision.NEVER_SEARCH || forceWebSearch
+            val allowTools = true
             var currentPrompt = PromptBuilder.buildChatPrompt(
                 userQuery = query,
                 thinkingLevel = ThinkingLevel.LOW,
@@ -933,7 +1022,9 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                 screenContext = screenCtx,
                 chatTemplate = overlayTemplate,
                 enableTools = allowTools,
-                includeScreenTools = true
+                includeScreenTools = true,
+                customPersona = customPersona,
+                memoriesBlock = memoriesBlock
             )
 
             var finalClean = ""
@@ -984,7 +1075,13 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                             responseView?.text = "Running ${toolCalls.first().name}…"
                         }
                         val results = toolCalls.map {
-                            ToolCallEngine.executeToolCall(it, BlueOceanCoreRuntime.searchEngine, SearchConfig(maxResults = 4))
+                            ToolCallEngine.executeToolCall(
+                                call = it,
+                                searchEngine = BlueOceanCoreRuntime.searchEngine,
+                                searchConfig = SearchConfig(maxResults = 4),
+                                context = context.applicationContext,
+                                db = if (memoryEnabled) db else null
+                            )
                         }
                         val newSources = results.flatMap { it.sources }
                         if (newSources.isNotEmpty()) {

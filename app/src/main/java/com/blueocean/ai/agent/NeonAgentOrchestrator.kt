@@ -174,24 +174,6 @@ object NeonAgentOrchestrator {
         return (parsed ?: 6).coerceIn(2, 12)
     }
 
-    fun decomposeSwarm(objective: String): List<PlannedSubTask> = listOf(
-        PlannedSubTask(
-            title = "Coordinator: Decompose \"$objective\"",
-            role = "Coordinator · Primary",
-            initialStatus = AgentTaskStatus.RUNNING
-        ),
-        PlannedSubTask(
-            title = "Worker: Retrieve & extract grounded evidence",
-            role = "Worker · Fast",
-            initialStatus = AgentTaskStatus.PENDING
-        ),
-        PlannedSubTask(
-            title = "Verifier: Cross-check inline citations & claims",
-            role = "Verifier · Strict",
-            initialStatus = AgentTaskStatus.PENDING
-        )
-    )
-
     fun buildGauntletSteps(objective: String, maxCycles: Int): List<PlannedSubTask> = listOf(
         PlannedSubTask(
             title = "Gauntlet Build: ${objective.take(64)}",
@@ -313,15 +295,26 @@ object NeonAgentOrchestrator {
         "\\b(build|create|generate|design|make|code|scaffold|animate|visualize|overlay|simulate|plot)\\b.{0,50}\\b(app|page|site|dashboard|canvas|html|ui|screen|component|script|tool|chart|tracker|game|visualizer|widget|animation|map|timeline|preview|file|report)\\b",
         RegexOption.IGNORE_CASE
     )
-    private val multiPartConnectorRegex = Regex(
-        "\\b(and\\s+then|then\\s+build|then\\s+create|then\\s+write|then\\s+summarize|and\\s+build|and\\s+create|and\\s+make|and\\s+generate|and\\s+design|and\\s+overlay|and\\s+summarize|plus\\s+a|along\\s+with|do\\s+research)\\b",
+    private val deepResearchIntentRegex = Regex(
+        "\\b(deep\\s+research|extensive\\s+research|thorough(?:ly)?\\s+research|comprehensive\\s+research|research\\s+(?:deeply|extensively|thoroughly)|do\\s+(?:deep|extensive|thorough)\\s+research|investigate\\s+(?:thoroughly|deeply|extensively)|full\\s+dossier|in[- ]depth\\s+(?:research|report|analysis|breakdown)|research\\s+the\\b|research\\s+about\\b)\\b",
         RegexOption.IGNORE_CASE
     )
+    private val detailedCanvasIntentRegex = Regex(
+        "\\b(detailed|thorough|extensive|comprehensive|high[- ]detail|rich|elaborate|animated\\s+timeline|interactive\\s+map|timeline\\s+map|2d\\s+animated)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isDeepResearchIntent(rawInput: String): Boolean =
+        deepResearchIntentRegex.containsMatchIn(rawInput)
+
+    fun isDetailedCanvasIntent(rawInput: String): Boolean =
+        detailedCanvasIntentRegex.containsMatchIn(rawInput)
 
     fun isSwarmIntent(rawInput: String): Boolean {
         val trimmed = rawInput.trim()
         if (trimmed.isBlank()) return false
         if (swarmIntentRegex.containsMatchIn(trimmed)) return true
+        if (deepResearchIntentRegex.containsMatchIn(trimmed)) return true
         return com.blueocean.ai.engine.CanvasPreviewEngine.detectCanvasIntent(trimmed).isCanvasRequest
     }
 
@@ -339,18 +332,27 @@ object NeonAgentOrchestrator {
         var cleaned = objective.trim()
             .replace(Regex("^/swarm\\s+", RegexOption.IGNORE_CASE), "")
             .replace(Regex("^(?:please\\s+)?(?:deploy\\s+(?:an?\\s+)?(?:agent\\s+)?swarm\\s+to\\s+|use\\s+agents?\\s+to\\s+|swarm\\s+this\\s+and\\s+)?", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\b(?:please\\s+)?(?:build|create|make|generate|design|render|draw|animate|visualize|visualise|code|write)\\s+(?:me\\s+)?(?:a|an|the)?\\s*(?:2d\\s+)?(?:interactive\\s+)?(?:animation|canvas|visualization|visualisation|diagram|illustration|web\\s*app|mini[- ]?app|dashboard|chart|graph|map|simulator|simulation|game|preview)\\s*(?:showing|of|depicting|illustrating|for|about)?\\b", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("^(?:please\\s+)?(?:do\\s+)?(?:deep|extensive|thorough|comprehensive)?\\s*(?:research|investigate)\\s+(?:as\\s+to|on|about|into|the)?\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\b(?:and\\s+)?(?:then\\s+)?(?:please\\s+)?(?:build|create|make|generate|design|render|draw|animate|visualize|visualise|code|write)\\s+(?:me\\s+)?(?:a|an|the)?\\s*(?:(?:2d|3d|detailed|thorough|interactive|animated|live|slidable|scrubbable|timeline)\\s+){0,5}(?:animation|canvas|visualization|visualisation|diagram|illustration|web\\s*app|mini[- ]?app|dashboard|chart|graph|map|timeline|simulator|simulation|game|preview)[^.!?]*", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("\\b(?:and\\s+)?overlay\\s+(?:them|it|this|that)?\\s*(?:onto|on)\\s+(?:a|an|the)?\\s*(?:interactive\\s+)?map\\b[^.!?]*", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("\\bbased\\s+on\\s+public(?:ly\\s+available)?\\s+data\\b", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("\\btheme\\s+it\\b[^.!?]*", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("\\b(?:and\\s+)?(?:allow|include|with|add)\\s+(?:a|an)?\\s*(?:slidable|interactive|scrubbable)?\\s*(?:time\\s*scale|timeline|slider|playback|controls?)\\b[^.!?]*", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("\\bdo\\s+research\\s+(?:as\\s+to|on|about|into)?\\b", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("[.!?]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         if (cleaned.length < 6) {
             cleaned = objective.replace(Regex("^/swarm\\s+", RegexOption.IGNORE_CASE), "").replace(Regex("\\s+"), " ").trim()
         }
-        return cleaned.take(120)
+        // Truncate only on a word boundary so queries never end mid-word
+        val words = cleaned.split(" ").filter { it.isNotBlank() }
+        val sb = StringBuilder()
+        for (w in words) {
+            if (sb.length + w.length + 1 > 110) break
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(w)
+        }
+        return sb.toString().ifBlank { cleaned.take(110) }
     }
 
     fun decomposeSwarmWorkers(objective: String): List<SwarmWorkerSpec> {

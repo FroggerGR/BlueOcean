@@ -63,9 +63,9 @@ data class StoredMessage(
 /**
  * Single-file SQLite WAL + FTS4 database (compatible with stock Android / Samsung SQLite)
  * storing persistent threads, messages + sources + hero web photos + generated file artifacts,
- * Swarm Task Board, learned user rules (/learn), and offline RAG knowledge chunks.
+ * Swarm Task Board, persistent User Memories (v7), learned rules, and offline RAG knowledge chunks.
  */
-class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", null, 6) {
+class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", null, 7) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -144,6 +144,39 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                 """.trimIndent()
             )
         }
+        createMemoriesTables(db)
+    }
+
+    private fun createMemoriesTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS user_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content TEXT NOT NULL,
+                normalized_content TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'facts',
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'user',
+                source_chat_id INTEGER,
+                token_count INTEGER NOT NULL DEFAULT 12,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_used_at INTEGER
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_category ON user_memories(category);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_pinned ON user_memories(is_pinned);")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_updated ON user_memories(updated_at);")
+        runCatching {
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS user_memories_fts
+                USING fts4(content, category);
+                """.trimIndent()
+            )
+        }
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -155,13 +188,260 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             runCatching { db.execSQL("ALTER TABLE threads ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'CHAT';") }
             runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '[]';") }
         }
-        if (oldVersion < 6) {
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN canvas_json TEXT NOT NULL DEFAULT ''") }
-        }
         if (oldVersion < 5) {
             runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN hero_photo_json TEXT NOT NULL DEFAULT '';") }
         }
+        if (oldVersion < 6) {
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN canvas_json TEXT NOT NULL DEFAULT ''") }
+        }
+        if (oldVersion < 7) {
+            createMemoriesTables(db)
+            // Migrate any legacy /learn rules into persistent user_memories
+            runCatching {
+                db.query("learned_skills", arrayOf("rule_text", "created_at"), null, null, null, null, "id ASC").use { c ->
+                    while (c.moveToNext()) {
+                        val rule = MemoryManager.sanitizeContent(c.getString(0))
+                        val created = c.getLong(1)
+                        if (rule.length >= 4) {
+                            val norm = MemoryManager.normalizeForDedup(rule)
+                            val cv = ContentValues().apply {
+                                put("content", rule)
+                                put("normalized_content", norm)
+                                put("category", "instructions")
+                                put("is_pinned", 1)
+                                put("source", "migrated")
+                                put("token_count", MemoryManager.estimateTokens(rule))
+                                put("use_count", 0)
+                                put("created_at", created)
+                                put("updated_at", created)
+                            }
+                            val id = db.insert("user_memories", null, cv)
+                            if (id > 0) {
+                                runCatching {
+                                    db.execSQL(
+                                        "INSERT INTO user_memories_fts(docid, content, category) VALUES (?, ?, ?)",
+                                        arrayOf(id, rule, "instructions")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    // ---- Persistent User Memories CRUD ----
+
+    fun listMemories(category: String? = null, limit: Int = 200): List<UserMemory> {
+        val out = mutableListOf<UserMemory>()
+        val sel = if (!category.isNullOrBlank() && category != "all") "category = ?" else null
+        val args = if (sel != null) arrayOf(category) else null
+        readableDatabase.query(
+            "user_memories",
+            null,
+            sel,
+            args,
+            null,
+            null,
+            "is_pinned DESC, updated_at DESC",
+            limit.toString()
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += cursorToMemory(c)
+            }
+        }
+        return out
+    }
+
+    fun searchMemories(query: String, limit: Int = 50): List<UserMemory> {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return listMemories(limit = limit)
+        val tokens = trimmed.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }.take(6)
+        if (tokens.isEmpty()) return listMemories(limit = limit)
+        val ftsQuery = tokens.joinToString(" OR ") { "$it*" }
+        val out = mutableListOf<UserMemory>()
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT m.*
+                FROM user_memories_fts f
+                JOIN user_memories m ON m.id = f.docid
+                WHERE user_memories_fts MATCH ?
+                ORDER BY m.is_pinned DESC, m.updated_at DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(ftsQuery, limit.toString())
+            ).use { c ->
+                while (c.moveToNext()) out += cursorToMemory(c)
+            }
+        }
+        if (out.isEmpty()) {
+            val like = "%${tokens.first()}%"
+            runCatching {
+                readableDatabase.rawQuery(
+                    """
+                    SELECT * FROM user_memories
+                    WHERE lower(content) LIKE ? OR lower(category) LIKE ?
+                    ORDER BY is_pinned DESC, updated_at DESC
+                    LIMIT ?
+                    """.trimIndent(),
+                    arrayOf(like, like, limit.toString())
+                ).use { c ->
+                    while (c.moveToNext()) out += cursorToMemory(c)
+                }
+            }
+        }
+        return out
+    }
+
+    fun saveMemory(
+        content: String,
+        category: String? = null,
+        isPinned: Boolean = false,
+        source: String = "user",
+        sourceChatId: Long? = null,
+        allowLongImport: Boolean = false
+    ): MemorySaveOutcome {
+        val clean = MemoryManager.sanitizeContent(content)
+        val rejection = MemoryManager.validateForSave(clean, allowLongImport = allowLongImport)
+        if (rejection != null) return MemorySaveOutcome.Rejected(rejection)
+
+        val norm = MemoryManager.normalizeForDedup(clean)
+        val existing = listMemories(limit = 300)
+        val (isExact, match) = MemoryManager.findDuplicateOrSimilar(norm, existing)
+        if (isExact && match != null) return MemorySaveOutcome.AlreadyExists(match)
+        if (match != null) return MemorySaveOutcome.SimilarExists(match)
+
+        val cat = if (!category.isNullOrBlank()) MemoryManager.sanitizeCategory(category) else MemoryManager.inferCategory(clean)
+        val now = System.currentTimeMillis()
+        val tok = MemoryManager.estimateTokens(clean)
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("content", clean)
+            put("normalized_content", norm)
+            put("category", cat)
+            put("is_pinned", if (isPinned) 1 else 0)
+            put("source", source)
+            if (sourceChatId != null) put("source_chat_id", sourceChatId)
+            put("token_count", tok)
+            put("use_count", 0)
+            put("created_at", now)
+            put("updated_at", now)
+        }
+        val id = db.insert("user_memories", null, cv)
+        if (id <= 0L) return MemorySaveOutcome.Rejected("Database insert failed.")
+        runCatching {
+            db.execSQL(
+                "INSERT INTO user_memories_fts(docid, content, category) VALUES (?, ?, ?)",
+                arrayOf(id, clean, cat)
+            )
+        }
+        return MemorySaveOutcome.Saved(
+            UserMemory(
+                id = id,
+                content = clean,
+                normalizedContent = norm,
+                category = cat,
+                isPinned = isPinned,
+                source = source,
+                sourceChatId = sourceChatId,
+                tokenCount = tok,
+                useCount = 0,
+                createdAtMs = now,
+                updatedAtMs = now
+            )
+        )
+    }
+
+    fun updateMemory(
+        id: Long,
+        newContent: String? = null,
+        newCategory: String? = null,
+        isPinned: Boolean? = null
+    ): Boolean {
+        val current = listMemories(limit = 400).firstOrNull { it.id == id } ?: return false
+        val clean = newContent?.let { MemoryManager.sanitizeContent(it) } ?: current.content
+        if (clean.length < 4) return false
+        val norm = MemoryManager.normalizeForDedup(clean)
+        val cat = newCategory?.let { MemoryManager.sanitizeCategory(it) } ?: current.category
+        val pinned = isPinned ?: current.isPinned
+        val now = System.currentTimeMillis()
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("content", clean)
+            put("normalized_content", norm)
+            put("category", cat)
+            put("is_pinned", if (pinned) 1 else 0)
+            put("token_count", MemoryManager.estimateTokens(clean))
+            put("updated_at", now)
+        }
+        val rows = db.update("user_memories", cv, "id = ?", arrayOf(id.toString()))
+        if (rows > 0) {
+            runCatching {
+                db.execSQL("DELETE FROM user_memories_fts WHERE docid = ?", arrayOf(id))
+                db.execSQL(
+                    "INSERT INTO user_memories_fts(docid, content, category) VALUES (?, ?, ?)",
+                    arrayOf(id, clean, cat)
+                )
+            }
+        }
+        return rows > 0
+    }
+
+    fun deleteMemory(id: Long): Boolean {
+        val db = writableDatabase
+        val rows = db.delete("user_memories", "id = ?", arrayOf(id.toString()))
+        runCatching { db.execSQL("DELETE FROM user_memories_fts WHERE docid = ?", arrayOf(id)) }
+        return rows > 0
+    }
+
+    fun clearAllMemories() {
+        val db = writableDatabase
+        db.delete("user_memories", null, null)
+        runCatching { db.execSQL("DELETE FROM user_memories_fts;") }
+    }
+
+    fun recordMemoryUsage(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val db = writableDatabase
+        runCatching {
+            db.beginTransaction()
+            try {
+                for (id in ids) {
+                    db.execSQL(
+                        "UPDATE user_memories SET use_count = use_count + 1, last_used_at = ? WHERE id = ?",
+                        arrayOf(now, id)
+                    )
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
+    private fun cursorToMemory(c: android.database.Cursor): UserMemory {
+        val chatIdx = c.getColumnIndex("source_chat_id")
+        val lastUsedIdx = c.getColumnIndex("last_used_at")
+        return UserMemory(
+            id = c.getLong(c.getColumnIndexOrThrow("id")),
+            content = c.getString(c.getColumnIndexOrThrow("content")),
+            normalizedContent = c.getString(c.getColumnIndexOrThrow("normalized_content")),
+            category = c.getString(c.getColumnIndexOrThrow("category")),
+            isPinned = c.getInt(c.getColumnIndexOrThrow("is_pinned")) == 1,
+            source = c.getString(c.getColumnIndexOrThrow("source")),
+            sourceChatId = if (chatIdx >= 0 && !c.isNull(chatIdx)) c.getLong(chatIdx) else null,
+            tokenCount = c.getInt(c.getColumnIndexOrThrow("token_count")),
+            useCount = c.getInt(c.getColumnIndexOrThrow("use_count")),
+            createdAtMs = c.getLong(c.getColumnIndexOrThrow("created_at")),
+            updatedAtMs = c.getLong(c.getColumnIndexOrThrow("updated_at")),
+            lastUsedAtMs = if (lastUsedIdx >= 0 && !c.isNull(lastUsedIdx)) c.getLong(lastUsedIdx) else null
+        )
+    }
+
+    // ---- Threads & Messages ----
 
     fun createThread(title: String, sessionMode: SessionMode = SessionMode.CHAT): Long {
         val now = System.currentTimeMillis()
@@ -380,11 +660,14 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
     }
 
     fun addLearnedSkill(ruleText: String) {
+        val clean = ruleText.trim()
         val cv = ContentValues().apply {
-            put("rule_text", ruleText.trim())
+            put("rule_text", clean)
             put("created_at", System.currentTimeMillis())
         }
         writableDatabase.insert("learned_skills", null, cv)
+        // Mirror /learn into persistent user_memories as a pinned instruction
+        saveMemory(clean, category = "instructions", isPinned = true, source = "chat")
     }
 
     fun listLearnedSkills(): List<String> {

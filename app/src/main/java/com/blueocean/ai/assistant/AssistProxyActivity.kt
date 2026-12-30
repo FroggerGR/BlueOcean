@@ -7,12 +7,15 @@ import android.os.Bundle
 import com.blueocean.ai.MainActivity
 
 /**
- * Lightweight translucent proxy for ACTION_ASSIST launches (e.g. Samsung One UI / fallback shortcuts).
- * Attempts to summon the floating VoiceInteractionSession if active, or opens MainActivity Voice Call cleanly.
+ * Lightweight zero-flash translucent proxy for ACTION_ASSIST launches (Samsung One UI / side-key).
+ * Summons the floating VoiceInteractionSession immediately without flashing MainActivity.
  */
 class AssistProxyActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -26,5 +29,8 @@ class AssistProxyActivity : Activity() {
             startActivity(fallback)
         }
         finish()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        }
     }
 }

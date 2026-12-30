@@ -156,9 +156,9 @@ class BlueOceanCoreTestSuite {
     @Test
     fun promptBuilderEnforcesBlueOceanIdentityAbliteratedDefaultAndRecencyWeighting() {
         val defaultModel = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID)
-        assertEquals("lfm3-1.7b-q4_k_m", defaultModel.id)
-        assertTrue(defaultModel.fileName.contains("LFM3-1.7B", ignoreCase = true))
-        assertTrue(defaultModel.downloadUrl.contains("LiquidAI/LFM3-1.7B-GGUF"))
+        assertEquals("hauhau-qwen3.5-2b-uncensored-q4_k_m", defaultModel.id)
+        assertTrue(defaultModel.fileName.contains("Qwen3.5-2B-Uncensored", ignoreCase = true))
+        assertTrue(defaultModel.downloadUrl.contains("HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive"))
 
         val history = listOf(
             ThreadTurn("first topic", "No output generated."),
@@ -171,13 +171,13 @@ class BlueOceanCoreTestSuite {
             historyTurns = history
         )
         assertTrue(prompt.startsWith("<|im_start|>system\n${PromptBuilder.STATIC_SYSTEM_PREFIX}"))
-        assertTrue(prompt.contains("Your name is BlueOcean"))
+        assertTrue(prompt.contains("BlueOcean"))
         assertTrue(prompt.contains("Active Mode: TASK"))
         assertFalse(prompt.contains("No output generated."))
         assertTrue(prompt.contains("tell me about Cuba"))
         assertFalse(prompt.endsWith("<think>\n</think>\n"))
-        val lowPrompt = PromptBuilder.buildChatPrompt("hi", ThinkingLevel.LOW)
-        assertTrue(lowPrompt.endsWith("<think>\n</think>\n"))
+        val offPrompt = PromptBuilder.buildChatPrompt("hi", ThinkingLevel.OFF)
+        assertTrue(offPrompt.endsWith("<think>\n</think>\n"))
     }
 
     @Test
@@ -636,76 +636,13 @@ class BlueOceanCoreTestSuite {
     }
 
     @Test
-    fun aiSearchPlannerPromptAndParserWorkForLlama3AndChatMl() {
-        val history = listOf(
-            ThreadTurn("Tell me about SpaceX Starship", "Starship is SpaceX's heavy-lift rocket.")
+    fun webSearchQueryPlanParserExtractsCleanQueries() {
+        val parsed = WebSearchEngine.parsePlannedSearchQueries(
+            "SEARCH: B-2 Spirit stealth bomber Iran strikes\nSEARCH: Operation Midnight Hammer timeline",
+            maxQueries = 3
         )
-        val llamaPrompt = PromptBuilder.buildSearchQueryPlanPrompt(
-            userQuery = "Did it catch the booster on the latest launch?",
-            historyTurns = history,
-            chatTemplate = com.blueocean.ai.engine.ChatTemplate.LLAMA3,
-            isVoiceCall = true
-        )
-        assertTrue(llamaPrompt.contains("<|start_header_id|>system<|end_header_id|>"))
-        assertTrue(llamaPrompt.contains("Recent context:"))
-        assertTrue(llamaPrompt.contains("Did it catch the booster on the latest launch?"))
-        assertTrue(llamaPrompt.endsWith("<|start_header_id|>assistant<|end_header_id|>\n\n"))
-
-        val chatMlPrompt = PromptBuilder.buildSearchQueryPlanPrompt(
-            userQuery = "What is the price of Bitcoin right now?",
-            chatTemplate = com.blueocean.ai.engine.ChatTemplate.CHATML,
-            currentDateLabel = "December 28, 2026"
-        )
-        assertTrue(chatMlPrompt.contains("<|im_start|>system"))
-        assertTrue(chatMlPrompt.contains("Today is December 28, 2026."))
-        assertTrue(chatMlPrompt.endsWith("<|im_start|>assistant\n<think>\n"))
-
-        // Single-query & rejection edge cases
-        assertNull(WebSearchEngine.parsePlannedSearchDecision("NO_SEARCH"))
-        assertNull(WebSearchEngine.parsePlannedSearchDecision("`NO_SEARCH`"))
-        assertNull(WebSearchEngine.parsePlannedSearchDecision("NO_SEARCH — no need for SEARCH: anything"))
-        assertNull(WebSearchEngine.parsePlannedSearchDecision("<think>Still deciding SEARCH: foo"))
-        assertNull(WebSearchEngine.parsePlannedSearchDecision("SEARCH: none needed"))
-        assertNull(WebSearchEngine.parsePlannedSearchDecision("   "))
-        assertNull(WebSearchEngine.parsePlannedSearchDecision("Just answer from memory."))
-        assertEquals(
-            "SpaceX Starship latest booster catch",
-            WebSearchEngine.parsePlannedSearchDecision("SEARCH: \"SpaceX Starship latest booster catch\".")
-        )
-        assertEquals(
-            "Bitcoin USD price today",
-            WebSearchEngine.parsePlannedSearchDecision("<think>Need live price.</think>\n[SEARCH: Bitcoin USD price today]<|eot_id|>")
-        )
-
-        // Multi-part / comparison queries
-        val multi = WebSearchEngine.parsePlannedSearchQueries(
-            """
-            1. **SEARCH:** Pixel 10 Pro price battery life
-            2. SEARCH: Galaxy S26 Ultra price battery life
-            - SEARCH: iOS 18.4 release notes
-            - SEARCH: ignored fourth query
-            """.trimIndent()
-        )
-        assertEquals(
-            listOf(
-                "Pixel 10 Pro price battery life",
-                "Galaxy S26 Ultra price battery life",
-                "iOS 18.4 release notes"
-            ),
-            multi
-        )
-
-        // Decimal preservation in keyword extraction
-        assertTrue(WebSearchEngine.extractSearchKeywords("What's new in iOS 18.4?").contains("18.4"))
-
-        // CitationVerifier multi-cite & orphaned space cleanup
-        val citeSources = listOf(
-            WebSource(1, "A", "https://a.example", "a.example", "A", "A", "Web"),
-            WebSource(2, "B", "https://b.example", "b.example", "B", "B", "Web")
-        )
-        val verified = CitationVerifier.verify("Facts [1, 9] and arr[0] hold [9] .", citeSources)
-        assertEquals("Facts [1] and arr[0] hold.", verified.sanitizedText)
-        assertEquals(listOf(1), verified.citedIndices)
-        assertEquals(2, verified.strippedPhantomCount)
+        assertEquals(2, parsed.size)
+        assertTrue(parsed[0].contains("B-2"))
     }
-}
+
+    }

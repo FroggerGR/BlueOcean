@@ -6,8 +6,11 @@ import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.blueocean.ai.BuildConfig
+import com.blueocean.ai.MainActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,6 +31,7 @@ enum class UpdatePhase {
     DOWNLOADING,
     VERIFYING,
     INSTALLING,
+    RESTART_READY,
     NEEDS_INSTALL_PERMISSION,
     UP_TO_DATE,
     ERROR
@@ -45,6 +49,7 @@ data class AppUpdateState(
             phase == UpdatePhase.DOWNLOADING ||
             phase == UpdatePhase.VERIFYING ||
             phase == UpdatePhase.INSTALLING ||
+            phase == UpdatePhase.RESTART_READY ||
             phase == UpdatePhase.NEEDS_INSTALL_PERMISSION
 }
 
@@ -58,12 +63,11 @@ data class GitHubReleaseInfo(
 )
 
 /**
- * Private GitHub Launch Auto-Updater for BlueOcean:
- * - Checks GET /repos/{owner}/{repo}/releases/latest on app launch (when configured)
- * - Uses host-scoped Authorization: Bearer <PAT> so 302 redirects to objects.githubusercontent.com
- *   never leak auth headers or fail with HTTP 400/403
+ * GitHub Launch Auto-Updater for BlueOcean:
+ * - Checks GET /repos/{owner}/{repo}/releases/latest on app launch
+ * - Host-scoped Authorization: Bearer <PAT> so 302 CDN redirects never leak auth headers
  * - Verifies packageName, versionCode, signing certificate match, and optional SHA-256
- * - Streams APK into Android PackageInstaller and restarts via MY_PACKAGE_REPLACED
+ * - Streams APK into PackageInstaller, cleans up temp APKs, and never hangs on "restarting…"
  */
 class GitHubAutoUpdater(private val context: Context) {
 
@@ -81,7 +85,34 @@ class GitHubAutoUpdater(private val context: Context) {
             _state.value = newState
         }
 
-        /** Pure unit-testable semver comparison: e.g., "v2.0.1" > "2.0.0-internal". */
+        fun dismissBanner() {
+            _state.value = AppUpdateState(phase = UpdatePhase.IDLE)
+        }
+
+        fun cleanupStaleApks(context: Context) {
+            runCatching {
+                val updateDir = File(context.noBackupFilesDir, "updates")
+                if (updateDir.exists()) {
+                    updateDir.listFiles()?.forEach { f ->
+                        if (f.isFile && f.name.endsWith(".apk", ignoreCase = true)) {
+                            f.delete()
+                        }
+                    }
+                }
+            }
+        }
+
+        fun restartApp(context: Context) {
+            val launchIntent = (context.packageManager.getLaunchIntentForPackage(context.packageName)
+                ?: Intent(context, MainActivity::class.java)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
+            dismissBanner()
+            runCatching { context.startActivity(launchIntent) }
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+
+        /** Pure unit-testable semver comparison: e.g., "v2.0.13" > "2.0.12". */
         fun isNewerVersion(remoteTag: String, currentVersionName: String): Boolean {
             val remoteParts = parseSemverParts(remoteTag)
             val currentParts = parseSemverParts(currentVersionName)
@@ -180,7 +211,6 @@ class GitHubAutoUpdater(private val context: Context) {
                 val req = chain.request()
                 val builder = req.newBuilder()
                     .header("User-Agent", "BlueOcean-Android/${BuildConfig.VERSION_NAME}")
-                // Host-scoped auth: NEVER send GitHub PAT to redirected S3/CDN hosts
                 if (token.isNotBlank() && req.url.host.equals("api.github.com", ignoreCase = true)) {
                     builder.header("Authorization", "Bearer $token")
                     builder.header("X-GitHub-Api-Version", "2022-11-28")
@@ -198,7 +228,7 @@ class GitHubAutoUpdater(private val context: Context) {
                 publishState(
                     AppUpdateState(
                         phase = UpdatePhase.ERROR,
-                        statusText = "Set your private GitHub repo (owner/repo) & token in Controls."
+                        statusText = "Set your GitHub repo (owner/repo) in Controls."
                     )
                 )
             }
@@ -246,6 +276,7 @@ class GitHubAutoUpdater(private val context: Context) {
         }
 
         if (!isNewerVersion(release.tagName, BuildConfig.VERSION_NAME)) {
+            cleanupStaleApks(context)
             if (manualTrigger) {
                 publishState(AppUpdateState(UpdatePhase.UP_TO_DATE, "Up to date (v${BuildConfig.VERSION_NAME})."))
             }
@@ -302,10 +333,10 @@ class GitHubAutoUpdater(private val context: Context) {
                 }
             }
             true
-        }.onFailure { err ->
-            Log.e(TAG, "APK download failed: ${err.message}", err)
+        }.onFailure { dlErr ->
+            Log.e(TAG, "APK download failed: ${dlErr.message}", dlErr)
             apkFile.delete()
-            publishState(AppUpdateState(UpdatePhase.ERROR, "Update download failed: ${err.message}"))
+            publishState(AppUpdateState(UpdatePhase.ERROR, "Update download failed: ${dlErr.message}"))
         }.getOrDefault(false)
 
         if (!downloadOk) return@withContext
@@ -319,7 +350,6 @@ class GitHubAutoUpdater(private val context: Context) {
             )
         )
 
-        // Optional SHA-256 verification when release includes a .sha256 asset
         if (!release.sha256AssetUrl.isNullOrBlank()) {
             val expectedSha = runCatching {
                 val req = Request.Builder()
@@ -381,7 +411,7 @@ class GitHubAutoUpdater(private val context: Context) {
         publishState(
             AppUpdateState(
                 phase = UpdatePhase.INSTALLING,
-                statusText = "Installing BlueOcean $versionLabel — restarting when ready…",
+                statusText = "Installing BlueOcean $versionLabel…",
                 progress = 1f,
                 targetVersion = versionLabel
             )
@@ -410,6 +440,19 @@ class GitHubAutoUpdater(private val context: Context) {
                 val pendingIntent = PendingIntent.getBroadcast(context, sessionId, intent, flags)
                 session.commit(pendingIntent.intentSender)
             }
+            // 15-second watchdog so the banner can NEVER stay stuck on "Installing…" if OS defers restart
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (sharedState.value.phase == UpdatePhase.INSTALLING) {
+                    publishState(
+                        AppUpdateState(
+                            phase = UpdatePhase.RESTART_READY,
+                            statusText = "Update ready — tap Restart Now to finish.",
+                            progress = 1f,
+                            targetVersion = versionLabel
+                        )
+                    )
+                }
+            }, 15_000L)
         }.onFailure { err ->
             Log.e(TAG, "PackageInstaller commit failed: ${err.message}", err)
             publishState(AppUpdateState(UpdatePhase.ERROR, "Install failed: ${err.message}"))

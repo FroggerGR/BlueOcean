@@ -20,49 +20,69 @@ data class SwarmModelProfile(
     val topK: Int
 ) {
     companion object {
-        fun forModelId(modelId: String): SwarmModelProfile {
+        fun forModelId(
+            modelId: String,
+            isDetailedCanvas: Boolean = false,
+            isDeepResearch: Boolean = false
+        ): SwarmModelProfile {
             val id = modelId.lowercase()
-            return when {
+            val base = when {
                 id.contains("lfm") -> SwarmModelProfile(
-                    builderMaxTokens = 2048,
-                    repairMaxTokens = 1536,
-                    synthesisMaxTokens = 512,
+                    builderMaxTokens = 2400,
+                    repairMaxTokens = 1800,
+                    synthesisMaxTokens = 768,
                     builderTemperature = 0.22f,
                     repairTemperature = 0.18f,
                     synthesisTemperature = 0.50f,
-                    topP = 0.82f,
-                    topK = 20
-                )
-                id.contains("0.8b") -> SwarmModelProfile(
-                    builderMaxTokens = 1400,
-                    repairMaxTokens = 1024,
-                    synthesisMaxTokens = 384,
-                    builderTemperature = 0.25f,
-                    repairTemperature = 0.18f,
-                    synthesisTemperature = 0.55f,
-                    topP = 0.84f,
+                    topP = 0.85f,
                     topK = 24
                 )
+                id.contains("9b") -> SwarmModelProfile(
+                    builderMaxTokens = 3072,
+                    repairMaxTokens = 2048,
+                    synthesisMaxTokens = 1280,
+                    builderTemperature = 0.30f,
+                    repairTemperature = 0.20f,
+                    synthesisTemperature = 0.65f,
+                    topP = 0.90f,
+                    topK = 32
+                )
+                id.contains("4b") -> SwarmModelProfile(
+                    builderMaxTokens = 2800,
+                    repairMaxTokens = 2048,
+                    synthesisMaxTokens = 1024,
+                    builderTemperature = 0.28f,
+                    repairTemperature = 0.20f,
+                    synthesisTemperature = 0.62f,
+                    topP = 0.88f,
+                    topK = 28
+                )
                 else -> SwarmModelProfile(
-                    builderMaxTokens = 2048,
-                    repairMaxTokens = 1536,
-                    synthesisMaxTokens = 560,
+                    builderMaxTokens = 2400,
+                    repairMaxTokens = 1800,
+                    synthesisMaxTokens = 896,
                     builderTemperature = 0.28f,
                     repairTemperature = 0.20f,
                     synthesisTemperature = 0.60f,
                     topP = 0.86f,
-                    topK = 28
+                    topK = 24
                 )
             }
+            return base.copy(
+                builderMaxTokens = if (isDetailedCanvas) maxOf(base.builderMaxTokens, 3600) else base.builderMaxTokens,
+                repairMaxTokens = if (isDetailedCanvas) maxOf(base.repairMaxTokens, 2400) else base.repairMaxTokens,
+                synthesisMaxTokens = if (isDeepResearch) maxOf(base.synthesisMaxTokens, 1600) else base.synthesisMaxTokens
+            )
         }
     }
 }
 
 /**
  * Executes a decomposed SwarmWorkerSpec list:
- * - Phase 1 (IO_PARALLEL): Web Research + Fact/Timeline Extraction run concurrently via async/awaitAll.
- * - Phase 2 (LLM_SERIALIZED): Canvas Builder (with 1-pass LLM self-repair on detected code defects)
- *   and Synthesis run strictly sequentially through the injected serialized LLM runner.
+ * - Phase 1 (IO_PARALLEL): Wave-1 Web Research (2-6 sub-queries depending on Deep Research / Think Level),
+ *   optional Wave-2 Gap-Filling verification queries, and source-diverse Fact/Timeline Extraction.
+ * - Phase 2 (LLM_SERIALIZED): Optional 2-stage Canvas Architecture Blueprint -> Full Canvas Build
+ *   (with 1-pass LLM self-repair on detected defects) -> Final Cited Synthesis.
  */
 class SwarmExecutor(
     private val searchFn: suspend (query: String) -> Pair<List<WebSource>, List<WebPhoto>>,
@@ -78,7 +98,12 @@ class SwarmExecutor(
         defect: String,
         sourcesBlock: String,
         extractedFactsBlock: String
-    ) -> Pair<String, Double>)? = null
+    ) -> Pair<String, Double>)? = null,
+    private val isDeepResearch: Boolean = false,
+    private val isDetailedCanvas: Boolean = false,
+    private val desiredSubQueryCount: Int = if (isDeepResearch) 5 else 2,
+    private val gapQueryFn: (suspend (objective: String, currentFacts: String) -> List<String>)? = null,
+    private val architectureFn: (suspend (worker: SwarmWorkerSpec, extractedFactsBlock: String) -> String)? = null
 ) {
     suspend fun execute(
         workers: List<SwarmWorkerSpec>,
@@ -114,7 +139,7 @@ class SwarmExecutor(
 
         emit()
 
-        // Phase 1: Parallel IO workers
+        // Phase 1: Parallel IO workers (Wave 1 + optional Wave 2 Deep Research Gap-Filling)
         val researchWorker = workers.firstOrNull { it.role == SwarmWorkerRole.WEB_RESEARCH }
         val extractorWorker = workers.firstOrNull { it.role == SwarmWorkerRole.FACT_TIMELINE_EXTRACTOR }
 
@@ -124,12 +149,21 @@ class SwarmExecutor(
         var searchFailed = false
 
         if (researchWorker != null) {
-            updateWorker(researchWorker.id, AgentTaskStatus.RUNNING, 0.25f, "Searching live web…")
+            val targetSubQueries = desiredSubQueryCount.coerceIn(2, 6)
+            val maxTotalSources = if (isDeepResearch) 14 else 8
+            val maxFacts = if (isDeepResearch) 14 else 8
+
+            updateWorker(
+                researchWorker.id,
+                AgentTaskStatus.RUNNING,
+                0.20f,
+                if (isDeepResearch) "Deep Research Wave 1 ($targetSubQueries queries)…" else "Searching live web…"
+            )
             if (extractorWorker != null) {
                 updateWorker(extractorWorker.id, AgentTaskStatus.RUNNING, 0.15f, "Waiting on sources…")
             }
 
-            val subQueries = buildSubQueries(researchWorker.queryOrObjective)
+            val subQueries = buildSubQueries(researchWorker.queryOrObjective, maxQueries = targetSubQueries)
             val pairResults = coroutineScope {
                 subQueries.map { sq ->
                     async(Dispatchers.IO) {
@@ -141,27 +175,66 @@ class SwarmExecutor(
             val mergedSources = mutableListOf<WebSource>()
             val seenUrls = HashSet<String>()
             val mergedPhotos = mutableListOf<WebPhoto>()
-            for (res in pairResults.filterNotNull()) {
-                for (src in res.first) {
-                    val key = src.url.lowercase().substringBefore("#").trimEnd('/')
-                    if (seenUrls.add(key)) mergedSources += src
+            fun mergeBatch(batch: List<Pair<List<WebSource>, List<WebPhoto>>?>) {
+                for (res in batch.filterNotNull()) {
+                    for (src in res.first) {
+                        val key = src.url.lowercase().substringBefore("#").trimEnd('/')
+                        if (seenUrls.add(key)) mergedSources += src
+                    }
+                    mergedPhotos += res.second
                 }
-                mergedPhotos += res.second
             }
-            allSources = mergedSources.take(8).mapIndexed { idx, s -> s.copy(index = idx + 1) }
-            allPhotos = mergedPhotos.distinctBy { it.imageUrl }.take(3)
+            mergeBatch(pairResults)
+
+            // Wave 2: Automatic Gap-Filling for Deep Research
+            if (isDeepResearch && gapQueryFn != null && mergedSources.size < maxTotalSources) {
+                updateWorker(
+                    researchWorker.id,
+                    AgentTaskStatus.RUNNING,
+                    0.65f,
+                    "Wave 1: ${mergedSources.size} sources · Checking gaps…"
+                )
+                val wave1Facts = extractFactsAndTimeline(
+                    mergedSources.take(8).mapIndexed { i, s -> s.copy(index = i + 1) },
+                    maxFacts = 8
+                )
+                val followUpQueries = runCatching { gapQueryFn.invoke(researchWorker.queryOrObjective, wave1Facts) }
+                    .getOrDefault(emptyList())
+                    .filter { it.length >= 3 }
+                    .distinctBy { it.lowercase() }
+                    .take(3)
+                if (followUpQueries.isNotEmpty()) {
+                    updateWorker(
+                        researchWorker.id,
+                        AgentTaskStatus.RUNNING,
+                        0.82f,
+                        "Deep Research Wave 2 (${followUpQueries.size} gap queries)…"
+                    )
+                    val wave2Results = coroutineScope {
+                        followUpQueries.map { fq ->
+                            async(Dispatchers.IO) {
+                                runCatching { searchFn(fq) }.getOrNull()
+                            }
+                        }.awaitAll()
+                    }
+                    mergeBatch(wave2Results)
+                }
+            }
+
+            allSources = mergedSources.take(maxTotalSources).mapIndexed { idx, s -> s.copy(index = idx + 1) }
+            allPhotos = mergedPhotos.distinctBy { it.imageUrl }.take(4)
             searchFailed = allSources.isEmpty()
 
             updateWorker(
                 researchWorker.id,
                 AgentTaskStatus.VERIFIED,
                 1.0f,
-                if (searchFailed) "No live sources found" else "${allSources.size} sources found",
+                if (searchFailed) "No live sources found" else "${allSources.size} sources gathered",
                 notifyDone = true
             )
 
             if (extractorWorker != null) {
-                extractedFactsBlock = extractFactsAndTimeline(allSources, maxFacts = 8)
+                extractedFactsBlock = extractFactsAndTimeline(allSources, maxFacts = maxFacts)
                 val factCount = extractedFactsBlock.lines().count { it.startsWith("- ") }
                 updateWorker(
                     extractorWorker.id,
@@ -173,8 +246,9 @@ class SwarmExecutor(
             }
         }
 
+        val perSourceChars = if (isDeepResearch) 540 else 750
         val sourcesBlock = allSources.joinToString("\n\n") { s ->
-            "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(750)}"
+            "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(perSourceChars)}"
         }
 
         // Phase 2: Serialized local LLM workers
@@ -183,21 +257,37 @@ class SwarmExecutor(
         var lastTps = 0.0
 
         if (builderWorker != null) {
-            updateWorker(builderWorker.id, AgentTaskStatus.RUNNING, 0.35f, "Coding interactive canvas from scratch…")
-            val (built, tps) = generateFn(builderWorker, sourcesBlock, extractedFactsBlock, "")
+            var enrichedFacts = extractedFactsBlock
+            // Stage 1 (Detailed Canvas): Architecture Blueprint before full code build
+            if (isDetailedCanvas && architectureFn != null) {
+                updateWorker(builderWorker.id, AgentTaskStatus.RUNNING, 0.22f, "Designing visual architecture spec…")
+                val blueprint = runCatching { architectureFn.invoke(builderWorker, extractedFactsBlock) }.getOrDefault("")
+                if (blueprint.isNotBlank()) {
+                    enrichedFacts = buildString {
+                        if (extractedFactsBlock.isNotBlank()) {
+                            append(extractedFactsBlock).append("\n\n")
+                        }
+                        append("Visual Architecture Blueprint (follow layers & coordinates strictly):\n")
+                        append(blueprint.take(1400))
+                    }
+                }
+            }
+
+            updateWorker(builderWorker.id, AgentTaskStatus.RUNNING, 0.45f, "Coding interactive canvas from scratch…")
+            val (built, tps) = generateFn(builderWorker, sourcesBlock, enrichedFacts, "")
             buildOutput = built
             if (tps > 0.1) lastTps = tps
 
             val initialDefect = CanvasPreviewEngine.detectCodeDefects(buildOutput)
             var finalDefect = initialDefect
             if (initialDefect != null && repairFn != null) {
-                updateWorker(builderWorker.id, AgentTaskStatus.RUNNING, 0.72f, "Self-repairing code defect…")
+                updateWorker(builderWorker.id, AgentTaskStatus.RUNNING, 0.78f, "Self-repairing code defect…")
                 val (repaired, repairTps) = repairFn.invoke(
                     builderWorker,
                     buildOutput,
                     initialDefect,
                     sourcesBlock,
-                    extractedFactsBlock
+                    enrichedFacts
                 )
                 if (repairTps > 0.1) lastTps = repairTps
                 if (repaired.isNotBlank()) {
@@ -224,7 +314,12 @@ class SwarmExecutor(
 
         val synthesisWorker = workers.firstOrNull { it.role == SwarmWorkerRole.SYNTHESIS }
         val finalAnswer = if (synthesisWorker != null) {
-            updateWorker(synthesisWorker.id, AgentTaskStatus.RUNNING, 0.45f, "Synthesizing response…")
+            updateWorker(
+                synthesisWorker.id,
+                AgentTaskStatus.RUNNING,
+                0.45f,
+                if (isDeepResearch) "Synthesizing cited research dossier…" else "Synthesizing response…"
+            )
             val (synth, tps) = generateFn(synthesisWorker, sourcesBlock, extractedFactsBlock, buildOutput)
             if (tps > 0.1) lastTps = tps
             updateWorker(
@@ -254,23 +349,45 @@ class SwarmExecutor(
         )
     }
 
-    private fun buildSubQueries(objective: String): List<String> {
+    private fun buildSubQueries(objective: String, maxQueries: Int = 2): List<String> {
         val subject = NeonAgentOrchestrator.cleanResearchSubject(objective).ifBlank {
             objective
                 .replace(Regex("^/swarm\\s+", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("\\s+"), " ")
                 .trim()
-        }.take(95)
+        }
         if (subject.isBlank()) return emptyList()
         val keywords = com.blueocean.ai.search.WebSearchEngine.extractSearchKeywords(subject).ifBlank { subject }
-        val secondarySuffix = when {
-            Regex("\\b(flight|plane|bomber|strike|route|map|ship|launch|attack|mission)\\b", RegexOption.IGNORE_CASE)
-                .containsMatchIn(subject) -> "timeline origin location details"
-            Regex("\\b(price|market|stock|rate|gdp|population|stats|data|chart)\\b", RegexOption.IGNORE_CASE)
-                .containsMatchIn(subject) -> "latest figures statistics breakdown"
-            else -> "key facts timeline details"
+        val isEventOrMilitary = Regex("\\b(flight|plane|bomber|strike|striked|struck|bombing|route|map|ship|launch|attack|mission|iran|war)\\b", RegexOption.IGNORE_CASE)
+            .containsMatchIn(subject)
+        val isQuantOrMarket = Regex("\\b(price|market|stock|rate|gdp|population|stats|data|chart|benchmark)\\b", RegexOption.IGNORE_CASE)
+            .containsMatchIn(subject)
+
+        val candidates = mutableListOf<String>()
+        candidates += keywords
+        when {
+            isEventOrMilitary -> {
+                candidates += "$keywords timeline dates locations"
+                candidates += "$keywords official report details targets"
+                candidates += "$keywords origin route aircraft mission"
+                candidates += "$keywords aftermath analysis reaction"
+                candidates += "$keywords primary sources news"
+            }
+            isQuantOrMarket -> {
+                candidates += "$keywords latest figures statistics breakdown"
+                candidates += "$keywords primary data official report"
+                candidates += "$keywords comparison trends 2025 2026"
+                candidates += "$keywords analysis limitations caveats"
+            }
+            else -> {
+                candidates += "$keywords key facts timeline details"
+                candidates += "$keywords primary sources official report"
+                candidates += "$keywords in-depth analysis technical breakdown"
+                candidates += "$keywords counterarguments caveats limitations"
+                candidates += "$keywords latest updates 2025 2026"
+            }
         }
-        return listOf(keywords, "$keywords $secondarySuffix").distinct()
+        return candidates.distinct().take(maxQueries.coerceIn(1, 6))
     }
 
     companion object {

@@ -16,8 +16,9 @@ enum class InferenceOwner { NONE, INTERACTIVE, BACKGROUND_PROJECT }
 /**
  * Process-wide singleton sharing the loaded local llama.cpp model across MainActivity,
  * Live Voice Call, Background Agentic Projects, and the system-wide VoiceInteractionSession overlay.
- * Provides atomic cooperative preemption, thermal-aware Snapdragon thread scaling, and instant
- * user-selectable model switching so Voice Call works with whichever local AI model is installed.
+ * Provides atomic cooperative preemption, thermal-aware Snapdragon thread scaling, dynamic
+ * hardware-pushing context reloads (up to 16K on flagship 16GB Snapdragon devices), and instant
+ * user-selectable model switching.
  */
 object BlueOceanCoreRuntime {
     val llamaBridge = NativeLlamaBridge()
@@ -26,6 +27,7 @@ object BlueOceanCoreRuntime {
 
     val waitingInteractiveCount = AtomicInteger(0)
     val preemptRequested = AtomicBoolean(false)
+    private val legacyPurgeDone = AtomicBoolean(false)
 
     @Volatile
     var activeInferenceOwner: InferenceOwner = InferenceOwner.NONE
@@ -33,6 +35,10 @@ object BlueOceanCoreRuntime {
 
     @Volatile
     var loadedModelId: String? = null
+        private set
+
+    @Volatile
+    var loadedContextTokens: Int = 4096
         private set
 
     @Volatile
@@ -45,6 +51,26 @@ object BlueOceanCoreRuntime {
         return cachedProfile ?: SnapdragonProfileDetector.detect(context.applicationContext).also {
             cachedProfile = it
         }
+    }
+
+    /**
+     * Maximum safe context window for this device's RAM class.
+     * Unlocks 16,384 tokens on 16GB+ flagships and 8,192 tokens on 12GB flagships.
+     */
+    fun safeMaxContextTokens(profile: DeviceHardwareProfile): Int = when {
+        profile.totalRamGb >= 14.0 -> 16384
+        profile.totalRamGb >= 10.0 -> 8192
+        profile.totalRamGb >= 7.5 -> 6144
+        else -> profile.recommendedContextTokens.coerceAtLeast(4096)
+    }
+
+    fun resolveTargetContextTokens(
+        profile: DeviceHardwareProfile,
+        requestedContextTokens: Int?
+    ): Int {
+        val ceiling = safeMaxContextTokens(profile)
+        val raw = requestedContextTokens?.takeIf { it > 0 } ?: profile.recommendedContextTokens
+        return raw.coerceIn(2048, ceiling)
     }
 
     fun attachThermalController(controller: ThermalController) {
@@ -105,14 +131,22 @@ object BlueOceanCoreRuntime {
     suspend fun ensureModelLoaded(
         context: Context,
         preferredModelId: String? = null,
+        requestedContextTokens: Int? = null,
         onProgress: ((ModelInstallProgress) -> Unit)? = null
     ): Boolean = inferenceMutex.withLock {
-        if (llamaBridge.isModelLoaded() && (preferredModelId == null || loadedModelId == preferredModelId)) {
-            return@withLock true
-        }
         val appCtx = context.applicationContext
         val profile = hardwareProfile(appCtx)
         val installer = ModelInstaller(appCtx)
+        if (legacyPurgeDone.compareAndSet(false, true)) {
+            runCatching { installer.purgeUnsupportedModels() }
+        }
+
+        val targetCtx = resolveTargetContextTokens(profile, requestedContextTokens)
+        val alreadyMatchesModel = llamaBridge.isModelLoaded() &&
+            (preferredModelId == null || loadedModelId == preferredModelId)
+        if (alreadyMatchesModel && loadedContextTokens >= targetCtx) {
+            return@withLock true
+        }
 
         val preferredSpec = preferredModelId?.let { ModelCatalog.byId(it) }?.takeIf { installer.isInstalled(it) }
         val bestSpec = preferredSpec ?: installer.bestInstalledModel(profile)
@@ -126,33 +160,76 @@ object BlueOceanCoreRuntime {
 
         val ok = llamaBridge.loadModel(
             modelPath = modelFile.absolutePath,
-            nCtx = profile.recommendedContextTokens,
+            nCtx = targetCtx,
             nThreads = computeEffectiveThreads(profile),
             nBatch = profile.generation.optimalBatchSize,
             useMmap = profile.useMmapDefault
         )
         if (ok) {
             loadedModelId = targetId
+            loadedContextTokens = targetCtx
         }
         ok
     }
 
-    /** Explicitly switches the active local AI model (used by both Chat and Live Voice Call). */
-    suspend fun switchActiveModel(context: Context, spec: ModelSpec): Boolean = withInteractivePriority {
-        if (loadedModelId == spec.id && llamaBridge.isModelLoaded()) return@withInteractivePriority true
+    /**
+     * Dynamically reloads the active model when the user switches to Extra High thinking
+     * or raises Max Context in Settings beyond the currently loaded KV cache size.
+     */
+    suspend fun ensureContextCapacity(
+        context: Context,
+        targetContextTokens: Int
+    ): Boolean = withInteractivePriority {
         val appCtx = context.applicationContext
-        val installer = ModelInstaller(appCtx)
-        if (!installer.isInstalled(spec)) return@withInteractivePriority false
         val profile = hardwareProfile(appCtx)
+        val clamped = resolveTargetContextTokens(profile, targetContextTokens)
+        if (llamaBridge.isModelLoaded() && loadedContextTokens == clamped) {
+            return@withInteractivePriority true
+        }
+        val activeId = loadedModelId ?: ModelCatalog.BUNDLED_MODEL_ID
+        val installer = ModelInstaller(appCtx)
+        val spec = ModelCatalog.byId(activeId)?.takeIf { installer.isInstalled(it) }
+            ?: installer.bestInstalledModel(profile)
+            ?: return@withInteractivePriority false
+
         val ok = llamaBridge.loadModel(
             modelPath = installer.modelFile(spec).absolutePath,
-            nCtx = profile.recommendedContextTokens,
+            nCtx = clamped,
             nThreads = computeEffectiveThreads(profile),
             nBatch = profile.generation.optimalBatchSize,
             useMmap = profile.useMmapDefault
         )
         if (ok) {
             loadedModelId = spec.id
+            loadedContextTokens = clamped
+        }
+        ok
+    }
+
+    /** Explicitly switches the active local AI model (used by both Chat and Live Voice Call). */
+    suspend fun switchActiveModel(
+        context: Context,
+        spec: ModelSpec,
+        requestedContextTokens: Int? = null
+    ): Boolean = withInteractivePriority {
+        val appCtx = context.applicationContext
+        val profile = hardwareProfile(appCtx)
+        val targetCtx = resolveTargetContextTokens(profile, requestedContextTokens)
+        if (loadedModelId == spec.id && llamaBridge.isModelLoaded() && loadedContextTokens == targetCtx) {
+            return@withInteractivePriority true
+        }
+        val installer = ModelInstaller(appCtx)
+        if (!installer.isInstalled(spec)) return@withInteractivePriority false
+        val ok = llamaBridge.loadModel(
+            modelPath = installer.modelFile(spec).absolutePath,
+            nCtx = targetCtx,
+            nThreads = computeEffectiveThreads(profile),
+            nBatch = profile.generation.optimalBatchSize,
+            useMmap = profile.useMmapDefault
+        )
+        if (ok) {
+            loadedModelId = spec.id
+            loadedContextTokens = targetCtx
         }
         ok
     }
@@ -161,28 +238,34 @@ object BlueOceanCoreRuntime {
      * Non-blocking hot-swap to a newly provisioned flagship model ONLY when the engine is completely idle.
      * Never interrupts an active voice call or chat generation.
      */
-    suspend fun hotSwapModelIfIdle(context: Context, spec: ModelSpec): Boolean {
-        if (loadedModelId == spec.id && llamaBridge.isModelLoaded()) return true
+    suspend fun hotSwapModelIfIdle(
+        context: Context,
+        spec: ModelSpec,
+        requestedContextTokens: Int? = null
+    ): Boolean {
+        val appCtx = context.applicationContext
+        val profile = hardwareProfile(appCtx)
+        val targetCtx = resolveTargetContextTokens(profile, requestedContextTokens)
+        if (loadedModelId == spec.id && llamaBridge.isModelLoaded() && loadedContextTokens == targetCtx) return true
         if (waitingInteractiveCount.get() > 0 || preemptRequested.get() || activeInferenceOwner != InferenceOwner.NONE) {
             return false
         }
-        val appCtx = context.applicationContext
         val installer = ModelInstaller(appCtx)
         if (!installer.isInstalled(spec)) return false
 
         if (!inferenceMutex.tryLock()) return false
         return try {
-            if (loadedModelId == spec.id && llamaBridge.isModelLoaded()) return true
-            val profile = hardwareProfile(appCtx)
+            if (loadedModelId == spec.id && llamaBridge.isModelLoaded() && loadedContextTokens == targetCtx) return true
             val ok = llamaBridge.loadModel(
                 modelPath = installer.modelFile(spec).absolutePath,
-                nCtx = profile.recommendedContextTokens,
+                nCtx = targetCtx,
                 nThreads = computeEffectiveThreads(profile),
                 nBatch = profile.generation.optimalBatchSize,
                 useMmap = profile.useMmapDefault
             )
             if (ok) {
                 loadedModelId = spec.id
+                loadedContextTokens = targetCtx
             }
             ok
         } finally {
@@ -225,5 +308,4 @@ object BlueOceanCoreRuntime {
             )
         }
     }
-
 }

@@ -17,7 +17,7 @@ android {
             ?: 14
         versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() }
             ?: System.getenv("BLUEOCEAN_VERSION_NAME")?.takeIf { it.isNotBlank() }
-            ?: "2.0.0-internal"
+            ?: "2.0.13-internal"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -117,6 +117,11 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // On-device offline ML Kit OCR + Image Labeling & EXIF metadata for Apple-Intelligence-style photo tools
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.mlkit:image-labeling:17.0.9")
+    implementation("androidx.exifinterface:exifinterface:1.4.2")
 
     // On-device Kokoro-82M neural TTS runtime (arm64-v8a static-link ONNX Runtime)
     implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"))

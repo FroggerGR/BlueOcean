@@ -234,7 +234,7 @@ class VoiceCallSimulationTestSuite {
 
         val chatPrompt = PromptBuilder.buildChatPrompt(
             userQuery = "Hey, what's up?",
-            thinkingLevel = ThinkingLevel.LOW,
+            thinkingLevel = ThinkingLevel.OFF,
             sessionMode = SessionMode.CHAT,
             isVoiceCall = true
         )
@@ -246,7 +246,8 @@ class VoiceCallSimulationTestSuite {
     fun scenario8_humanConversationalPromptHasZeroEmDashesAntiSlopFewShotAndTightSampling() {
         // Zero em-dashes in system prompt so 4B models do not mirror them
         assertFalse("System prompt must not contain em-dash", PromptBuilder.STATIC_SYSTEM_PREFIX.contains("—"))
-        assertTrue(PromptBuilder.STATIC_SYSTEM_PREFIX.startsWith("You are BlueOcean"))
+        assertTrue(PromptBuilder.STATIC_SYSTEM_PREFIX.contains("BlueOcean"))
+        assertTrue(PromptBuilder.STATIC_SYSTEM_PREFIX.contains("Christ is King"))
         assertTrue(PromptBuilder.STATIC_SYSTEM_PREFIX.contains("delve"))
 
         // Fresh voice thread seeds natural few-shot human calibration
@@ -263,13 +264,13 @@ class VoiceCallSimulationTestSuite {
     @Test
     fun scenario9_abliteratedDistilledFlagshipAndSnapdragon8Gen3BandwidthTuning() {
         val flagship = ModelCatalog.byId(ModelCatalog.FLAGSHIP_4B_MODEL_ID)
-        assertTrue(flagship.fileName.contains("abliterated", ignoreCase = true))
-        assertTrue(flagship.fileName.contains("Opus", ignoreCase = true))
-        assertTrue(flagship.sizeMb in 1800..2300) // ~2.15 GB Q3_K_M hits 21-25 tok/s on SD 8 Gen 3
+        assertTrue(flagship.fileName.contains("Uncensored", ignoreCase = true))
+        assertTrue(flagship.fileName.contains("Qwen3.5-4B", ignoreCase = true))
+        assertTrue(flagship.sizeMb in 2400..2700)
 
-        val fastVoice = ModelCatalog.byId(ModelCatalog.FAST_3B_VOICE_MODEL_ID)
-        assertTrue(fastVoice.fileName.contains("abliterated", ignoreCase = true))
-        assertTrue(fastVoice.sizeMb < 2000)
+        val fastVoice = ModelCatalog.byId(ModelCatalog.LFM3_FAST_MODEL_ID)
+        assertTrue(fastVoice.fileName.contains("LFM3-1.7B", ignoreCase = true))
+        assertTrue(fastVoice.sizeMb < 1300)
 
         val s24 = SnapdragonProfileDetector.buildProfile("SM8650", 12L * 1024 * 1024 * 1024)
         assertEquals(4096, s24.recommendedContextTokens)

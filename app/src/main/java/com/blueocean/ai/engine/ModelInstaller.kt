@@ -2,6 +2,7 @@ package com.blueocean.ai.engine
 
 import android.content.Context
 import android.os.StatFs
+import android.util.Log
 import com.blueocean.ai.hardware.DeviceHardwareProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,13 +26,14 @@ data class ModelInstallProgress(
 
 /**
  * Manages local GGUF model storage in noBackupFilesDir/models (POSIX path required by native
- * llama.cpp). Verifies GGUF magic header + 85% size floor, guards free disk space via StatFs,
- * handles HTTP 416 range resets, and supports full startup provisioning for all required models.
+ * llama.cpp). Verifies GGUF magic header + 85% size floor, purges removed legacy models on update,
+ * guards free disk space via StatFs, and handles HTTP 416 range resets.
  */
 class ModelInstaller(private val context: Context) {
 
     companion object {
-        const val DEFAULT_MODEL_EXACT_BYTES: Long = 1_099_627_808L
+        private const val TAG = "BlueOceanModelInstaller"
+        const val DEFAULT_MODEL_EXACT_BYTES: Long = 1_270_808_032L
         const val MIN_VALID_GGUF_BYTES: Long = 200_000_000L
         private const val FREE_SPACE_SAFETY_MARGIN_BYTES: Long = 512L * 1024L * 1024L
     }
@@ -51,7 +53,7 @@ class ModelInstaller(private val context: Context) {
     fun modelFile(spec: ModelSpec): File = File(modelsDir(), spec.fileName)
 
     private fun minValidBytes(spec: ModelSpec): Long {
-        val eightyFivePct = (spec.sizeMb.toLong() * 1024L * 1024L * 85L) / 100L
+        val eightyFivePct = (spec.exactBytes * 85L) / 100L
         return maxOf(MIN_VALID_GGUF_BYTES, eightyFivePct)
     }
 
@@ -77,6 +79,42 @@ class ModelInstaller(private val context: Context) {
         return hasGgufMagic(f)
     }
 
+    fun deleteModel(spec: ModelSpec): Boolean {
+        val main = modelFile(spec)
+        val part = File(modelsDir(), "${spec.fileName}.part")
+        val deletedMain = !main.exists() || main.delete()
+        if (part.exists()) part.delete()
+        return deletedMain
+    }
+
+    /**
+     * Removes any previously downloaded GGUF models (and partial `.part` downloads) whose filenames
+     * are no longer in the active ModelCatalog so updates reclaim gigabytes of storage cleanly.
+     * Returns the number of legacy files removed.
+     */
+    fun purgeUnsupportedModels(): Int {
+        val allowed = ModelCatalog.allowedFileNames()
+        val allowedParts = allowed.map { "$it.part" }.toSet()
+        var removed = 0
+        runCatching {
+            val files = modelsDir().listFiles().orEmpty()
+            for (f in files) {
+                if (!f.isFile) continue
+                val name = f.name
+                val isGgufOrPart = name.endsWith(".gguf", ignoreCase = true) ||
+                    name.endsWith(".gguf.part", ignoreCase = true) ||
+                    name.endsWith(".part", ignoreCase = true)
+                if (isGgufOrPart && name !in allowed && name !in allowedParts) {
+                    if (f.delete()) {
+                        removed++
+                        Log.i(TAG, "Purged legacy unsupported model file: $name")
+                    }
+                }
+            }
+        }
+        return removed
+    }
+
     fun hasEnoughFreeSpace(requiredBytes: Long): Boolean {
         return runCatching {
             val stat = StatFs(modelsDir().absolutePath)
@@ -88,8 +126,9 @@ class ModelInstaller(private val context: Context) {
     fun bestInstalledModel(profile: DeviceHardwareProfile): ModelSpec? {
         val priorityOrder = listOf(
             ModelCatalog.byId(profile.recommendedPrimaryModelId),
-            ModelCatalog.byId(ModelCatalog.SWARM_ROUTER_MODEL_ID),
-            ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID)
+            ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID),
+            ModelCatalog.byId(ModelCatalog.FLAGSHIP_4B_MODEL_ID),
+            ModelCatalog.byId(ModelCatalog.LFM3_FAST_MODEL_ID)
         ).distinctBy { it.id }
         return priorityOrder.firstOrNull { isInstalled(it) }
     }
@@ -98,11 +137,12 @@ class ModelInstaller(private val context: Context) {
         ModelCatalog.requiredStartupModels(profile).filterNot { isInstalled(it) }
 
     fun findAnyInstalledGguf(): File? {
+        val allowed = ModelCatalog.allowedFileNames()
         return modelsDir()
             .listFiles()
             ?.filter {
                 it.isFile &&
-                    it.name.endsWith(".gguf", ignoreCase = true) &&
+                    it.name in allowed &&
                     it.length() >= MIN_VALID_GGUF_BYTES &&
                     hasGgufMagic(it)
             }
@@ -119,7 +159,6 @@ class ModelInstaller(private val context: Context) {
             return@withContext target
         }
 
-        // Check if APK actually bundles this asset; if not, download via resumable HTTPS.
         val assetPath = spec.assetPath
         val hasAsset = assetPath != null && runCatching {
             context.assets.open(assetPath).use { true }
@@ -127,7 +166,7 @@ class ModelInstaller(private val context: Context) {
 
         if (hasAsset && assetPath != null) {
             val tmp = File(modelsDir(), "${spec.fileName}.part")
-            val expectedBytes = DEFAULT_MODEL_EXACT_BYTES
+            val expectedBytes = spec.exactBytes
             context.assets.open(assetPath).use { input ->
                 FileOutputStream(tmp).use { output ->
                     val buf = ByteArray(256 * 1024)
@@ -156,18 +195,17 @@ class ModelInstaller(private val context: Context) {
             ModelInstallProgress(
                 spec.id,
                 0L,
-                DEFAULT_MODEL_EXACT_BYTES,
-                "Downloading starter AI core (${spec.sizeMb} MB)…"
+                spec.exactBytes,
+                "Downloading ${spec.displayName} (${spec.sizeMb} MB)…"
             )
         )
         val downloaded = downloadModelResumable(spec, onProgress)
         downloaded.getOrElse { err ->
-            // If offline and user already has another local GGUF in vault, fall back gracefully.
             findAnyInstalledGguf() ?: throw err
         }
     }
 
-    /** Resumable HTTP Range downloader for starter core, flagship, and swarm models. */
+    /** Resumable HTTP Range downloader for default and optional flagship models. */
     suspend fun downloadModelResumable(
         spec: ModelSpec,
         onProgress: (ModelInstallProgress) -> Unit
@@ -176,7 +214,7 @@ class ModelInstaller(private val context: Context) {
             val target = modelFile(spec)
             if (isInstalled(spec)) return@runCatching target
 
-            val expectedBytes = spec.sizeMb.toLong() * 1024L * 1024L
+            val expectedBytes = spec.exactBytes
             val part = File(modelsDir(), "${spec.fileName}.part")
             val existing = if (part.exists()) part.length() else 0L
             val neededBytes = (expectedBytes - existing).coerceAtLeast(0L)
@@ -187,7 +225,7 @@ class ModelInstaller(private val context: Context) {
             fun executeAttempt(resumeFrom: Long): Int {
                 val reqBuilder = Request.Builder()
                     .url(spec.downloadUrl)
-                    .header("User-Agent", "BlueOcean-Android/1.7")
+                    .header("User-Agent", "BlueOcean-Android/2.0.13")
                 if (resumeFrom > 0L) {
                     reqBuilder.header("Range", "bytes=$resumeFrom-")
                 }
@@ -205,7 +243,6 @@ class ModelInstaller(private val context: Context) {
                     val total = when {
                         contentLen > 0L && append -> resumeFrom + contentLen
                         contentLen > 0L -> contentLen
-                        spec.id == ModelCatalog.BUNDLED_MODEL_ID -> DEFAULT_MODEL_EXACT_BYTES
                         else -> expectedBytes
                     }
                     var written = if (append) resumeFrom else 0L
@@ -251,10 +288,13 @@ class ModelInstaller(private val context: Context) {
 
             if (part.length() < minValidBytes(spec) || !hasGgufMagic(part)) {
                 part.delete()
-                error("Downloaded model failed GGUF integrity verification")
+                error("Downloaded file failed GGUF integrity verification")
             }
             if (target.exists()) target.delete()
-            part.renameTo(target)
+            if (!part.renameTo(target)) {
+                part.copyTo(target, overwrite = true)
+                part.delete()
+            }
             onProgress(ModelInstallProgress(spec.id, target.length(), target.length(), "Ready"))
             target
         }

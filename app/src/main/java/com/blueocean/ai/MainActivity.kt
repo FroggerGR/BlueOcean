@@ -2,7 +2,6 @@ package com.blueocean.ai
 
 import android.content.Intent
 import android.graphics.Color
-import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -29,7 +28,7 @@ class MainActivity : ComponentActivity() {
         window.attributes.layoutInDisplayCutoutMode =
             WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         hideStatusBarImmersive()
-        handleAssistIntent(intent)
+        handleLaunchIntent(intent)
 
         setContent {
             BlueOceanTheme {
@@ -41,18 +40,13 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleAssistIntent(intent)
+        handleLaunchIntent(intent)
     }
 
-    private fun handleAssistIntent(intent: Intent?) {
+    private fun handleLaunchIntent(intent: Intent?) {
         if (intent == null) return
         if (intent.getBooleanExtra(com.blueocean.ai.assistant.BlueOceanAssistantSession.EXTRA_LAUNCH_VOICE_CALL, false)) {
             viewModel.startVoiceCall()
-        }
-        if (intent.action != Intent.ACTION_ASSIST) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
         }
     }
 
