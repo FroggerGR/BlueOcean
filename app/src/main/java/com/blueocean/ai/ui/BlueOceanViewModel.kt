@@ -665,6 +665,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val projSummary = formatActiveProjectForPrompt(state.activeProject)
 
             val voiceTemplate = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
+            val allowVoiceTools = searchNeed != SearchDecision.NEVER_SEARCH
             val prompt = PromptBuilder.buildChatPrompt(
                 userQuery = spokenQuery,
                 thinkingLevel = ThinkingLevel.LOW,
@@ -676,7 +677,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 searchFailed = webCtx.searchFailed,
                 activeProjectSummary = projSummary,
                 chatTemplate = voiceTemplate,
-                enableTools = true
+                enableTools = allowVoiceTools
             )
 
             val isMiniModel = _uiState.value.activeModelId == ModelCatalog.BUNDLED_MODEL_ID
@@ -719,7 +720,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 maxResults = 4
             )
             var voiceToolRound = 0
-            while (voiceToolRound < 2 && !interactiveCancelled) {
+            while (allowVoiceTools && voiceToolRound < 2 && !interactiveCancelled) {
                 val calls = ToolCallEngine.parseToolCalls(pass.rawText, maxCalls = 2)
                 if (calls.isEmpty()) break
                 voiceToolRound++
@@ -740,13 +741,47 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
                     }
                 }
+                val cleanedRawRound = sanitizeRawTurnForToolContinuation(pass.rawText)
                 val assistantTurnEnd = if (voiceTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|eot_id|>" else "<|im_end|>\n"
                 val nextAssistantStart = if (voiceTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|start_header_id|>assistant<|end_header_id|>\n\n" else "<|im_start|>assistant\n<think>\n</think>\n"
-                currentPrompt = currentPrompt + pass.rawText + assistantTurnEnd +
+                currentPrompt = currentPrompt + cleanedRawRound + assistantTurnEnd +
                     ToolCallEngine.formatToolResponsesTurn(results, voiceTemplate) + nextAssistantStart
                 segmenter.reset()
                 pass = streamSinglePass(
                     prompt = currentPrompt,
+                    maxTokens = 220,
+                    temperature = voiceTemp,
+                    topP = voiceTopP,
+                    topK = voiceTopK,
+                    thinkingPreOpened = false,
+                    entryId = entryId,
+                    statusPrefix = "Voice Call",
+                    interceptSearchMarker = false,
+                    isBackgroundProject = false,
+                    onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
+                )
+            }
+
+            // Guarantee a forced final spoken answer if tool rounds exhausted without visible prose
+            if (pass.frontendText.isBlank() && voiceToolRound > 0 && !interactiveCancelled) {
+                val forcedPrompt = PromptBuilder.buildChatPrompt(
+                    userQuery = spokenQuery,
+                    thinkingLevel = ThinkingLevel.LOW,
+                    sessionMode = SessionMode.CHAT,
+                    sourcesBlock = activeWebCtx.sources.joinToString("\n\n") { s ->
+                        "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(400)}"
+                    },
+                    learnedSkillsBlock = learnedSkills,
+                    historyTurns = historyTurns,
+                    isVoiceCall = true,
+                    searchFailed = activeWebCtx.searchFailed,
+                    activeProjectSummary = projSummary,
+                    chatTemplate = voiceTemplate,
+                    enableTools = false
+                )
+                segmenter.reset()
+                pass = streamSinglePass(
+                    prompt = forcedPrompt,
                     maxTokens = 220,
                     temperature = voiceTemp,
                     topP = voiceTopP,
@@ -2162,24 +2197,20 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
         val isTimeSensitiveOrig = WebSearchEngine.isTimeSensitiveQuery(query)
         val isPhotoOrig = WebSearchEngine.isPhotoQuery(query)
-        val plannedQueries = if (multiHopSwarm) {
-            val aiPlanned = planSearchQueriesWithAi(query, historyTurns, isVoiceCall = false)
-            if (aiPlanned.isNotEmpty()) aiPlanned else listOf(WebSearchEngine.extractSearchKeywords(query).ifBlank { query })
-        } else {
-            updateEntry(entryId) { it.copy(statusLine = "Thinking about what to search…") }
-            planSearchQueriesWithAi(query, historyTurns, isVoiceCall = false)
-        }
-        var webCtx = if (plannedQueries.isNotEmpty()) {
+        val searchNeed = WebSearchEngine.classifySearchNeed(query)
+        // Unify on model-decided tool calling (keeps KV cache warm); only pre-search when explicitly requested or clearly live/photo
+        var webCtx = if (multiHopSwarm || searchNeed == SearchDecision.AUTO_SEARCH || isPhotoOrig) {
+            val searchQ = WebSearchEngine.extractSearchKeywords(query).ifBlank { query }
             fetchWebContextIfNeeded(
                 entryId = entryId,
-                query = plannedQueries.first(),
-                multiHopSwarm = multiHopSwarm || plannedQueries.size > 1,
+                query = searchQ,
+                multiHopSwarm = multiHopSwarm,
                 swarmTaskIds = swarmTaskIds,
                 forceSearch = true,
                 prePlanned = true,
-                isTimeSensitiveOverride = isTimeSensitiveOrig || plannedQueries.any(WebSearchEngine::isTimeSensitiveQuery),
+                isTimeSensitiveOverride = isTimeSensitiveOrig,
                 isPhotoOverride = isPhotoOrig,
-                plannedSubQueries = plannedQueries
+                plannedSubQueries = listOf(searchQ)
             )
         } else {
             WebContextResult(emptyList(), null, emptyList(), "", searchAttempted = false, searchFailed = false)
@@ -2195,6 +2226,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
         val projSummary = formatActiveProjectForPrompt(state.activeProject)
         val chatTemplate = PromptBuilder.chatTemplateForModel(state.activeModelId)
+        val allowChatTools = searchNeed != SearchDecision.NEVER_SEARCH || state.sessionMode == SessionMode.TASK
         val prompt = PromptBuilder.buildChatPrompt(
             userQuery = query,
             thinkingLevel = state.thinkingLevel,
@@ -2205,11 +2237,11 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             searchFailed = webCtx.searchFailed,
             activeProjectSummary = projSummary,
             chatTemplate = chatTemplate,
-            enableTools = true
+            enableTools = allowChatTools
         )
 
         val allowTier2Search = !webCtx.searchAttempted &&
-            WebSearchEngine.classifySearchNeed(query) == SearchDecision.DEFER_TO_THINKING
+            searchNeed == SearchDecision.DEFER_TO_THINKING
 
         var capturedRawText = ""
         var (frontendAnswer, lastTps, midSearchCtx) = runUnlimitedGeneration(
@@ -2247,7 +2279,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var toolPrompt = prompt
         var toolRound = 0
         var lastRawForTools = capturedRawText.ifBlank { frontendAnswer }
-        while (toolRound < 4 && !interactiveCancelled) {
+        while (allowChatTools && toolRound < 4 && !interactiveCancelled) {
             val calls = ToolCallEngine.parseToolCalls(lastRawForTools, maxCalls = 3)
             if (calls.isEmpty()) break
             toolRound++
@@ -2266,9 +2298,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 )
                 updateEntry(entryId) { it.copy(sources = mergedSources, photos = mergedPhotos, heroPhoto = webCtx.heroPhoto) }
             }
+            val cleanedRawRound = sanitizeRawTurnForToolContinuation(lastRawForTools)
             val assistantTurnEnd = if (chatTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|eot_id|>" else "<|im_end|>\n"
             val nextAssistantStart = if (chatTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|start_header_id|>assistant<|end_header_id|>\n\n" else "<|im_start|>assistant\n<think>\n</think>\n"
-            toolPrompt = toolPrompt + lastRawForTools + assistantTurnEnd +
+            toolPrompt = toolPrompt + cleanedRawRound + assistantTurnEnd +
                 ToolCallEngine.formatToolResponsesTurn(results, chatTemplate) + nextAssistantStart
             val nextPass = streamSinglePass(
                 prompt = toolPrompt,
@@ -2285,6 +2318,39 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             lastRawForTools = nextPass.rawText.ifBlank { nextPass.frontendText }
             frontendAnswer = nextPass.frontendText.ifBlank { frontendAnswer }
             if (nextPass.lastTps > 0.1) lastTps = nextPass.lastTps
+        }
+
+        // Guarantee a forced final answer with enableTools=false so "No output generated." never occurs
+        if (frontendAnswer.isBlank() && !interactiveCancelled) {
+            val fallbackSourcesBlock = webCtx.sources.joinToString("\n\n") { s ->
+                "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(500)}"
+            }
+            val forcedPrompt = PromptBuilder.buildChatPrompt(
+                userQuery = query,
+                thinkingLevel = ThinkingLevel.LOW,
+                sessionMode = state.sessionMode,
+                sourcesBlock = fallbackSourcesBlock,
+                learnedSkillsBlock = learnedSkills,
+                historyTurns = historyTurns,
+                searchFailed = webCtx.searchFailed,
+                activeProjectSummary = projSummary,
+                chatTemplate = chatTemplate,
+                enableTools = false
+            )
+            val forcedPass = streamSinglePass(
+                prompt = forcedPrompt,
+                maxTokens = state.thinkingLevel.maxOutputTokens,
+                temperature = state.thinkingLevel.temperature,
+                topP = state.thinkingLevel.topP,
+                topK = state.thinkingLevel.topK,
+                thinkingPreOpened = false,
+                entryId = entryId,
+                statusPrefix = "Finalizing",
+                interceptSearchMarker = false,
+                isBackgroundProject = false
+            )
+            frontendAnswer = forcedPass.frontendText
+            if (forcedPass.lastTps > 0.1) lastTps = forcedPass.lastTps
         }
 
         val toolTagText = toolCreatedFiles.joinToString("\n\n") { f ->
@@ -2695,6 +2761,18 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     companion object {
+        internal fun sanitizeRawTurnForToolContinuation(raw: String): String {
+            var s = raw
+                .replace(Regex("(?:<\\|im_end\\|>|<\\|eot_id\\|>|<\\|endoftext\\|>)\\s*$"), "")
+                .trimEnd()
+            val openThink = s.lastIndexOf("<think>", ignoreCase = true)
+            val closeThink = s.lastIndexOf("</think>", ignoreCase = true)
+            if (openThink >= 0 && openThink > closeThink) {
+                s = "$s\n</think>"
+            }
+            return s
+        }
+
         internal fun joinContinuationChunks(prefix: String, suffix: String): String {
             if (prefix.isBlank()) return suffix.trimStart()
             if (suffix.isBlank()) return prefix

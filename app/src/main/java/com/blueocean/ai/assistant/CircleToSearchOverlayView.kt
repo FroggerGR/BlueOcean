@@ -14,18 +14,51 @@ import android.view.MotionEvent
 import android.view.View
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+
+data class CropRect(
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int
+)
 
 /**
  * Gemini-style full-screen Circle to Search canvas overlay:
  * - Renders the captured screen bitmap (when available) behind a subtle pelagic scrim
  * - Draws a glowing cyan-sapphire lasso/circle trail as the user circles or taps any element
- * - Computes the screen-space bounding box on release and passes it back for spatial text + web search
+ * - Computes the exact bitmap crop and screen-space bounding box on release
  */
 class CircleToSearchOverlayView(
     context: Context,
-    private val onRegionSelected: (RectF) -> Unit,
+    private val onRegionSelected: (RectF, Bitmap?) -> Unit,
     private val onCancel: () -> Unit
 ) : View(context) {
+
+    companion object {
+        /** Pure unit-testable mapping from view-space selection bounds to clamped bitmap pixel coordinates. */
+        fun computeBitmapCropRect(
+            boundsLeft: Float,
+            boundsTop: Float,
+            boundsRight: Float,
+            boundsBottom: Float,
+            viewWidth: Int,
+            viewHeight: Int,
+            bmpWidth: Int,
+            bmpHeight: Int
+        ): CropRect? {
+            if (viewWidth <= 0 || viewHeight <= 0 || bmpWidth <= 0 || bmpHeight <= 0) return null
+            val scaleX = bmpWidth.toFloat() / viewWidth.toFloat()
+            val scaleY = bmpHeight.toFloat() / viewHeight.toFloat()
+            val l = (boundsLeft * scaleX).roundToInt().coerceIn(0, bmpWidth - 1)
+            val t = (boundsTop * scaleY).roundToInt().coerceIn(0, bmpHeight - 1)
+            val r = (boundsRight * scaleX).roundToInt().coerceIn(l + 1, bmpWidth)
+            val b = (boundsBottom * scaleY).roundToInt().coerceIn(t + 1, bmpHeight)
+            val w = (r - l).coerceAtLeast(1)
+            val h = (b - t).coerceAtLeast(1)
+            return CropRect(l, t, w, h)
+        }
+    }
 
     private var screenshotBitmap: Bitmap? = null
     private val strokePath = Path()
@@ -95,6 +128,36 @@ class CircleToSearchOverlayView(
         invalidate()
     }
 
+    private fun cropSelectedRegion(region: RectF): Bitmap? {
+        val bmp = screenshotBitmap ?: return null
+        if (bmp.isRecycled) return null
+        val crop = computeBitmapCropRect(
+            region.left, region.top, region.right, region.bottom,
+            width, height, bmp.width, bmp.height
+        ) ?: return null
+        return runCatching {
+            val softBmp = if (bmp.config == Bitmap.Config.HARDWARE) {
+                bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+            } else {
+                bmp
+            }
+            val cropped = Bitmap.createBitmap(softBmp, crop.left, crop.top, crop.width, crop.height)
+            // Downscale large crops to <= 720px max edge for fast thumbnail & visual search sharing
+            val maxEdge = max(cropped.width, cropped.height)
+            if (maxEdge > 720) {
+                val ratio = 720f / maxEdge.toFloat()
+                Bitmap.createScaledBitmap(
+                    cropped,
+                    (cropped.width * ratio).roundToInt().coerceAtLeast(1),
+                    (cropped.height * ratio).roundToInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                cropped
+            }
+        }.getOrNull()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val bmp = screenshotBitmap
@@ -104,7 +167,6 @@ class CircleToSearchOverlayView(
         }
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
 
-        // Top floating instruction pill
         val pillW = min(width * 0.86f, dp(320f))
         val pillH = dp(40f)
         val left = (width - pillW) * 0.5f
@@ -113,7 +175,7 @@ class CircleToSearchOverlayView(
         canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, hintBgPaint)
         canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, hintBorderPaint)
         val textY = top + pillH * 0.5f - (hintTextPaint.descent() + hintTextPaint.ascent()) * 0.5f
-        canvas.drawText("Circle or tap anything on screen", width * 0.5f, textY, hintTextPaint)
+        canvas.drawText("Circle or tap anything on screen · Tap here to cancel", width * 0.5f, textY, hintTextPaint)
 
         if (hasStroke) {
             canvas.drawPath(strokePath, glowPaint)
@@ -126,7 +188,6 @@ class CircleToSearchOverlayView(
         val y = event.y
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                // Tap on top pill cancels Circle to Search
                 if (y < dp(105f)) {
                     resetSelection()
                     onCancel()
@@ -153,14 +214,14 @@ class CircleToSearchOverlayView(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val pad = dp(26f)
                 if (boundsRect.width() < pad && boundsRect.height() < pad) {
-                    // Treat short tap as a targeted region around tap point
                     boundsRect.set(startX - pad, startY - pad, startX + pad, startY + pad)
                 } else {
                     boundsRect.inset(-dp(8f), -dp(8f))
                 }
                 val selected = RectF(boundsRect)
+                val cropped = cropSelectedRegion(selected)
                 resetSelection()
-                onRegionSelected(selected)
+                onRegionSelected(selected, cropped)
                 return true
             }
         }

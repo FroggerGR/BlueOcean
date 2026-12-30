@@ -17,6 +17,8 @@
 -keep class com.blueocean.ai.assistant.BlueOceanSessionService { *; }
 -keep class com.blueocean.ai.assistant.BlueOceanRecognitionService { *; }
 -keep class com.blueocean.ai.assistant.BlueOceanAccessibilityService { *; }
+-keep class com.blueocean.ai.assistant.AssistProxyActivity { *; }
+-keep class com.blueocean.ai.assistant.CircleToSearchOverlayView { *; }
 -keep public class * extends android.service.voice.VoiceInteractionService { public <init>(); }
 -keep public class * extends android.service.voice.VoiceInteractionSessionService { public <init>(); }
 -keep public class * extends android.speech.RecognitionService { public <init>(); }

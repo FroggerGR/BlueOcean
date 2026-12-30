@@ -44,7 +44,7 @@ object HybridRagEngine {
         "after", "before", "between", "through", "during", "your", "our", "their",
         "there", "here", "just", "than", "then", "them", "they", "you", "its", "out",
         "all", "any", "some", "more", "most", "other", "such", "only", "very", "also",
-        "vs", "versus"
+        "best", "top", "good", "great", "really", "vs", "versus"
     )
 
     private fun tokenize(text: String): List<String> =

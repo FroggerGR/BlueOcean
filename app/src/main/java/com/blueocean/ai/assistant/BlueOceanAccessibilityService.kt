@@ -80,6 +80,15 @@ object ScreenInteractionBridge {
         return serviceRef?.get()?.captureNodeBoxes().orEmpty()
     }
 
+    fun captureScreenBitmap(onResult: (android.graphics.Bitmap?) -> Unit) {
+        val svc = serviceRef?.get()
+        if (svc == null) {
+            onResult(null)
+            return
+        }
+        svc.captureScreenBitmap(onResult)
+    }
+
     fun extractTextInRegion(region: RectF, fallbackBoxes: List<ScreenNodeBox> = emptyList()): String =
         extractTextInRegion(region.left, region.top, region.right, region.bottom, fallbackBoxes)
 
@@ -233,6 +242,38 @@ class BlueOceanAccessibilityService : AccessibilityService() {
         if (pkg.isNotBlank()) sb.append("App: ").append(pkg).append("\n")
         collectNodeText(root, sb, maxChars)
         return sb.toString().trim()
+    }
+
+    fun captureScreenBitmap(onResult: (android.graphics.Bitmap?) -> Unit) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
+            onResult(null)
+            return
+        }
+        runCatching {
+            takeScreenshot(
+                android.view.Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val bmp = runCatching {
+                            val hw = android.graphics.Bitmap.wrapHardwareBuffer(
+                                screenshot.hardwareBuffer,
+                                screenshot.colorSpace
+                            )
+                            val soft = hw?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                            hw?.recycle()
+                            screenshot.hardwareBuffer.close()
+                            soft
+                        }.getOrNull()
+                        onResult(bmp)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        onResult(null)
+                    }
+                }
+            )
+        }.onFailure { onResult(null) }
     }
 
     fun captureNodeBoxes(): List<ScreenNodeBox> {

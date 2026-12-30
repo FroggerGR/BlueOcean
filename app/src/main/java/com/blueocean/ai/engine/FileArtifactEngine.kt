@@ -71,9 +71,9 @@ object FileArtifactEngine {
             ""
         }.trim()
 
-        // Smart fallback: if user asked for a file (or Task mode with explicit file intent)
+        // Smart fallback: if user explicitly asked for a file
         // and the small model used a fenced code block instead of <blueocean_file>, materialize it.
-        if (specs.isEmpty() && (fileIntentRegex.containsMatchIn(userPrompt) || (isTaskMode && codeFenceRegex.containsMatchIn(rawText)))) {
+        if (specs.isEmpty() && fileIntentRegex.containsMatchIn(userPrompt)) {
             val matches = codeFenceRegex.findAll(rawText).toList()
             if (matches.isNotEmpty()) {
                 matches.forEachIndexed { idx, m ->

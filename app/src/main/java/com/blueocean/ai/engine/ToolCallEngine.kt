@@ -51,19 +51,26 @@ object ToolCallEngine {
         RegexOption.IGNORE_CASE
     )
 
-    fun buildToolsPromptBlock(includeScreenTools: Boolean = false): String = buildString {
+    fun buildToolsPromptBlock(
+        includeScreenTools: Boolean = false,
+        isVoiceCall: Boolean = false
+    ): String = buildString {
         append("# Tools\n")
-        append("You may call tools when helpful by emitting `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` (or `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`).\n")
+        append("Think and answer from your own knowledge by default. ONLY call a tool when you genuinely need external live facts, exact math, URL reading, or file/code verification.\n")
+        append("NEVER call `web_search` for greetings, small talk (\"what's up\", \"how are you\"), opinions, general advice, coding, math, or timeless knowledge.\n")
+        append("To call a tool, emit `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` (or `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`) and stop.\n")
         append("Available tools:\n")
-        append("- `web_search(query, type)`: Search live web (`type`: `web`, `news`, or `images`). Use for current events, facts, news, or photos.\n")
+        append("- `web_search(query, type)`: Search live web (`type`: `web`, `news`, or `images`). Use ONLY for current events, breaking news, live prices/weather, or photos.\n")
         append("- `fetch_url(url)`: Fetch and read clean text from an https:// URL.\n")
         append("- `calculate(expression)`: Evaluate exact math expressions (e.g. `(19.5 * 42) / 3.14`).\n")
-        append("- `create_file(filename, content)`: Create a downloadable code, HTML, JSON, CSV, Python, or document file.\n")
-        append("- `validate_code(language, code)`: Check HTML/JS/CSS/JSON/Python/Kotlin syntax and runtime defects before finalizing.\n")
+        if (!isVoiceCall) {
+            append("- `create_file(filename, content)`: Create a downloadable code, HTML, JSON, CSV, Python, or document file (only when a downloadable file is requested).\n")
+            append("- `validate_code(language, code)`: Check HTML/JS/CSS/JSON/Python/Kotlin syntax and runtime defects before finalizing.\n")
+        }
         if (includeScreenTools) {
             append("- `screen_action(action, target, text)`: Interact with the user's phone screen (`action`: `tap`, `long_press`, `type`, `scroll_down`, `scroll_up`, `swipe_left`, `swipe_right`, `back`, `home`, `open_app`, `copy`).\n")
         }
-        append("After emitting `<tool_call>...</tool_call>`, stop and wait for `<tool_response>` before answering.")
+        append("Wait for `<tool_response>` before answering.")
     }
 
     fun parseToolCalls(rawModelOutput: String, maxCalls: Int = 3): List<ParsedToolCall> {
