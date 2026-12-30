@@ -539,6 +539,7 @@ object PromptBuilder {
         val sys = StringBuilder()
         if (isVoiceCall) {
             sys.append(VOICE_SYSTEM_PREFIX)
+            sys.append(VOICE_MODE_DIRECTIVE)
         } else {
             sys.append(STATIC_SYSTEM_PREFIX)
             if (thinkingLevel.allowsThinking) {
