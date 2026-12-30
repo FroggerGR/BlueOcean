@@ -2921,7 +2921,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 } else null
 
                 val verifiedSwarmText = if (result.sources.isNotEmpty()) {
-                    CitationVerifier.verify(result.finalAnswer, result.sources).verifiedText
+                    CitationVerifier.verify(result.finalAnswer, result.sources).sanitizedText
                 } else {
                     result.finalAnswer
                 }
@@ -2992,7 +2992,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 refreshStateFromDb()
-                if (!isVoice) _uiState.update { it.copy(isGenerating = false, statusLine = "Swarm cancelled") }
+                if (!isVoice) _uiState.update { it.copy(isGenerating = false, noticeBanner = "Swarm cancelled") }
                 throw ce
             } catch (t: Throwable) {
                 workerDbIds.values.forEach { wid ->

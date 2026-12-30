@@ -201,7 +201,9 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS user_memories_fts
                 USING fts4(content, category);
-
+                """.trimIndent()
+            )
+        }
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS vault_documents (
@@ -237,7 +239,9 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_vault_chunks_doc ON vault_chunks(doc_id, chunk_index)")
-        db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS vault_chunks_fts USING fts4(heading, body)")
+        runCatching {
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS vault_chunks_fts USING fts4(heading, body)")
+        }
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_norm ON user_memories(normalized_content)")
         db.execSQL(
             """
@@ -250,9 +254,6 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             )
             """.trimIndent()
         )
-                """.trimIndent()
-            )
-        }
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {

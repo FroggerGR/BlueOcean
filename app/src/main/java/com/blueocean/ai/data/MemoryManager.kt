@@ -239,13 +239,23 @@ object MemoryManager {
         if (!hasExplicitSaveIntent(userMessage)) return null
         val cleaned = userMessage.trim()
             .replace(
-                Regex("^(?:please\s+)?(?:remember\s+that|remember\s+to|don['’]t\s+forget\s+that|don['’]t\s+forget|save\s+(?:this\s+)?to\s+(?:your\s+)?memor(?:y|ies)|add\s+(?:this\s+)?to\s+(?:your\s+)?memor(?:y|ies)|note\s+that|keep\s+in\s+mind\s+that)\s*[:,-]?\s*", RegexOption.IGNORE_CASE),
+                Regex("""^(?:please\s+)?(?:remember\s+that|remember\s+to|don['’]t\s+forget\s+that|don['’]t\s+forget|save\s+(?:this\s+)?to\s+(?:your\s+)?memor(?:y|ies)|add\s+(?:this\s+)?to\s+(?:your\s+)?memor(?:y|ies)|note\s+that|keep\s+in\s+mind\s+that)\s*[:,-]?\s*""", RegexOption.IGNORE_CASE),
                 ""
             )
             .trim()
         val sanitized = sanitizeContent(cleaned)
         if (validateForSave(sanitized) != null) return null
         return sanitized
+    }
+
+    /** Token-set Jaccard similarity in [0.0, 1.0] for memory deduplication and consolidation. */
+    fun jaccardSimilarity(a: String, b: String): Double {
+        val ta = a.lowercase().split(Regex("""[^\p{L}\p{N}]+""")).filter { it.length >= 2 }.toSet()
+        val tb = b.lowercase().split(Regex("""[^\p{L}\p{N}]+""")).filter { it.length >= 2 }.toSet()
+        if (ta.isEmpty() || tb.isEmpty()) return 0.0
+        val inter = ta.intersect(tb).size.toDouble()
+        val union = (ta.size + tb.size - inter)
+        return if (union <= 0.0) 0.0 else inter / union
     }
 
     fun looksLikeBulkMemoryPaste(userMessage: String): Boolean {

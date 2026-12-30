@@ -1117,7 +1117,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
 
             if (finalClean.isNotBlank()) {
                 val verifiedOverlay = if (liveSources.isNotEmpty()) {
-                    com.blueocean.ai.search.CitationVerifier.verify(finalClean, liveSources).verifiedText
+                    com.blueocean.ai.search.CitationVerifier.verify(finalClean, liveSources).sanitizedText
                 } else {
                     finalClean
                 }

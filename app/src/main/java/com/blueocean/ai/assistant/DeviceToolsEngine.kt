@@ -659,7 +659,7 @@ object DeviceToolsEngine {
         if (clean.isBlank()) return DeviceToolResult("Reminder text is required.")
         val clampedMins = delayMinutes.coerceIn(1L, 60L * 24L * 30L)
         val db = com.blueocean.ai.data.BlueOceanDb(context.applicationContext)
-        val taskId = db.insertTask(clean, "REMINDER", com.blueocean.ai.data.AgentTaskStatus.PENDING, "Due in $clampedMins min")
+        val taskId = db.insertTask(clean, "REMINDER", com.blueocean.ai.data.AgentTaskStatus.PENDING, progress = 0f, detail = "Due in $clampedMins min")
         com.blueocean.ai.agent.SwarmBackgroundWorker.enqueueOneTime(
             context = context.applicationContext,
             taskId = taskId,

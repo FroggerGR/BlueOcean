@@ -194,9 +194,9 @@ object CognitiveOverlayEngine {
         // 4. Citation grounding check when sources were provided
         if (sources.isNotEmpty()) {
             val ver = CitationVerifier.verify(trimmed, sources)
-            if (ver.strippedCount > 0) {
-                score -= (ver.strippedCount * 0.4).coerceAtMost(1.5)
-                defects += "hallucinated_citations:${ver.strippedCount}"
+            if (ver.strippedPhantomCount > 0) {
+                score -= (ver.strippedPhantomCount * 0.4).coerceAtMost(1.5)
+                defects += "hallucinated_citations:${ver.strippedPhantomCount}"
             }
         }
 

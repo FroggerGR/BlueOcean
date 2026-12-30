@@ -104,11 +104,11 @@ class SwarmBackgroundWorker(
                     val loaded = BlueOceanCoreRuntime.ensureModelLoaded(applicationContext)
                     if (!loaded) return@withBackgroundLock ""
                     val prompt = PromptBuilder.buildChatPrompt(
-                        userPrompt = "Summarize key findings concisely for background brief: $objective\n\n$facts\n$vaultContext".trim(),
-                        sources = sources,
-                        historyTurns = emptyList(),
+                        userQuery = "Summarize key findings concisely for background brief: $objective\n\n$vaultContext".trim(),
                         thinkingLevel = ThinkingLevel.LOW,
                         sessionMode = SessionMode.CHAT,
+                        sourcesBlock = facts,
+                        historyTurns = emptyList(),
                         enableTools = false
                     )
                     val sb = StringBuilder()
@@ -121,8 +121,8 @@ class SwarmBackgroundWorker(
                     ).collect { ev ->
                         if (!ev.isDone) sb.append(ev.piece)
                     }
-                    val cleaned = ResponseCleaner.clean(sb.toString())
-                    CitationVerifier.verify(cleaned, sources).verifiedText
+                    val cleaned = ResponseCleaner.cleanForFinal(sb.toString())
+                    CitationVerifier.verify(cleaned, sources).sanitizedText
                 }
             }.getOrDefault("")
         }
@@ -145,9 +145,11 @@ class SwarmBackgroundWorker(
                 question = "[Background Agent] $objective",
                 answer = finalSummary,
                 sources = sources,
-                photos = emptyList(),
-                canvasPayload = null,
-                artifacts = emptyList()
+                artifacts = emptyList(),
+                heroPhoto = null,
+                statusLine = "Background brief",
+                tokensPerSec = 0.0,
+                canvasPayload = null
             )
         }
 
