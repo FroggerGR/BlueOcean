@@ -38,6 +38,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
 
     private val installer = KokoroModelInstaller(context)
     private val initLock = Any()
+    private val inferenceLock = ReentrantReadWriteLock()
     private val trackLock = Any()
     @Volatile private var offlineTts: OfflineTts? = null
     @Volatile private var activeTrack: AudioTrack? = null
@@ -183,17 +184,17 @@ class KokoroOfflineTtsClient(private val context: Context) {
         speakerId: Int,
         speed: Float,
         externalCancelled: () -> Boolean = { false }
-    ): SynthesizedUtterance? {
-        if (!ensureLoaded()) return null
-        val engine = offlineTts ?: return null
-        if (externalCancelled()) return null
+    ): SynthesizedUtterance? = inferenceLock.read {
+        if (!ensureLoaded()) return@read null
+        val engine = offlineTts ?: return@read null
+        if (externalCancelled()) return@read null
 
         val sampleRate = runCatching { engine.sampleRate() }.getOrDefault(DEFAULT_SAMPLE_RATE)
             .takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
         val chunks = mutableListOf<ShortArray>()
         var totalSamples = 0
 
-        return try {
+        try {
             engine.generateWithCallback(
                 text = text,
                 sid = speakerId,
@@ -206,7 +207,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 totalSamples += pcm.size
                 if (externalCancelled()) 0 else 1
             }
-            if (externalCancelled() || totalSamples == 0) return null
+            if (externalCancelled() || totalSamples == 0) return@read null
             val merged = ShortArray(totalSamples)
             var offset = 0
             for (c in chunks) {
@@ -310,9 +311,11 @@ class KokoroOfflineTtsClient(private val context: Context) {
     fun release() {
         stopPlayback()
         releaseTrack()
-        synchronized(initLock) {
-            runCatching { offlineTts?.release() }
-            offlineTts = null
+        inferenceLock.write {
+            synchronized(initLock) {
+                runCatching { offlineTts?.release() }
+                offlineTts = null
+            }
         }
     }
 

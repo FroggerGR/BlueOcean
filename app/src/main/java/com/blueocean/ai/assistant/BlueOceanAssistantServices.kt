@@ -332,6 +332,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         capturedAppLabel = ""
         capturedNodeBoxes.clear()
         capturedScreenshot = null
+        circleOverlayView?.setScreenshot(null)
         lastCircledText = ""
         lastCroppedBitmap = null
         pendingAction = null
@@ -824,12 +825,18 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             genJob?.cancel()
             genJob = scope.launch {
                 val outcome = withContext(Dispatchers.IO) {
-                    BlueOceanCoreRuntime.searchEngine.searchAndFetch(
-                        query = extracted,
-                        config = SearchConfig(maxResults = 5),
-                        prePlanned = true,
-                        isPhotoOverride = true
-                    )
+                    runCatching {
+                        BlueOceanCoreRuntime.searchEngine.searchAndFetch(
+                            query = extracted,
+                            config = SearchConfig(maxResults = 5),
+                            prePlanned = true,
+                            isPhotoOverride = true
+                        )
+                    }.getOrNull()
+                }
+                if (outcome == null) {
+                    responseView?.text = "Unable to reach live web search right now. Tap Explain for offline analysis."
+                    return@launch
                 }
                 if (outcome.sources.isNotEmpty()) {
                     renderInlineSources(outcome.sources)
@@ -1098,7 +1105,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                         }
                         val turnEnd = if (overlayTemplate == ChatTemplate.LLAMA3) "<|eot_id|>" else "<|im_end|>\n"
                         val nextStart = if (overlayTemplate == ChatTemplate.LLAMA3) "<|start_header_id|>assistant<|end_header_id|>\n\n" else "<|im_start|>assistant\n<think>\n</think>\n"
-                        currentPrompt = currentPrompt + rawRound.trimEnd() + turnEnd +
+                        currentPrompt = currentPrompt + com.blueocean.ai.engine.AgentTurnPipeline.sanitizeRawTurnForToolContinuation(rawRound) + turnEnd +
                             ToolCallEngine.formatToolResponsesTurn(results, overlayTemplate) + nextStart
                     }
                 }.onFailure { err ->
@@ -1109,8 +1116,13 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             }
 
             if (finalClean.isNotBlank()) {
-                lastFinalAnswer = finalClean
-                responseView?.text = finalClean
+                val verifiedOverlay = if (liveSources.isNotEmpty()) {
+                    com.blueocean.ai.search.CitationVerifier.verify(finalClean, liveSources).verifiedText
+                } else {
+                    finalClean
+                }
+                lastFinalAnswer = verifiedOverlay
+                responseView?.text = verifiedOverlay
                 copyBtn?.visibility = View.VISIBLE
             }
         }

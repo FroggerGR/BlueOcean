@@ -93,7 +93,7 @@ object MemoryManager {
         sanitizeContent(raw)
             .lowercase(Locale.US)
             .replace(Regex("^(?:the\\s+)?user\\s+"), "")
-            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
@@ -230,6 +230,23 @@ object MemoryManager {
         """^#{1,3}\s+(?:profile|preferences|instructions|projects|people|facts|memories)\b""",
         RegexOption.IGNORE_CASE
     )
+
+    /**
+     * Deterministic fallback when a user explicitly says "Remember that ..." / "Don't forget ..."
+     * and a small on-device model omits the save_memory tool call.
+     */
+    fun extractFallbackMemoryFromExplicitIntent(userMessage: String): String? {
+        if (!hasExplicitSaveIntent(userMessage)) return null
+        val cleaned = userMessage.trim()
+            .replace(
+                Regex("^(?:please\s+)?(?:remember\s+that|remember\s+to|don['’]t\s+forget\s+that|don['’]t\s+forget|save\s+(?:this\s+)?to\s+(?:your\s+)?memor(?:y|ies)|add\s+(?:this\s+)?to\s+(?:your\s+)?memor(?:y|ies)|note\s+that|keep\s+in\s+mind\s+that)\s*[:,-]?\s*", RegexOption.IGNORE_CASE),
+                ""
+            )
+            .trim()
+        val sanitized = sanitizeContent(cleaned)
+        if (validateForSave(sanitized) != null) return null
+        return sanitized
+    }
 
     fun looksLikeBulkMemoryPaste(userMessage: String): Boolean {
         val hasMemoryHeaders = userMessage.lines().any { sectionHeaderRegex.containsMatchIn(it.trim()) }

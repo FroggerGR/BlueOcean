@@ -2,10 +2,13 @@
 #include <android/log.h>
 #include <algorithm>
 #include <atomic>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "llama.h"
@@ -15,29 +18,53 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
+constexpr jint CAP_VULKAN_GPU         = 1 << 0;
+constexpr jint CAP_FLASH_ATTN         = 1 << 1;
+constexpr jint CAP_KV_Q8_0            = 1 << 2;
+constexpr jint CAP_GBNF_GRAMMAR       = 1 << 3;
+constexpr jint CAP_LORA_ADAPTERS      = 1 << 4;
+constexpr jint CAP_EMBEDDINGS         = 1 << 5;
+constexpr jint CAP_REPEAT_PENALTY     = 1 << 6;
+
 std::mutex g_mutex;
 llama_model * g_model = nullptr;
 llama_context * g_ctx = nullptr;
 std::vector<llama_token> g_kv_tokens;
-std::atomic<bool> g_cancel{false};
+std::unordered_set<llama_adapter_lora *> g_loaded_loras;
+std::atomic<uint64_t> g_active_gen_id{0};
+std::atomic<uint64_t> g_cancel_gen_id{0};
 bool g_backend_initialized = false;
 int g_last_kv_prefix_hits = 0;
+
+struct SamplerGuard {
+    llama_sampler * ptr = nullptr;
+    ~SamplerGuard() {
+        if (ptr != nullptr) {
+            llama_sampler_free(ptr);
+        }
+    }
+};
 
 void free_locked() {
     g_kv_tokens.clear();
     g_last_kv_prefix_hits = 0;
     if (g_ctx != nullptr) {
+        llama_clear_adapter_lora(g_ctx);
         llama_free(g_ctx);
         g_ctx = nullptr;
     }
+    for (llama_adapter_lora * adapter : g_loaded_loras) {
+        if (adapter != nullptr) {
+            llama_adapter_lora_free(adapter);
+        }
+    }
+    g_loaded_loras.clear();
     if (g_model != nullptr) {
         llama_model_free(g_model);
         g_model = nullptr;
     }
 }
 
-// Returns the number of complete, valid UTF-8 bytes at the front of `buf`.
-// Any trailing incomplete multibyte sequence stays in `buf` for the next token.
 size_t complete_utf8_prefix_len(const std::string & buf) {
     const size_t len = buf.size();
     size_t i = 0;
@@ -53,7 +80,6 @@ size_t complete_utf8_prefix_len(const std::string & buf) {
         } else if ((c & 0xF8) == 0xF0) {
             need = 4;
         } else {
-            // Stray continuation or invalid byte: advance 1 to avoid deadlock.
             i += 1;
             continue;
         }
@@ -65,15 +91,301 @@ size_t complete_utf8_prefix_len(const std::string & buf) {
     return i;
 }
 
-void emit_utf8_bytes(JNIEnv * env, jobject callbackObj, jmethodID onTokenBytesMethod,
+bool emit_utf8_bytes(JNIEnv * env, jobject callbackObj, jmethodID onTokenBytesMethod,
                      const char * data, size_t len) {
-    if (len == 0) return;
+    if (len == 0) return true;
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(len));
-    if (arr == nullptr) return;
+    if (arr == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
     env->SetByteArrayRegion(arr, 0, static_cast<jsize>(len),
                             reinterpret_cast<const jbyte *>(data));
     env->CallVoidMethod(callbackObj, onTokenBytesMethod, arr);
     env->DeleteLocalRef(arr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return false;
+    }
+    return true;
+}
+
+bool is_cancelled(uint64_t myGenId) {
+    return g_cancel_gen_id.load(std::memory_order_acquire) >= myGenId;
+}
+
+bool load_model_internal(const std::string & modelPath,
+                         int nCtx,
+                         int nThreads,
+                         int nBatch,
+                         bool useMmap,
+                         int nGpuLayers,
+                         bool flashAttn,
+                         int kvCacheType) {
+    if (!g_backend_initialized) {
+        llama_backend_init();
+        g_backend_initialized = true;
+    }
+
+    free_locked();
+
+    llama_model_params mparams = llama_model_default_params();
+    // Never use mlock on non-root Android (Samsung One UI lmkd hazard)
+    mparams.use_mmap = useMmap;
+    mparams.use_mlock = false;
+#if defined(GGML_USE_VULKAN)
+    mparams.n_gpu_layers = nGpuLayers > 0 ? nGpuLayers : 0;
+#else
+    (void)nGpuLayers;
+    mparams.n_gpu_layers = 0;
+#endif
+
+    LOGI("Loading GGUF model: %s (mmap=%d, n_ctx=%d, threads=%d, gpu_layers=%d, fa=%d, kv=%d)",
+         modelPath.c_str(), useMmap ? 1 : 0, nCtx, nThreads, mparams.n_gpu_layers,
+         flashAttn ? 1 : 0, kvCacheType);
+
+    g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
+    if (g_model == nullptr && mparams.n_gpu_layers > 0) {
+        LOGI("GPU offload load failed; retrying CPU-only");
+        mparams.n_gpu_layers = 0;
+        g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
+    }
+    if (g_model == nullptr && mparams.use_mmap) {
+        LOGI("mmap load failed; retrying without mmap");
+        mparams.use_mmap = false;
+        g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
+    }
+    if (g_model == nullptr) {
+        LOGE("Failed to load model: %s", modelPath.c_str());
+        return false;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
+    cparams.n_batch = static_cast<uint32_t>(nBatch > 64 ? nBatch : 512);
+    cparams.n_threads = nThreads > 0 ? nThreads : 4;
+    cparams.n_threads_batch = cparams.n_threads;
+
+    bool enableFa = flashAttn || kvCacheType > 0;
+    cparams.flash_attn_type = enableFa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
+    if (kvCacheType == 1) {
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
+    } else if (kvCacheType == 2) {
+        cparams.type_k = GGML_TYPE_Q4_0;
+        cparams.type_v = GGML_TYPE_Q4_0;
+    }
+
+    g_ctx = llama_init_from_model(g_model, cparams);
+    if (g_ctx == nullptr && kvCacheType > 0) {
+        LOGI("Quantized KV context failed; retrying with F16 KV cache");
+        cparams.type_k = GGML_TYPE_F16;
+        cparams.type_v = GGML_TYPE_F16;
+        g_ctx = llama_init_from_model(g_model, cparams);
+    }
+    if (g_ctx == nullptr) {
+        LOGE("Failed to create llama_context");
+        free_locked();
+        return false;
+    }
+
+    LOGI("Model loaded cleanly into native memory");
+    return true;
+}
+
+int generate_stream_internal(JNIEnv * env,
+                             const std::string & prompt,
+                             int maxTokens,
+                             float temperature,
+                             float topP,
+                             int topK,
+                             float repeatPenalty,
+                             int repeatLastN,
+                             const std::string & grammarStr,
+                             const std::string & grammarRoot,
+                             jobject callbackObj,
+                             int & outKvHits) {
+    outKvHits = 0;
+    if (g_model == nullptr || g_ctx == nullptr) {
+        LOGE("generateStream called with no loaded model");
+        return -1;
+    }
+    if (callbackObj == nullptr) {
+        LOGE("generateStream called with null callback");
+        return -2;
+    }
+
+    const uint64_t myGenId = g_active_gen_id.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    jclass cbClass = env->GetObjectClass(callbackObj);
+    if (cbClass == nullptr) return -3;
+    jmethodID onTokenBytesMethod = env->GetMethodID(cbClass, "onTokenBytes", "([B)V");
+    env->DeleteLocalRef(cbClass);
+    if (onTokenBytesMethod == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        LOGE("TokenCallback.onTokenBytes([B)V not found");
+        return -3;
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(g_model);
+    const bool addBos = llama_vocab_get_add_bos(vocab);
+    const int nPromptRaw = llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
+                                          nullptr, 0, addBos, true);
+    if (nPromptRaw >= 0 || nPromptRaw == INT32_MIN) {
+        LOGE("Tokenization length probe failed: %d", nPromptRaw);
+        return -4;
+    }
+    const int nPromptEst = -nPromptRaw;
+
+    std::vector<llama_token> tokens(static_cast<size_t>(nPromptEst));
+    const int nTok = llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
+                                    tokens.data(), static_cast<int32_t>(tokens.size()), addBos, true);
+    if (nTok < 0) {
+        LOGE("Tokenization buffer mismatch");
+        return -5;
+    }
+    tokens.resize(static_cast<size_t>(nTok));
+
+    const uint32_t nCtx = llama_n_ctx(g_ctx);
+    const size_t decodeReserve = std::min<size_t>(
+        static_cast<size_t>(std::max(maxTokens, 64)),
+        static_cast<size_t>(std::max<uint32_t>(64, nCtx / 4))
+    );
+    const size_t maxPromptTokens = nCtx > decodeReserve + 16 ? (nCtx - decodeReserve) : (nCtx / 2);
+
+    // Preserve static system prefix while trimming oldest middle history turns on overflow
+    if (tokens.size() > maxPromptTokens && maxPromptTokens > 128) {
+        const size_t prefixKeep = std::min<size_t>(maxPromptTokens / 3, 512);
+        const size_t tailKeep = maxPromptTokens - prefixKeep;
+        std::vector<llama_token> trimmed;
+        trimmed.reserve(maxPromptTokens);
+        trimmed.insert(trimmed.end(), tokens.begin(), tokens.begin() + static_cast<ptrdiff_t>(prefixKeep));
+        trimmed.insert(trimmed.end(), tokens.end() - static_cast<ptrdiff_t>(tailKeep), tokens.end());
+        tokens.swap(trimmed);
+    }
+
+    size_t lcp = 0;
+    const size_t maxLcp = std::min(g_kv_tokens.size(), tokens.size());
+    while (lcp < maxLcp && g_kv_tokens[lcp] == tokens[lcp]) {
+        lcp++;
+    }
+    if (lcp == tokens.size() && lcp > 0) {
+        lcp = tokens.size() - 1;
+    }
+
+    llama_memory_t mem = llama_get_memory(g_ctx);
+    if (lcp == 0) {
+        llama_memory_clear(mem, true);
+        g_kv_tokens.clear();
+    } else if (lcp < g_kv_tokens.size()) {
+        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(lcp), -1)) {
+            llama_memory_clear(mem, true);
+            g_kv_tokens.clear();
+            lcp = 0;
+        } else {
+            g_kv_tokens.resize(lcp);
+        }
+    }
+    outKvHits = static_cast<int>(lcp);
+    g_last_kv_prefix_hits = outKvHits;
+    LOGI("Prompt tokens=%zu, KV prefix hits=%zu, delta prefill=%zu",
+         tokens.size(), lcp, tokens.size() - lcp);
+
+    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    SamplerGuard samplerGuard{llama_sampler_chain_init(sparams)};
+    llama_sampler * sampler = samplerGuard.ptr;
+    if (sampler == nullptr) return -7;
+
+    if (repeatPenalty > 1.001f && repeatLastN > 0) {
+        llama_sampler_chain_add(
+            sampler,
+            llama_sampler_init_penalties(repeatLastN, repeatPenalty, 0.0f, 0.0f)
+        );
+    }
+    if (!grammarStr.empty()) {
+        const char * root = grammarRoot.empty() ? "root" : grammarRoot.c_str();
+        llama_sampler * gSampler = llama_sampler_init_grammar(vocab, grammarStr.c_str(), root);
+        if (gSampler != nullptr) {
+            llama_sampler_chain_add(sampler, gSampler);
+        } else {
+            LOGE("Invalid GBNF grammar; falling back to unconstrained sampling");
+        }
+    }
+    if (temperature <= 0.0f) {
+        llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(topK > 0 ? topK : 40));
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(topP > 0.0f ? topP : 0.9f, 1));
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    }
+
+    const int32_t nBatch = static_cast<int32_t>(llama_n_batch(g_ctx));
+    for (size_t i = lcp; i < tokens.size(); i += static_cast<size_t>(nBatch)) {
+        if (is_cancelled(myGenId)) {
+            return 0;
+        }
+        int32_t chunk = static_cast<int32_t>(std::min<size_t>(static_cast<size_t>(nBatch), tokens.size() - i));
+        llama_batch batch = llama_batch_get_one(tokens.data() + i, chunk);
+        const int rc = llama_decode(g_ctx, batch);
+        if (rc != 0) {
+            LOGE("llama_decode failed during prefill at offset %zu (rc=%d)", i, rc);
+            llama_memory_clear(mem, true);
+            g_kv_tokens.clear();
+            return rc > 0 ? -8 : -6;
+        }
+        g_kv_tokens.insert(g_kv_tokens.end(), tokens.begin() + static_cast<ptrdiff_t>(i),
+                           tokens.begin() + static_cast<ptrdiff_t>(i + chunk));
+    }
+
+    int generated = 0;
+    std::string utf8Buf;
+    std::vector<char> pieceBuf(256);
+
+    while (generated < maxTokens && !is_cancelled(myGenId)) {
+        if (g_kv_tokens.size() >= nCtx - 4) {
+            break;
+        }
+        llama_token nextToken = llama_sampler_sample(sampler, g_ctx, -1);
+        if (llama_vocab_is_eog(vocab, nextToken)) {
+            break;
+        }
+
+        int32_t n = llama_token_to_piece(vocab, nextToken, pieceBuf.data(),
+                                         static_cast<int32_t>(pieceBuf.size()), 0, true);
+        if (n < 0) {
+            pieceBuf.resize(static_cast<size_t>(-n));
+            n = llama_token_to_piece(vocab, nextToken, pieceBuf.data(),
+                                     static_cast<int32_t>(pieceBuf.size()), 0, true);
+        }
+        if (n > 0) {
+            utf8Buf.append(pieceBuf.data(), static_cast<size_t>(n));
+            size_t readyLen = complete_utf8_prefix_len(utf8Buf);
+            if (readyLen > 0) {
+                if (!emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), readyLen)) {
+                    g_cancel_gen_id.store(myGenId, std::memory_order_release);
+                    return -9;
+                }
+                utf8Buf.erase(0, readyLen);
+            }
+        }
+
+        llama_batch nextBatch = llama_batch_get_one(&nextToken, 1);
+        const int rc = llama_decode(g_ctx, nextBatch);
+        if (rc != 0) {
+            LOGE("llama_decode failed at token %d (rc=%d)", generated, rc);
+            break;
+        }
+        g_kv_tokens.push_back(nextToken);
+        generated++;
+    }
+
+    if (!utf8Buf.empty()) {
+        emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), utf8Buf.size());
+    }
+
+    return generated;
 }
 } // namespace
 
@@ -85,13 +397,25 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeInitBackend(JNIEnv *, jobje
     if (!g_backend_initialized) {
         llama_backend_init();
         g_backend_initialized = true;
-        LOGI("llama.cpp backend initialized: %s", llama_print_system_info());
+        const char * info = llama_print_system_info();
+        LOGI("llama.cpp backend initialized: %s", info ? info : "(unknown)");
     }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetCapabilities(JNIEnv *, jobject) {
+    jint caps = CAP_FLASH_ATTN | CAP_KV_Q8_0 | CAP_GBNF_GRAMMAR |
+                CAP_LORA_ADAPTERS | CAP_EMBEDDINGS | CAP_REPEAT_PENALTY;
+#if defined(GGML_USE_VULKAN)
+    caps |= CAP_VULKAN_GPU;
+#endif
+    return caps;
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetSystemInfo(JNIEnv * env, jobject) {
-    return env->NewStringUTF(llama_print_system_info());
+    const char * info = llama_print_system_info();
+    return env->NewStringUTF(info ? info : "ARM64 Native Runtime");
 }
 
 JNIEXPORT jint JNICALL
@@ -102,66 +426,39 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetLastKvPrefixHits(JNIEnv 
 
 JNIEXPORT jboolean JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeLoadModel(
-        JNIEnv * env,
-        jobject,
-        jstring jModelPath,
-        jint nCtx,
-        jint nThreads,
-        jint nBatch,
-        jboolean useMmap) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_backend_initialized) {
-        llama_backend_init();
-        g_backend_initialized = true;
-    }
-
-    free_locked();
-
+        JNIEnv * env, jobject,
+        jstring jModelPath, jint nCtx, jint nThreads, jint nBatch, jboolean useMmap) {
+    if (jModelPath == nullptr) return JNI_FALSE;
     const char * pathChars = env->GetStringUTFChars(jModelPath, nullptr);
-    if (pathChars == nullptr) {
-        return JNI_FALSE;
-    }
+    if (pathChars == nullptr) return JNI_FALSE;
     std::string modelPath(pathChars);
     env->ReleaseStringUTFChars(jModelPath, pathChars);
 
-    llama_model_params mparams = llama_model_default_params();
-    // Never use LLAMA_LOAD_MODE_MLOCK on non-root Android (Samsung One UI lmkd hazard)
-    mparams.load_mode = (useMmap == JNI_TRUE) ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return load_model_internal(modelPath, nCtx, nThreads, nBatch,
+                               useMmap == JNI_TRUE, 0, true, 1) ? JNI_TRUE : JNI_FALSE;
+}
 
-    LOGI("Loading GGUF model: %s (load_mode=%d, n_ctx=%d, threads=%d)",
-         modelPath.c_str(), static_cast<int>(mparams.load_mode), nCtx, nThreads);
+JNIEXPORT jboolean JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeLoadModelEx(
+        JNIEnv * env, jobject,
+        jstring jModelPath, jint nCtx, jint nThreads, jint nBatch, jboolean useMmap,
+        jint nGpuLayers, jboolean flashAttn, jint kvCacheType) {
+    if (jModelPath == nullptr) return JNI_FALSE;
+    const char * pathChars = env->GetStringUTFChars(jModelPath, nullptr);
+    if (pathChars == nullptr) return JNI_FALSE;
+    std::string modelPath(pathChars);
+    env->ReleaseStringUTFChars(jModelPath, pathChars);
 
-    g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
-    if (g_model == nullptr && mparams.load_mode == LLAMA_LOAD_MODE_MMAP) {
-        LOGI("mmap load failed; retrying with LLAMA_LOAD_MODE_NONE");
-        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
-        g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
-    }
-    if (g_model == nullptr) {
-        LOGE("Failed to load model: %s", modelPath.c_str());
-        return JNI_FALSE;
-    }
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
-    cparams.n_batch = static_cast<uint32_t>(nBatch > 64 ? nBatch : 512);
-    cparams.n_threads = nThreads > 0 ? nThreads : 4;
-    cparams.n_threads_batch = cparams.n_threads;
-
-    g_ctx = llama_init_from_model(g_model, cparams);
-    if (g_ctx == nullptr) {
-        LOGE("Failed to create llama_context");
-        free_locked();
-        return JNI_FALSE;
-    }
-
-    LOGI("Model loaded cleanly into native memory");
-    return JNI_TRUE;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return load_model_internal(modelPath, nCtx, nThreads, nBatch,
+                               useMmap == JNI_TRUE, nGpuLayers,
+                               flashAttn == JNI_TRUE, kvCacheType) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeUnloadModel(JNIEnv *, jobject) {
-    g_cancel.store(true);
+    g_cancel_gen_id.store(g_active_gen_id.load(std::memory_order_acquire) + 1, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_mutex);
     free_locked();
     LOGI("Model unloaded");
@@ -169,155 +466,121 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeUnloadModel(JNIEnv *, jobje
 
 JNIEXPORT void JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeCancelGeneration(JNIEnv *, jobject) {
-    g_cancel.store(true);
+    g_cancel_gen_id.store(g_active_gen_id.load(std::memory_order_acquire) + 1, std::memory_order_release);
 }
 
 JNIEXPORT jint JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGenerateStream(
-        JNIEnv * env,
-        jobject,
-        jstring jPrompt,
-        jint maxTokens,
-        jfloat temperature,
-        jfloat topP,
-        jint topK,
+        JNIEnv * env, jobject,
+        jstring jPrompt, jint maxTokens, jfloat temperature, jfloat topP, jint topK,
         jobject callbackObj) {
-    g_cancel.store(false);
-    std::lock_guard<std::mutex> lock(g_mutex);
-
-    if (g_model == nullptr || g_ctx == nullptr) {
-        LOGE("nativeGenerateStream called with no loaded model");
-        return -1;
-    }
-
+    if (jPrompt == nullptr || callbackObj == nullptr) return -2;
     const char * promptChars = env->GetStringUTFChars(jPrompt, nullptr);
     if (promptChars == nullptr) return -2;
     std::string prompt(promptChars);
     env->ReleaseStringUTFChars(jPrompt, promptChars);
 
-    jclass cbClass = env->GetObjectClass(callbackObj);
-    jmethodID onTokenBytesMethod = env->GetMethodID(cbClass, "onTokenBytes", "([B)V");
-    if (onTokenBytesMethod == nullptr) {
-        LOGE("TokenCallback.onTokenBytes([B)V not found");
-        return -3;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    int kvHits = 0;
+    return generate_stream_internal(env, prompt, maxTokens, temperature, topP, topK,
+                                    1.08f, 64, "", "root", callbackObj, kvHits);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGenerateStreamEx(
+        JNIEnv * env, jobject,
+        jstring jPrompt, jint maxTokens, jfloat temperature, jfloat topP, jint topK,
+        jfloat repeatPenalty, jint repeatLastN,
+        jstring jGrammarStr, jstring jGrammarRoot,
+        jobject callbackObj) {
+    if (jPrompt == nullptr || callbackObj == nullptr) return -2;
+    const char * promptChars = env->GetStringUTFChars(jPrompt, nullptr);
+    if (promptChars == nullptr) return -2;
+    std::string prompt(promptChars);
+    env->ReleaseStringUTFChars(jPrompt, promptChars);
+
+    std::string grammarStr;
+    if (jGrammarStr != nullptr) {
+        const char * gChars = env->GetStringUTFChars(jGrammarStr, nullptr);
+        if (gChars != nullptr) {
+            grammarStr.assign(gChars);
+            env->ReleaseStringUTFChars(jGrammarStr, gChars);
+        }
+    }
+    std::string grammarRoot = "root";
+    if (jGrammarRoot != nullptr) {
+        const char * rChars = env->GetStringUTFChars(jGrammarRoot, nullptr);
+        if (rChars != nullptr) {
+            grammarRoot.assign(rChars);
+            env->ReleaseStringUTFChars(jGrammarRoot, rChars);
+        }
     }
 
-    const llama_vocab * vocab = llama_model_get_vocab(g_model);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    int kvHits = 0;
+    return generate_stream_internal(env, prompt, maxTokens, temperature, topP, topK,
+                                    repeatPenalty, repeatLastN, grammarStr, grammarRoot,
+                                    callbackObj, kvHits);
+}
 
-    const int nPromptEst = -llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
-                                           nullptr, 0, true, true);
-    if (nPromptEst <= 0) {
-        LOGE("Tokenization failed");
-        return -4;
-    }
+JNIEXPORT jlong JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeLoadLoraAdapter(
+        JNIEnv * env, jobject, jstring jAdapterPath) {
+    if (jAdapterPath == nullptr) return 0;
+    const char * pathChars = env->GetStringUTFChars(jAdapterPath, nullptr);
+    if (pathChars == nullptr) return 0;
+    std::string adapterPath(pathChars);
+    env->ReleaseStringUTFChars(jAdapterPath, pathChars);
 
-    std::vector<llama_token> tokens(static_cast<size_t>(nPromptEst));
-    if (llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
-                       tokens.data(), static_cast<int32_t>(tokens.size()), true, true) < 0) {
-        LOGE("Tokenization buffer mismatch");
-        return -5;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_model == nullptr) return 0;
+    llama_adapter_lora * adapter = llama_adapter_lora_init(g_model, adapterPath.c_str());
+    if (adapter == nullptr) {
+        LOGE("Failed to load LoRA adapter: %s", adapterPath.c_str());
+        return 0;
     }
+    g_loaded_loras.insert(adapter);
+    return reinterpret_cast<jlong>(adapter);
+}
 
-    const uint32_t nCtx = llama_n_ctx(g_ctx);
-    if (tokens.size() >= nCtx - 64) {
-        size_t keep = nCtx > 256 ? nCtx - 256 : 128;
-        tokens.erase(tokens.begin(), tokens.end() - static_cast<ptrdiff_t>(keep));
-    }
+JNIEXPORT jboolean JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeSetLoraAdapter(
+        JNIEnv *, jobject, jlong adapterHandle, jfloat scale) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_ctx == nullptr) return JNI_FALSE;
+    llama_clear_adapter_lora(g_ctx);
+    llama_memory_clear(llama_get_memory(g_ctx), true);
+    g_kv_tokens.clear();
+    if (adapterHandle == 0) return JNI_TRUE;
+    auto * adapter = reinterpret_cast<llama_adapter_lora *>(adapterHandle);
+    if (g_loaded_loras.find(adapter) == g_loaded_loras.end()) return JNI_FALSE;
+    return llama_set_adapter_lora(g_ctx, adapter, scale) == 0 ? JNI_TRUE : JNI_FALSE;
+}
 
-    // Longest Common Prefix (LCP) KV cache reuse: preserve static system prefix + shared history
-    size_t lcp = 0;
-    const size_t maxLcp = std::min(g_kv_tokens.size(), tokens.size());
-    while (lcp < maxLcp && g_kv_tokens[lcp] == tokens[lcp]) {
-        lcp++;
-    }
-    // Always evaluate at least the final prompt token so logits exist at index -1
-    if (lcp == tokens.size() && lcp > 0) {
-        lcp = tokens.size() - 1;
-    }
-
-    llama_memory_t mem = llama_get_memory(g_ctx);
-    if (lcp == 0) {
-        llama_memory_clear(mem, true);
+JNIEXPORT void JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeClearLoraAdapters(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_ctx != nullptr) {
+        llama_clear_adapter_lora(g_ctx);
+        llama_memory_clear(llama_get_memory(g_ctx), true);
         g_kv_tokens.clear();
-    } else if (lcp < g_kv_tokens.size()) {
-        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(lcp), -1)) {
-            // Hybrid/recurrent models that disallow partial eviction safely fall back to full clear
-            llama_memory_clear(mem, true);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeFreeLoraAdapter(
+        JNIEnv *, jobject, jlong adapterHandle) {
+    if (adapterHandle == 0) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    auto * adapter = reinterpret_cast<llama_adapter_lora *>(adapterHandle);
+    if (g_loaded_loras.erase(adapter) > 0) {
+        if (g_ctx != nullptr) {
+            llama_rm_adapter_lora(g_ctx, adapter);
+            llama_memory_clear(llama_get_memory(g_ctx), true);
             g_kv_tokens.clear();
-            lcp = 0;
-        } else {
-            g_kv_tokens.resize(lcp);
         }
+        llama_adapter_lora_free(adapter);
     }
-    g_last_kv_prefix_hits = static_cast<int>(lcp);
-    LOGI("Prompt tokens=%zu, KV prefix hits=%zu, delta prefill=%zu",
-         tokens.size(), lcp, tokens.size() - lcp);
-
-    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-    llama_sampler * sampler = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(sampler, llama_sampler_init_top_k(topK > 0 ? topK : 40));
-    llama_sampler_chain_add(sampler, llama_sampler_init_top_p(topP > 0.0f ? topP : 0.9f, 1));
-    llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature >= 0.0f ? temperature : 0.6f));
-    llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
-
-    // Prefill only delta tokens in chunks of n_batch
-    const int32_t nBatch = static_cast<int32_t>(llama_n_batch(g_ctx));
-    for (size_t i = lcp; i < tokens.size(); i += static_cast<size_t>(nBatch)) {
-        if (g_cancel.load()) {
-            llama_sampler_free(sampler);
-            return 0;
-        }
-        int32_t chunk = static_cast<int32_t>(std::min<size_t>(static_cast<size_t>(nBatch), tokens.size() - i));
-        llama_batch batch = llama_batch_get_one(tokens.data() + i, chunk);
-        if (llama_decode(g_ctx, batch) != 0) {
-            LOGE("llama_decode failed during prefill at offset %zu", i);
-            llama_memory_clear(mem, true);
-            g_kv_tokens.clear();
-            llama_sampler_free(sampler);
-            return -6;
-        }
-        g_kv_tokens.insert(g_kv_tokens.end(), tokens.begin() + static_cast<ptrdiff_t>(i),
-                           tokens.begin() + static_cast<ptrdiff_t>(i + chunk));
-    }
-
-    int generated = 0;
-    std::string utf8Buf;
-    char pieceBuf[256];
-
-    while (generated < maxTokens && !g_cancel.load()) {
-        if (g_kv_tokens.size() >= nCtx - 4) {
-            break;
-        }
-        llama_token nextToken = llama_sampler_sample(sampler, g_ctx, -1);
-        if (llama_vocab_is_eog(vocab, nextToken)) {
-            break;
-        }
-
-        int32_t n = llama_token_to_piece(vocab, nextToken, pieceBuf, sizeof(pieceBuf), 0, true);
-        if (n > 0) {
-            utf8Buf.append(pieceBuf, static_cast<size_t>(n));
-            size_t readyLen = complete_utf8_prefix_len(utf8Buf);
-            if (readyLen > 0) {
-                emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), readyLen);
-                utf8Buf.erase(0, readyLen);
-            }
-        }
-
-        llama_batch nextBatch = llama_batch_get_one(&nextToken, 1);
-        if (llama_decode(g_ctx, nextBatch) != 0) {
-            LOGE("llama_decode failed at token %d", generated);
-            break;
-        }
-        g_kv_tokens.push_back(nextToken);
-        generated++;
-    }
-
-    if (!utf8Buf.empty()) {
-        emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), utf8Buf.size());
-    }
-
-    llama_sampler_free(sampler);
-    return generated;
 }
 
 } // extern "C"

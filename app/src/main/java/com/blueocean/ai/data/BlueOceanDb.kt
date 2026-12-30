@@ -19,8 +19,35 @@ enum class AgentTaskStatus(val label: String) {
     NEEDS_APPROVAL("NEEDS YOU"),
     RUNNING("RUNNING"),
     VERIFIED("VERIFIED"),
+    DEGRADED("PARTIAL"),
+    FAILED("FAILED"),
+    CANCELLED("CANCELLED"),
     DENIED("DENIED")
 }
+
+data class VaultDocument(
+    val id: Long,
+    val title: String,
+    val fileName: String,
+    val mimeType: String,
+    val sha256: String,
+    val sizeBytes: Long,
+    val pageCount: Int,
+    val chunkCount: Int,
+    val createdAtMs: Long,
+    val updatedAtMs: Long
+)
+
+data class VaultChunk(
+    val id: Long,
+    val docId: Long,
+    val docTitle: String,
+    val chunkIndex: Int,
+    val pageNumber: Int,
+    val heading: String,
+    val body: String,
+    val embedding: FloatArray? = null
+)
 
 data class AgentTaskRecord(
     val id: Long,
@@ -65,7 +92,7 @@ data class StoredMessage(
  * storing persistent threads, messages + sources + hero web photos + generated file artifacts,
  * Swarm Task Board, persistent User Memories (v7), learned rules, and offline RAG knowledge chunks.
  */
-class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", null, 7) {
+class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", null, 8) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -174,6 +201,55 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS user_memories_fts
                 USING fts4(content, category);
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS vault_documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL UNIQUE,
+                size_bytes INTEGER NOT NULL,
+                page_count INTEGER NOT NULL DEFAULT 1,
+                chunk_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS vault_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id INTEGER NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                page_number INTEGER NOT NULL DEFAULT 1,
+                heading TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                token_count INTEGER NOT NULL DEFAULT 0,
+                embedding_model TEXT NOT NULL DEFAULT '',
+                embedding_dim INTEGER NOT NULL DEFAULT 0,
+                embedding_blob BLOB,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY(doc_id) REFERENCES vault_documents(id) ON DELETE CASCADE
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_vault_chunks_doc ON vault_chunks(doc_id, chunk_index)")
+        db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS vault_chunks_fts USING fts4(heading, body)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_norm ON user_memories(normalized_content)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS memory_consolidation_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                merged_from_ids TEXT NOT NULL,
+                surviving_id INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
                 """.trimIndent()
             )
         }
@@ -229,6 +305,56 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                 }
             }
         }
+            if (oldVersion < 8) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS vault_documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL UNIQUE,
+                size_bytes INTEGER NOT NULL,
+                page_count INTEGER NOT NULL DEFAULT 1,
+                chunk_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS vault_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id INTEGER NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                page_number INTEGER NOT NULL DEFAULT 1,
+                heading TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                token_count INTEGER NOT NULL DEFAULT 0,
+                embedding_model TEXT NOT NULL DEFAULT '',
+                embedding_dim INTEGER NOT NULL DEFAULT 0,
+                embedding_blob BLOB,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY(doc_id) REFERENCES vault_documents(id) ON DELETE CASCADE
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_vault_chunks_doc ON vault_chunks(doc_id, chunk_index)")
+        db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS vault_chunks_fts USING fts4(heading, body)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_norm ON user_memories(normalized_content)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS memory_consolidation_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                merged_from_ids TEXT NOT NULL,
+                surviving_id INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        }
     }
 
     // ---- Persistent User Memories CRUD ----
@@ -254,11 +380,32 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
         return out
     }
 
+    fun getMemoryById(id: Long): UserMemory? {
+        readableDatabase.rawQuery(
+            "SELECT * FROM user_memories WHERE id = ? LIMIT 1",
+            arrayOf(id.toString())
+        ).use { c ->
+            return if (c.moveToFirst()) cursorToMemory(c) else null
+        }
+    }
+
+    fun findMemoryByNormalizedContent(normalizedContent: String): UserMemory? {
+        readableDatabase.rawQuery(
+            "SELECT * FROM user_memories WHERE normalized_content = ? LIMIT 1",
+            arrayOf(normalizedContent)
+        ).use { c ->
+            return if (c.moveToFirst()) cursorToMemory(c) else null
+        }
+    }
+
     fun searchMemories(query: String, limit: Int = 50): List<UserMemory> {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return listMemories(limit = limit)
-        val tokens = trimmed.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }.take(6)
-        if (tokens.isEmpty()) return listMemories(limit = limit)
+        val tokens = trimmed.lowercase(java.util.Locale.ROOT)
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 2 }
+            .take(6)
+        if (tokens.isEmpty()) return emptyList()
         val ftsQuery = tokens.joinToString(" OR ") { "$it*" }
         val out = mutableListOf<UserMemory>()
         runCatching {
@@ -308,7 +455,9 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
         if (rejection != null) return MemorySaveOutcome.Rejected(rejection)
 
         val norm = MemoryManager.normalizeForDedup(clean)
-        val existing = listMemories(limit = 300)
+        findMemoryByNormalizedContent(norm)?.let { return MemorySaveOutcome.AlreadyExists(it) }
+
+        val existing = listMemories(limit = 500)
         val (isExact, match) = MemoryManager.findDuplicateOrSimilar(norm, existing)
         if (isExact && match != null) return MemorySaveOutcome.AlreadyExists(match)
         if (match != null) return MemorySaveOutcome.SimilarExists(match)
@@ -329,13 +478,18 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             put("created_at", now)
             put("updated_at", now)
         }
-        val id = db.insert("user_memories", null, cv)
-        if (id <= 0L) return MemorySaveOutcome.Rejected("Database insert failed.")
-        runCatching {
+        var id = -1L
+        db.beginTransaction()
+        try {
+            id = db.insert("user_memories", null, cv)
+            if (id <= 0L) return MemorySaveOutcome.Rejected("Database insert failed.")
             db.execSQL(
                 "INSERT INTO user_memories_fts(docid, content, category) VALUES (?, ?, ?)",
                 arrayOf(id, clean, cat)
             )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
         return MemorySaveOutcome.Saved(
             UserMemory(
@@ -358,11 +512,17 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
         id: Long,
         newContent: String? = null,
         newCategory: String? = null,
-        isPinned: Boolean? = null
+        isPinned: Boolean? = null,
+        allowLongImport: Boolean = false
     ): Boolean {
-        val current = listMemories(limit = 400).firstOrNull { it.id == id } ?: return false
+        val current = getMemoryById(id) ?: return false
         val clean = newContent?.let { MemoryManager.sanitizeContent(it) } ?: current.content
-        if (clean.length < 4) return false
+        if (newContent != null) {
+            val rejection = MemoryManager.validateForSave(clean, allowLongImport = allowLongImport)
+            if (rejection != null) return false
+        } else if (clean.length < 4) {
+            return false
+        }
         val norm = MemoryManager.normalizeForDedup(clean)
         val cat = newCategory?.let { MemoryManager.sanitizeCategory(it) } ?: current.category
         val pinned = isPinned ?: current.isPinned
@@ -376,30 +536,227 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             put("token_count", MemoryManager.estimateTokens(clean))
             put("updated_at", now)
         }
-        val rows = db.update("user_memories", cv, "id = ?", arrayOf(id.toString()))
-        if (rows > 0) {
-            runCatching {
+        var rows = 0
+        db.beginTransaction()
+        try {
+            rows = db.update("user_memories", cv, "id = ?", arrayOf(id.toString()))
+            if (rows > 0) {
                 db.execSQL("DELETE FROM user_memories_fts WHERE docid = ?", arrayOf(id))
                 db.execSQL(
                     "INSERT INTO user_memories_fts(docid, content, category) VALUES (?, ?, ?)",
                     arrayOf(id, clean, cat)
                 )
             }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
         return rows > 0
     }
 
     fun deleteMemory(id: Long): Boolean {
         val db = writableDatabase
-        val rows = db.delete("user_memories", "id = ?", arrayOf(id.toString()))
-        runCatching { db.execSQL("DELETE FROM user_memories_fts WHERE docid = ?", arrayOf(id)) }
+        var rows = 0
+        db.beginTransaction()
+        try {
+            rows = db.delete("user_memories", "id = ?", arrayOf(id.toString()))
+            db.execSQL("DELETE FROM user_memories_fts WHERE docid = ?", arrayOf(id))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         return rows > 0
     }
 
     fun clearAllMemories() {
         val db = writableDatabase
-        db.delete("user_memories", null, null)
-        runCatching { db.execSQL("DELETE FROM user_memories_fts;") }
+        db.beginTransaction()
+        try {
+            db.delete("user_memories", null, null)
+            db.execSQL("DELETE FROM user_memories_fts;")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun consolidateDuplicateMemories(): Int {
+        val all = listMemories(limit = 500)
+        if (all.size < 2) return 0
+        val deletedIds = mutableSetOf<Long>()
+        var mergedCount = 0
+        val now = System.currentTimeMillis()
+        for (i in all.indices) {
+            val keeper = all[i]
+            if (keeper.id in deletedIds) continue
+            for (j in (i + 1) until all.size) {
+                val cand = all[j]
+                if (cand.id in deletedIds) continue
+                if (cand.category != keeper.category) continue
+                val sim = MemoryManager.jaccardSimilarity(keeper.normalizedContent, cand.normalizedContent)
+                if (keeper.normalizedContent == cand.normalizedContent || sim >= 0.78) {
+                    if (deleteMemory(cand.id)) {
+                        deletedIds += cand.id
+                        mergedCount++
+                        runCatching {
+                            writableDatabase.execSQL(
+                                "INSERT INTO memory_consolidation_log(merged_from_ids, surviving_id, reason, created_at) VALUES (?, ?, ?, ?)",
+                                arrayOf(cand.id.toString(), keeper.id, "dedup_sim_${"%.2f".format(sim)}", now)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return mergedCount
+    }
+
+    fun upsertVaultDocument(
+        title: String,
+        fileName: String,
+        mimeType: String,
+        sha256: String,
+        sizeBytes: Long,
+        pageCount: Int,
+        chunks: List<Triple<Int, String, String>>,
+        embeddings: List<ByteArray?> = emptyList(),
+        embeddingModel: String = "",
+        embeddingDim: Int = 0
+    ): Long {
+        val now = System.currentTimeMillis()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            var existingId = -1L
+            db.rawQuery("SELECT id FROM vault_documents WHERE content_sha256 = ? LIMIT 1", arrayOf(sha256)).use { c ->
+                if (c.moveToFirst()) existingId = c.getLong(0)
+            }
+            if (existingId > 0L) {
+                db.setTransactionSuccessful()
+                return existingId
+            }
+            val cv = ContentValues().apply {
+                put("title", title)
+                put("file_name", fileName)
+                put("mime_type", mimeType)
+                put("content_sha256", sha256)
+                put("size_bytes", sizeBytes)
+                put("page_count", pageCount)
+                put("chunk_count", chunks.size)
+                put("created_at", now)
+                put("updated_at", now)
+            }
+            val docId = db.insert("vault_documents", null, cv)
+            if (docId <= 0L) return -1L
+            chunks.forEachIndexed { idx, (pageNo, heading, body) ->
+                val ccv = ContentValues().apply {
+                    put("doc_id", docId)
+                    put("chunk_index", idx)
+                    put("page_number", pageNo)
+                    put("heading", heading)
+                    put("body", body)
+                    put("token_count", (body.length / 4).coerceAtLeast(1))
+                    put("embedding_model", embeddingModel)
+                    put("embedding_dim", embeddingDim)
+                    embeddings.getOrNull(idx)?.let { put("embedding_blob", it) }
+                    put("created_at", now)
+                }
+                val chunkId = db.insert("vault_chunks", null, ccv)
+                if (chunkId > 0L) {
+                    db.execSQL(
+                        "INSERT INTO vault_chunks_fts(docid, heading, body) VALUES (?, ?, ?)",
+                        arrayOf(chunkId, heading, body)
+                    )
+                }
+            }
+            db.setTransactionSuccessful()
+            return docId
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun listVaultDocuments(limit: Int = 100): List<VaultDocument> {
+        val out = mutableListOf<VaultDocument>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM vault_documents ORDER BY updated_at DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += VaultDocument(
+                    id = c.getLong(c.getColumnIndexOrThrow("id")),
+                    title = c.getString(c.getColumnIndexOrThrow("title")),
+                    fileName = c.getString(c.getColumnIndexOrThrow("file_name")),
+                    mimeType = c.getString(c.getColumnIndexOrThrow("mime_type")),
+                    sha256 = c.getString(c.getColumnIndexOrThrow("content_sha256")),
+                    sizeBytes = c.getLong(c.getColumnIndexOrThrow("size_bytes")),
+                    pageCount = c.getInt(c.getColumnIndexOrThrow("page_count")),
+                    chunkCount = c.getInt(c.getColumnIndexOrThrow("chunk_count")),
+                    createdAtMs = c.getLong(c.getColumnIndexOrThrow("created_at")),
+                    updatedAtMs = c.getLong(c.getColumnIndexOrThrow("updated_at"))
+                )
+            }
+        }
+        return out
+    }
+
+    fun searchVaultChunks(query: String, limit: Int = 8): List<VaultChunk> {
+        val tokens = query.trim().lowercase(java.util.Locale.ROOT)
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 2 }
+            .take(8)
+        if (tokens.isEmpty()) return emptyList()
+        val ftsQuery = tokens.joinToString(" OR ") { "$it*" }
+        val out = mutableListOf<VaultChunk>()
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT vc.id, vc.doc_id, vd.title, vc.chunk_index, vc.page_number, vc.heading, vc.body, vc.embedding_blob, vc.embedding_dim
+                FROM vault_chunks_fts f
+                JOIN vault_chunks vc ON vc.id = f.docid
+                JOIN vault_documents vd ON vd.id = vc.doc_id
+                WHERE vault_chunks_fts MATCH ?
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(ftsQuery, limit.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val blob = c.getBlob(7)
+                    val dim = c.getInt(8)
+                    val emb = if (blob != null && dim > 0) EmbeddingCodec.decodeInt8(blob, dim) else null
+                    out += VaultChunk(
+                        id = c.getLong(0),
+                        docId = c.getLong(1),
+                        docTitle = c.getString(2),
+                        chunkIndex = c.getInt(3),
+                        pageNumber = c.getInt(4),
+                        heading = c.getString(5),
+                        body = c.getString(6),
+                        embedding = emb
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    fun deleteVaultDocument(docId: Long): Boolean {
+        val db = writableDatabase
+        var rows = 0
+        db.beginTransaction()
+        try {
+            db.rawQuery("SELECT id FROM vault_chunks WHERE doc_id = ?", arrayOf(docId.toString())).use { c ->
+                while (c.moveToNext()) {
+                    db.execSQL("DELETE FROM vault_chunks_fts WHERE docid = ?", arrayOf(c.getLong(0)))
+                }
+            }
+            db.delete("vault_chunks", "doc_id = ?", arrayOf(docId.toString()))
+            rows = db.delete("vault_documents", "id = ?", arrayOf(docId.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return rows > 0
     }
 
     fun recordMemoryUsage(ids: List<Long>) {

@@ -554,4 +554,136 @@ object DeviceToolsEngine {
             else -> DeviceToolResult("Unsupported device_action '$action'. Supported: set_alarm, set_timer, open_app.")
         }
     }
+
+    /** Creates a calendar event using CalendarContract (requires WRITE_CALENDAR or falls back to system insert intent). */
+    fun createCalendarEvent(
+        context: Context,
+        title: String,
+        startEpochMs: Long,
+        endEpochMs: Long,
+        location: String = "",
+        description: String = ""
+    ): DeviceToolResult {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return DeviceToolResult("Calendar event title is required.")
+        val safeEnd = if (endEpochMs > startEpochMs) endEpochMs else startEpochMs + 3_600_000L
+
+        val hasWrite = androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.WRITE_CALENDAR
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasWrite) {
+            return DeviceToolResult(
+                summary = "Calendar write permission is needed to add '$cleanTitle'.",
+                missingPermission = android.Manifest.permission.WRITE_CALENDAR
+            )
+        }
+
+        val calId = runCatching {
+            var foundId = -1L
+            context.contentResolver.query(
+                android.provider.CalendarContract.Calendars.CONTENT_URI,
+                arrayOf(android.provider.CalendarContract.Calendars._ID),
+                "${android.provider.CalendarContract.Calendars.VISIBLE} = 1 AND ${android.provider.CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL} >= ?",
+                arrayOf(android.provider.CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR.toString()),
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) foundId = c.getLong(0)
+            }
+            foundId
+        }.getOrDefault(-1L)
+
+        if (calId <= 0L) {
+            return DeviceToolResult("No writable local calendar account found on this device.")
+        }
+
+        val values = android.content.ContentValues().apply {
+            put(android.provider.CalendarContract.Events.DTSTART, startEpochMs)
+            put(android.provider.CalendarContract.Events.DTEND, safeEnd)
+            put(android.provider.CalendarContract.Events.TITLE, cleanTitle)
+            put(android.provider.CalendarContract.Events.CALENDAR_ID, calId)
+            put(android.provider.CalendarContract.Events.EVENT_TIMEZONE, java.util.TimeZone.getDefault().id)
+            if (location.isNotBlank()) put(android.provider.CalendarContract.Events.EVENT_LOCATION, location.trim())
+            if (description.isNotBlank()) put(android.provider.CalendarContract.Events.DESCRIPTION, description.trim())
+        }
+        val uri = runCatching {
+            context.contentResolver.insert(android.provider.CalendarContract.Events.CONTENT_URI, values)
+        }.getOrNull()
+        return if (uri != null) {
+            DeviceToolResult("Added calendar event '$cleanTitle' successfully.")
+        } else {
+            DeviceToolResult("Could not insert calendar event '$cleanTitle'.")
+        }
+    }
+
+    /** Opens the default SMS app pre-populated with recipient and message (draft-only, zero silent send risk). */
+    fun draftSmsIntent(context: Context, recipient: String, body: String): DeviceToolResult {
+        val number = recipient.trim()
+        val intent = android.content.Intent(
+            android.content.Intent.ACTION_SENDTO,
+            android.net.Uri.parse("smsto:${android.net.Uri.encode(number)}")
+        ).apply {
+            putExtra("sms_body", body.trim())
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            DeviceToolResult("Opened SMS draft${if (number.isNotBlank()) " to $number" else ""}.")
+        }.getOrElse {
+            DeviceToolResult("Could not open SMS app: ${it.message}")
+        }
+    }
+
+    /** Opens the default email app pre-populated with recipient, subject, and body (draft-only). */
+    fun draftEmailIntent(context: Context, to: String, subject: String, body: String): DeviceToolResult {
+        val intent = android.content.Intent(
+            android.content.Intent.ACTION_SENDTO,
+            android.net.Uri.parse("mailto:")
+        ).apply {
+            if (to.isNotBlank()) putExtra(android.content.Intent.EXTRA_EMAIL, arrayOf(to.trim()))
+            if (subject.isNotBlank()) putExtra(android.content.Intent.EXTRA_SUBJECT, subject.trim())
+            if (body.isNotBlank()) putExtra(android.content.Intent.EXTRA_TEXT, body.trim())
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            DeviceToolResult("Opened email draft${if (to.isNotBlank()) " to $to" else ""}.")
+        }.getOrElse {
+            DeviceToolResult("Could not open email app: ${it.message}")
+        }
+    }
+
+    /** Schedules an offline local reminder via WorkManager + Android notification. */
+    fun createReminder(context: Context, title: String, delayMinutes: Long): DeviceToolResult {
+        val clean = title.trim()
+        if (clean.isBlank()) return DeviceToolResult("Reminder text is required.")
+        val clampedMins = delayMinutes.coerceIn(1L, 60L * 24L * 30L)
+        val db = com.blueocean.ai.data.BlueOceanDb(context.applicationContext)
+        val taskId = db.insertTask(clean, "REMINDER", com.blueocean.ai.data.AgentTaskStatus.PENDING, "Due in $clampedMins min")
+        com.blueocean.ai.agent.SwarmBackgroundWorker.enqueueOneTime(
+            context = context.applicationContext,
+            taskId = taskId,
+            objective = clean,
+            delayMs = clampedMins * 60_000L,
+            isReminder = true
+        )
+        return DeviceToolResult("Scheduled local reminder '$clean' in $clampedMins minute(s).")
+    }
+
+    /** Reads recent local notifications from the opt-in NotificationContextBridge (100% offline). */
+    fun readRecentNotifications(query: String = "", maxItems: Int = 10): DeviceToolResult {
+        if (!NotificationContextBridge.isConnected) {
+            return DeviceToolResult("Local notification access is not enabled yet. Enable 'BlueOcean Local Context' in Android Notification Access settings.")
+        }
+        val items = NotificationContextBridge.queryRecent(query, maxItems)
+        if (items.isEmpty()) {
+            return DeviceToolResult(if (query.isBlank()) "No recent notifications recorded." else "No recent notifications matching '$query'.")
+        }
+        val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
+        val summary = items.joinToString("\n") { n ->
+            "- [${fmt.format(java.util.Date(n.postTimeMs))}] ${n.appLabel} · ${n.title}: ${n.text}"
+        }
+        return DeviceToolResult("Recent local notifications (${items.size}):\n$summary")
+    }
+
 }

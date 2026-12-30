@@ -1090,7 +1090,7 @@ class WebSearchEngine(
                 return null
             }
             val raw = resp.body?.source()?.let { src ->
-                src.request(64L * 1024L)
+                src.request(256L * 1024L)
                 src.buffer.clone().readUtf8()
             }.orEmpty()
             return HtmlContentExtractor.extract(url, raw, maxChars = 4000)

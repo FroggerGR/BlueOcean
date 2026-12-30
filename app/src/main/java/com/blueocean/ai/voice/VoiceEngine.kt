@@ -240,6 +240,7 @@ class VoiceEngine(private val context: Context) {
 
     // Call / turn epoch & atomic utterance counters (eliminates stale callback races)
     private val turnLock = Any()
+    private val audioRecordLock = Any()
     private val callEpoch = AtomicInteger(0)
     private val turnEpoch = AtomicInteger(0)
     private val activeUtteranceCount = AtomicInteger(0)
@@ -722,9 +723,8 @@ class VoiceEngine(private val context: Context) {
     /** Non-blocking async stop so we never stall main or TTS Binder threads. */
     private fun stopBargeInMonitorAsync() {
         val wasRunning = bargeInRunning.getAndSet(false)
-        val rec = activeAudioRecord
-        if (rec != null) {
-            runCatching { rec.stop() }
+        val rec = synchronized(audioRecordLock) {
+            activeAudioRecord?.also { runCatching { it.stop() } }
         }
         if (wasRunning || rec != null) {
             // Stamp now so startListening() always observes HANDOFF_DELAY_MS while the VAD thread releases AudioRecord
@@ -964,6 +964,7 @@ class VoiceEngine(private val context: Context) {
             override fun onBeginningOfSpeech() {}
 
             override fun onRmsChanged(rmsdB: Float) {
+                if (continuousForCall && epoch != callEpoch.get()) return
                 val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                 _state.update { it.copy(rmsNormalized = norm) }
             }
@@ -1037,6 +1038,7 @@ class VoiceEngine(private val context: Context) {
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (continuousForCall && epoch != callEpoch.get()) return
                 val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()?.trim().orEmpty()
                 if (partial.isNotBlank()) {

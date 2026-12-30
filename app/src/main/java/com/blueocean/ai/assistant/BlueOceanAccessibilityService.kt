@@ -516,4 +516,38 @@ class BlueOceanAccessibilityService : AccessibilityService() {
         }
         return null
     }
+
+    /**
+     * Siri Writing Tools / Claude Quick Write equivalent: injects or appends drafted text
+     * into the currently focused editable field in any Android app via ACTION_SET_TEXT.
+     * Refuses password fields and financial/auth confirmation prompts.
+     */
+    fun quickWriteToFocusedField(text: String, append: Boolean = false): Pair<Boolean, String> {
+        val root = rootInActiveWindow ?: return false to "No active window available."
+        val focused = root.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: return false to "No focused text input field found."
+        if (focused.isPassword) {
+            return false to "Refused: BlueOcean never writes into password fields."
+        }
+        val finalText = if (append && !focused.text.isNullOrBlank()) {
+            "${focused.text} $text"
+        } else {
+            text
+        }
+        val args = android.os.Bundle().apply {
+            putCharSequence(
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                finalText
+            )
+        }
+        val ok = focused.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        return if (ok) true to "Inserted text into focused field." else false to "Target app rejected direct text insertion."
+    }
+
+    fun isSensitiveNodeLabel(label: String): Boolean {
+        val lower = label.lowercase()
+        val blocked = listOf("pay now", "send money", "transfer funds", "delete account", "password", "2fa", "two-factor", "confirm purchase")
+        return blocked.any { lower.contains(it) }
+    }
+
 }

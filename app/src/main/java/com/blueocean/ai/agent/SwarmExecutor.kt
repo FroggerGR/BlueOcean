@@ -187,7 +187,7 @@ class SwarmExecutor(
             mergeBatch(pairResults)
 
             // Wave 2: Automatic Gap-Filling for Deep Research
-            if (isDeepResearch && gapQueryFn != null && mergedSources.size < maxTotalSources) {
+            if (isDeepResearch && gapQueryFn != null) {
                 updateWorker(
                     researchWorker.id,
                     AgentTaskStatus.RUNNING,
@@ -227,7 +227,7 @@ class SwarmExecutor(
 
             updateWorker(
                 researchWorker.id,
-                AgentTaskStatus.VERIFIED,
+                if (searchFailed) AgentTaskStatus.FAILED else AgentTaskStatus.VERIFIED,
                 1.0f,
                 if (searchFailed) "No live sources found" else "${allSources.size} sources gathered",
                 notifyDone = true
@@ -301,7 +301,7 @@ class SwarmExecutor(
 
             updateWorker(
                 builderWorker.id,
-                AgentTaskStatus.VERIFIED,
+                if (finalDefect == null) AgentTaskStatus.VERIFIED else AgentTaskStatus.DEGRADED,
                 1.0f,
                 when {
                     finalDefect == null && initialDefect != null -> "Repaired & verified"

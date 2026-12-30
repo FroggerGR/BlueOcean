@@ -10,23 +10,18 @@ data class RepetitionCheckResult(
 
 /**
  * Real-time Kotlin-layer repetition-loop detector, circuit breaker, and history sanitizer
- * for small on-device models (0.8B–4B) running without native repeat-penalty sampling.
- *
- * Detects and cleanly truncates:
- * 1. Consecutive duplicate paragraphs / lines (e.g., "1. I will write an essay..." x 15)
- * 2. Alternating A/B/A/B cycles (e.g., item 3/5/7 vs item 4/6)
- * 3. Repeated numbered list prefixes ("1. ..." appearing multiple times with similar starts)
- * 4. Inline 8-word n-gram repeats (>= 3x) or 16-word exact suffix repeats
+ * for small on-device models (1.7B-9B), with Unicode support and fenced-code protection.
  */
 object RepetitionGuard {
 
     private val listPrefixRegex = Regex("^\\s*(?:\\d+[.)]|[-*•])\\s*")
     private val multiSpaceRegex = Regex("\\s+")
+    private val nonWordUnicodeRegex = Regex("[^\\p{L}\\p{N}\\s]")
 
     private fun normalizeUnit(text: String): String = text
         .replace(listPrefixRegex, "")
-        .lowercase(Locale.US)
-        .replace(Regex("[^a-z0-9\\s]"), " ")
+        .lowercase(Locale.ROOT)
+        .replace(nonWordUnicodeRegex, " ")
         .replace(multiSpaceRegex, " ")
         .trim()
 
@@ -42,31 +37,33 @@ object RepetitionGuard {
 
     /**
      * Checks live streamed frontend text for repetition attractors.
-     * If tripped, returns tripped=true and cleanText truncated right before the repeated span.
+     * Skips fenced code blocks so legitimate repeated boilerplate/HTML/CSS lines don't false-trip.
      */
     fun checkStreaming(visibleText: String): RepetitionCheckResult {
         if (visibleText.length < 90) return RepetitionCheckResult(false, visibleText)
 
-        // 1. Line/paragraph-level checks (consecutive duplicates, A/B/A/B cycles, repeated "1. ")
         val rawLines = visibleText.split('\n')
         val nonBlankIndices = mutableListOf<Int>()
         val normLines = mutableListOf<String>()
         val seenCounts = HashMap<String, Int>()
+        var inCodeFence = false
 
         for ((idx, line) in rawLines.withIndex()) {
             val trimmed = line.trim()
-            if (trimmed.length < 22) continue
+            if (trimmed.startsWith("```")) {
+                inCodeFence = !inCodeFence
+                continue
+            }
+            if (inCodeFence || trimmed.length < 22) continue
             val norm = normalizeUnit(trimmed)
             if (norm.length < 20) continue
 
-            // Consecutive exact or near-identical line repeat
             val prevNorm = normLines.lastOrNull()
             if (prevNorm != null && jaccardSimilarity(norm, prevNorm) >= 0.90) {
                 val truncated = rawLines.take(idx).joinToString("\n").trimEnd()
                 return RepetitionCheckResult(true, truncated, "consecutive_line_repeat")
             }
 
-            // Same normalized paragraph appearing 2+ times anywhere
             val count = (seenCounts[norm] ?: 0) + 1
             seenCounts[norm] = count
             if (count >= 2) {
@@ -74,12 +71,12 @@ object RepetitionGuard {
                 return RepetitionCheckResult(true, truncated, "duplicate_paragraph")
             }
 
-            // Alternating A/B/A/B cycle detector (catches 3/5/7 vs 4/6 loops)
             val n = normLines.size
             if (n >= 3) {
                 val simA = jaccardSimilarity(norm, normLines[n - 2])
-                val simB = jaccardSimilarity(normLines[n - 1], normLines[n - 3])
-                if (simA >= 0.88 && simB >= 0.88) {
+                val simB = jaccardSimilarity(norm, normLines[n - 1])
+                val simPrev = jaccardSimilarity(normLines[n - 1], normLines[n - 3])
+                if (simA >= 0.88 && simPrev >= 0.88 && simB < 0.90) {
                     val cutIdx = nonBlankIndices[n - 1]
                     val truncated = rawLines.take(cutIdx).joinToString("\n").trimEnd()
                     return RepetitionCheckResult(true, truncated, "ab_cycle_repeat")
@@ -90,20 +87,24 @@ object RepetitionGuard {
             normLines += norm
         }
 
-        // 2. Inline n-gram loop detector (for unpunctuated or single-paragraph loops)
-        val words = visibleText.lowercase(Locale.US)
-            .split(Regex("\\s+"))
-            .filter { it.isNotBlank() }
-        if (words.size >= 36) {
-            val windowStart = (words.size - 220).coerceAtLeast(0)
-            val window = words.subList(windowStart, words.size)
+        // Inline n-gram loop detector with exact offset truncation
+        val tokenMatches = Regex("\\S+").findAll(visibleText).toList()
+        if (tokenMatches.size >= 36) {
+            val windowStart = (tokenMatches.size - 220).coerceAtLeast(0)
+            val window = tokenMatches.subList(windowStart, tokenMatches.size)
+            val normWords = window.map { it.value.lowercase(Locale.ROOT) }
+            val ngramFirstPos = HashMap<String, Int>()
             val ngramCounts = HashMap<String, Int>()
-            for (i in 0..(window.size - 8)) {
-                val gram = window.subList(i, i + 8).joinToString(" ")
+            for (i in 0..(normWords.size - 8)) {
+                val gram = normWords.subList(i, i + 8).joinToString(" ")
                 val c = (ngramCounts[gram] ?: 0) + 1
                 ngramCounts[gram] = c
-                if (c >= 3) {
-                    return RepetitionCheckResult(true, sanitize(visibleText), "ngram_loop")
+                if (c == 1) {
+                    ngramFirstPos[gram] = i
+                } else if (c >= 3) {
+                    val cutCharOffset = window[i].range.first
+                    val truncated = visibleText.substring(0, cutCharOffset).trimEnd()
+                    return RepetitionCheckResult(true, sanitize(truncated), "ngram_loop")
                 }
             }
         }
@@ -116,9 +117,19 @@ object RepetitionGuard {
         val lines = text.split('\n')
         val out = mutableListOf<String>()
         val seenNorms = mutableListOf<String>()
+        var inCodeFence = false
 
         for (line in lines) {
             val trimmed = line.trim()
+            if (trimmed.startsWith("```")) {
+                inCodeFence = !inCodeFence
+                out += line
+                continue
+            }
+            if (inCodeFence) {
+                out += line
+                continue
+            }
             if (trimmed.isEmpty()) {
                 if (out.isNotEmpty() && out.last().isNotEmpty()) out += ""
                 continue
@@ -134,16 +145,11 @@ object RepetitionGuard {
         return out.joinToString("\n").trim()
     }
 
-    /**
-     * Sanitizes a prior assistant turn before injecting into conversation history.
-     * Drops degenerate turns where >45% of content was duplicated so loops never poison future turns.
-     */
     fun sanitizeForHistory(assistantText: String): String {
         val original = assistantText.trim()
         if (original.isEmpty()) return ""
         val cleaned = sanitize(original)
         if (original.length > 180 && cleaned.length < original.length * 0.40) {
-            // Turn was heavily looped; keep only the clean first sentence/paragraph up to 220 chars
             return cleaned.take(220).trim()
         }
         return cleaned

@@ -48,7 +48,7 @@ object HybridRagEngine {
     )
 
     private fun tokenize(text: String): List<String> =
-        text.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 2 && it !in stopWords }
+        text.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 2 && it !in stopWords }
 
     private fun embedHashed(tokens: List<String>): FloatArray {
         val v = FloatArray(VEC_DIM)
@@ -136,7 +136,7 @@ object HybridRagEngine {
             val c = candidates[idx]
             val rrfScore = 1.0 / (rrfK + (lexRanks[idx] ?: 0) + 1.0) +
                 1.0 / (rrfK + (denseRanks[idx] ?: 0) + 1.0) +
-                c.passage.score
+                (c.passage.score * 0.008)
             c.passage.copy(score = rrfScore)
         }.sortedByDescending { it.score }
 
@@ -169,5 +169,44 @@ object HybridRagEngine {
             val tag = if (p.isNews) "[LATEST NEWS] " else "[REFERENCE] "
             "[${p.sourceIndex}] $tag(${p.domain} — ${p.title}): ${p.text}"
         }
+    }
+}
+
+
+/**
+ * Compact INT8 vector codec (4x smaller than FP32) for on-device semantic Vault & Memory retrieval.
+ */
+object EmbeddingCodec {
+    fun encodeInt8(vec: FloatArray): ByteArray {
+        val out = ByteArray(vec.size)
+        for (i in vec.indices) {
+            val scaled = (vec[i].coerceIn(-1f, 1f) * 127f).toInt().coerceIn(-127, 127)
+            out[i] = scaled.toByte()
+        }
+        return out
+    }
+
+    fun decodeInt8(blob: ByteArray, dim: Int): FloatArray {
+        val n = minOf(blob.size, dim)
+        val out = FloatArray(n)
+        for (i in 0 until n) {
+            out[i] = blob[i].toFloat() / 127f
+        }
+        return out
+    }
+
+    fun cosine(a: FloatArray, b: FloatArray): Double {
+        val n = minOf(a.size, b.size)
+        if (n == 0) return 0.0
+        var dot = 0.0
+        var na = 0.0
+        var nb = 0.0
+        for (i in 0 until n) {
+            dot += a[i] * b[i]
+            na += a[i] * a[i]
+            nb += b[i] * b[i]
+        }
+        val denom = kotlin.math.sqrt(na) * kotlin.math.sqrt(nb)
+        return if (denom > 1e-9) dot / denom else 0.0
     }
 }

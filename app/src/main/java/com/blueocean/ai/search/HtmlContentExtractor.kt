@@ -17,7 +17,7 @@ data class ExtractedPage(
  * nav/footer chrome, and collapsing whitespace without requiring a headless browser.
  */
 object HtmlContentExtractor {
-    private val SCRIPT_STYLE_REGEX = Regex("<(script|style|noscript|svg|nav|footer|header|aside)[^>]*>[\\s\\S]*?</\\1>", RegexOption.IGNORE_CASE)
+    private val SCRIPT_STYLE_REGEX = Regex("<(script|style|noscript|svg|nav|footer)[^>]*>[\\s\\S]*?</\\1>", RegexOption.IGNORE_CASE)
     private val TITLE_REGEX = Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
     private val META_TAG_REGEX = Regex("<meta\\b[^>]*>", RegexOption.IGNORE_CASE)
     private val ATTR_REGEX = Regex("([a-zA-Z0-9_:-]+)\\s*=\\s*[\"']([^\"']*)[\"']")

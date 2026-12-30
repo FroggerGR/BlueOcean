@@ -109,6 +109,11 @@ object ToolCallEngine {
             val parsed = parseSingleToolBody(inner, match.value)
             if (parsed != null) out += parsed
         }
+        // Recover complete JSON inside an unclosed <tool_call> at EOF (common on maxTokens cutoff)
+        if (out.isEmpty() && withoutClosedThink.contains("<tool_call>", ignoreCase = true)) {
+            val tail = withoutClosedThink.substringAfterLast("<tool_call>").trim()
+            parseSingleToolBody(tail, "<tool_call>$tail")?.let { out += it }
+        }
         return out
     }
 
@@ -485,6 +490,43 @@ object ToolCallEngine {
                 ToolExecutionResult(call.name, report)
             }
 
+            "create_calendar_event", "add_calendar_event" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val title = call.arguments["title"] ?: call.arguments["summary"] ?: ""
+                val startMs = call.arguments["start_epoch_ms"]?.toLongOrNull() ?: (System.currentTimeMillis() + 3_600_000L)
+                val endMs = call.arguments["end_epoch_ms"]?.toLongOrNull() ?: (startMs + 3_600_000L)
+                val loc = call.arguments["location"] ?: ""
+                val desc = call.arguments["description"] ?: ""
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.createCalendarEvent(context, title, startMs, endMs, loc, desc)
+                ToolExecutionResult(normalizedName, res.summary, missingPermission = res.missingPermission)
+            }
+            "draft_sms", "compose_sms" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val to = call.arguments["to"] ?: call.arguments["recipient"] ?: call.arguments["phone"] ?: ""
+                val body = call.arguments["body"] ?: call.arguments["message"] ?: ""
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.draftSmsIntent(context, to, body)
+                ToolExecutionResult(normalizedName, res.summary)
+            }
+            "draft_email", "compose_email" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val to = call.arguments["to"] ?: call.arguments["recipient"] ?: ""
+                val subj = call.arguments["subject"] ?: ""
+                val body = call.arguments["body"] ?: ""
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.draftEmailIntent(context, to, subj, body)
+                ToolExecutionResult(normalizedName, res.summary)
+            }
+            "create_reminder", "set_reminder" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val title = call.arguments["title"] ?: call.arguments["text"] ?: ""
+                val mins = call.arguments["minutes"]?.toLongOrNull() ?: call.arguments["delay_minutes"]?.toLongOrNull() ?: 30L
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.createReminder(context, title, mins)
+                ToolExecutionResult(normalizedName, res.summary)
+            }
+            "read_notifications", "recent_notifications", "missed_messages" -> {
+                val q = call.arguments["query"] ?: ""
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.readRecentNotifications(q)
+                ToolExecutionResult(normalizedName, res.summary)
+            }
             "screen_action", "phone_action" -> {
                 val actionName = call.arguments["action"].orEmpty().lowercase(Locale.US).trim()
                 val target = call.arguments["target"].orEmpty().trim()

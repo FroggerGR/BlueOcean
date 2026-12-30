@@ -2621,7 +2621,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update {
                     it.copy(
                         savedArtifactPaths = it.savedArtifactPaths + artifact.relativePath,
-                        noticeBanner = if (saved != null) "Saved $safeName to Downloads" else "Saved $safeName to app artifacts"
+                        noticeBanner = saved.fold(onSuccess = { "Saved $safeName to Downloads" }, onFailure = { "Saved $safeName to app artifacts" })
                     )
                 }
             }
@@ -2710,7 +2710,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 val customPersona = _uiState.value.customPersona
                 val isDeepResearch = NeonAgentOrchestrator.isDeepResearchIntent(objective)
                 val isDetailedCanvas = NeonAgentOrchestrator.isDetailedCanvasIntent(objective)
-                val modelProfile = com.blueocean.ai.agent.SwarmModelProfile.forModelId(activeModelId)
+                val modelProfile = com.blueocean.ai.agent.SwarmModelProfile.forModelId(activeModelId, isDetailedCanvas = isDetailedCanvas, isDeepResearch = isDeepResearch)
                 val template = PromptBuilder.chatTemplateForModel(activeModelId)
 
                 val executor = SwarmExecutor(
@@ -2920,7 +2920,12 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 } else null
 
-                val cleanChatAnswer = CanvasPreviewEngine.stripCanvasTagsForChatText(result.finalAnswer)
+                val verifiedSwarmText = if (result.sources.isNotEmpty()) {
+                    CitationVerifier.verify(result.finalAnswer, result.sources).verifiedText
+                } else {
+                    result.finalAnswer
+                }
+                val cleanChatAnswer = CanvasPreviewEngine.stripCanvasTagsForChatText(verifiedSwarmText)
                     .ifBlank {
                         when {
                             canvasPayload != null && canvasPayload.hasRenderableMarkup ->
@@ -2965,6 +2970,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         } else {
                             "Your swarm task finished. I've dropped the full summary and sources into your chat."
                         }
+                    activeVoiceEntryId = entryId
                     voiceEngine.beginSpokenTurn(
                         onFinished = {
                             if (voiceState.value.isVoiceCallActive && !voiceState.value.isMuted) {
@@ -2976,7 +2982,28 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         voiceEngine.markSpokenTurnComplete()
                     }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                workerDbIds.values.forEach { wid ->
+                    runCatching {
+                        val existing = db.listTasks().firstOrNull { it.id == wid }
+                        if (existing != null && (existing.status == AgentTaskStatus.PENDING || existing.status == AgentTaskStatus.RUNNING)) {
+                            db.updateTask(wid, AgentTaskStatus.CANCELLED, existing.progress, "Cancelled by user")
+                        }
+                    }
+                }
+                refreshStateFromDb()
+                if (!isVoice) _uiState.update { it.copy(isGenerating = false, statusLine = "Swarm cancelled") }
+                throw ce
             } catch (t: Throwable) {
+                workerDbIds.values.forEach { wid ->
+                    runCatching {
+                        val existing = db.listTasks().firstOrNull { it.id == wid }
+                        if (existing != null && (existing.status == AgentTaskStatus.PENDING || existing.status == AgentTaskStatus.RUNNING)) {
+                            db.updateTask(wid, AgentTaskStatus.FAILED, existing.progress, t.message ?: "Error")
+                        }
+                    }
+                }
+                refreshStateFromDb()
                 finishAndPersist(
                     threadId = threadId,
                     entryId = entryId,

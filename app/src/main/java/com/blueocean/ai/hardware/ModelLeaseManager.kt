@@ -12,8 +12,8 @@ data class LeaseSnapshot(
 )
 
 /**
- * Ported Frogger ModelLeaseManager: guarantees strictly serialized single-heavy-model
- * occupancy on mobile unified LPDDR5X RAM to avoid Samsung One UI lmkd kills.
+ * Guarantees strictly serialized single-heavy-model occupancy on mobile unified LPDDR5X RAM
+ * to avoid Samsung One UI lmkd kills, without unloading the already-active model right before use.
  */
 class ModelLeaseManager(private val context: Context) {
     private val leaseMutex = Mutex()
@@ -35,6 +35,7 @@ class ModelLeaseManager(private val context: Context) {
         modelId: String,
         requiredHeadroomMb: Long = 1280L,
         onSwitchRequired: suspend (previousId: String?) -> Unit,
+        onLowMemoryPressure: (suspend (snapshot: LeaseSnapshot) -> Unit)? = null,
         block: suspend () -> T
     ): T = leaseMutex.withLock {
         val snap = memorySnapshot()
@@ -42,8 +43,8 @@ class ModelLeaseManager(private val context: Context) {
             onSwitchRequired(activeModelId)
             activeModelId = modelId
         } else if (snap.lowMemory || snap.availRamMb < requiredHeadroomMb) {
-            onSwitchRequired(activeModelId)
-            activeModelId = modelId
+            // Never unload the same active model right before block() executes; allow caller to trim context or GC.
+            onLowMemoryPressure?.invoke(snap)
         }
         block()
     }

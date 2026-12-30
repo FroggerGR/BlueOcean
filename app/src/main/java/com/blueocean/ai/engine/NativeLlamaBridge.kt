@@ -1,6 +1,7 @@
 package com.blueocean.ai.engine
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -13,8 +14,11 @@ data class TokenStreamEvent(
     val tokenIndex: Int,
     val tokensPerSec: Double,
     val kvPrefixHits: Int = 0,
-    val isDone: Boolean = false
+    val isDone: Boolean = false,
+    val errorCode: Int = 0
 )
+
+class NativeInferenceException(val errorCode: Int, message: String) : RuntimeException(message)
 
 interface TokenCallback {
     fun onTokenBytes(utf8: ByteArray)
@@ -25,7 +29,18 @@ class NativeLlamaBridge {
     @Volatile
     private var loadedPath: String? = null
 
+    @Volatile
+    private var cachedCapabilities: Int? = null
+
     companion object {
+        const val CAP_VULKAN_GPU = 1 shl 0
+        const val CAP_FLASH_ATTN = 1 shl 1
+        const val CAP_KV_Q8_0 = 1 shl 2
+        const val CAP_GBNF_GRAMMAR = 1 shl 3
+        const val CAP_LORA_ADAPTERS = 1 shl 4
+        const val CAP_EMBEDDINGS = 1 shl 5
+        const val CAP_REPEAT_PENALTY = 1 shl 6
+
         @Volatile
         private var nativeLoaded = false
 
@@ -45,6 +60,7 @@ class NativeLlamaBridge {
     }
 
     external fun nativeInitBackend()
+    external fun nativeGetCapabilities(): Int
     external fun nativeGetSystemInfo(): String
     external fun nativeGetLastKvPrefixHits(): Int
     external fun nativeLoadModel(
@@ -53,6 +69,16 @@ class NativeLlamaBridge {
         nThreads: Int,
         nBatch: Int,
         useMmap: Boolean
+    ): Boolean
+    external fun nativeLoadModelEx(
+        modelPath: String,
+        nCtx: Int,
+        nThreads: Int,
+        nBatch: Int,
+        useMmap: Boolean,
+        nGpuLayers: Int,
+        flashAttn: Boolean,
+        kvCacheType: Int
     ): Boolean
     external fun nativeUnloadModel()
     external fun nativeCancelGeneration()
@@ -64,6 +90,35 @@ class NativeLlamaBridge {
         topK: Int,
         callback: TokenCallback
     ): Int
+    external fun nativeGenerateStreamEx(
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        repeatPenalty: Float,
+        repeatLastN: Int,
+        grammarStr: String?,
+        grammarRoot: String?,
+        callback: TokenCallback
+    ): Int
+    external fun nativeLoadLoraAdapter(adapterPath: String): Long
+    external fun nativeSetLoraAdapter(adapterHandle: Long, scale: Float): Boolean
+    external fun nativeClearLoraAdapters()
+    external fun nativeFreeLoraAdapter(adapterHandle: Long)
+
+    fun capabilities(): Int {
+        cachedCapabilities?.let { return it }
+        val caps = if (ensureLoaded()) {
+            runCatching { nativeGetCapabilities() }.getOrDefault(0)
+        } else {
+            0
+        }
+        cachedCapabilities = caps
+        return caps
+    }
+
+    fun hasCapability(flag: Int): Boolean = (capabilities() and flag) != 0
 
     fun isModelLoaded(path: String? = null): Boolean {
         val current = loadedPath ?: return false
@@ -91,11 +146,31 @@ class NativeLlamaBridge {
         nCtx: Int,
         nThreads: Int,
         nBatch: Int,
-        useMmap: Boolean
+        useMmap: Boolean,
+        nGpuLayers: Int = 99,
+        flashAttn: Boolean = true,
+        kvCacheType: Int = 1 // 1 = Q8_0
     ): Boolean = withContext(Dispatchers.IO) {
         if (!ensureLoaded()) return@withContext false
         nativeInitBackend()
-        val ok = nativeLoadModel(modelPath, nCtx, nThreads, nBatch, useMmap)
+        val ok = if (hasCapability(CAP_KV_Q8_0) || hasCapability(CAP_FLASH_ATTN)) {
+            runCatching {
+                nativeLoadModelEx(
+                    modelPath = modelPath,
+                    nCtx = nCtx,
+                    nThreads = nThreads,
+                    nBatch = nBatch,
+                    useMmap = useMmap,
+                    nGpuLayers = if (hasCapability(CAP_VULKAN_GPU)) nGpuLayers else 0,
+                    flashAttn = flashAttn,
+                    kvCacheType = kvCacheType
+                )
+            }.getOrElse {
+                nativeLoadModel(modelPath, nCtx, nThreads, nBatch, useMmap)
+            }
+        } else {
+            nativeLoadModel(modelPath, nCtx, nThreads, nBatch, useMmap)
+        }
         loadedPath = if (ok) modelPath else null
         ok
     }
@@ -109,8 +184,28 @@ class NativeLlamaBridge {
 
     fun cancel() {
         if (ensureLoaded()) {
-            nativeCancelGeneration()
+            runCatching { nativeCancelGeneration() }
         }
+    }
+
+    suspend fun loadLoraAdapter(adapterPath: String): Long = withContext(Dispatchers.IO) {
+        if (!ensureLoaded() || !hasCapability(CAP_LORA_ADAPTERS)) return@withContext 0L
+        runCatching { nativeLoadLoraAdapter(adapterPath) }.getOrDefault(0L)
+    }
+
+    suspend fun setLoraAdapter(adapterHandle: Long, scale: Float = 1.0f): Boolean = withContext(Dispatchers.IO) {
+        if (!ensureLoaded() || !hasCapability(CAP_LORA_ADAPTERS)) return@withContext false
+        runCatching { nativeSetLoraAdapter(adapterHandle, scale) }.getOrDefault(false)
+    }
+
+    suspend fun clearLoraAdapters() = withContext(Dispatchers.IO) {
+        if (!ensureLoaded() || !hasCapability(CAP_LORA_ADAPTERS)) return@withContext
+        runCatching { nativeClearLoraAdapters() }
+    }
+
+    suspend fun freeLoraAdapter(adapterHandle: Long) = withContext(Dispatchers.IO) {
+        if (adapterHandle == 0L || !ensureLoaded() || !hasCapability(CAP_LORA_ADAPTERS)) return@withContext
+        runCatching { nativeFreeLoraAdapter(adapterHandle) }
     }
 
     fun generateStream(
@@ -118,11 +213,18 @@ class NativeLlamaBridge {
         maxTokens: Int,
         temperature: Float = 0.55f,
         topP: Float = 0.9f,
-        topK: Int = 40
+        topK: Int = 40,
+        repeatPenalty: Float = 1.08f,
+        repeatLastN: Int = 64,
+        grammar: String? = null,
+        grammarRoot: String = "root"
     ): Flow<TokenStreamEvent> = callbackFlow {
         if (!ensureLoaded() || loadedPath == null) {
             close(IllegalStateException("Native model not loaded"))
             return@callbackFlow
+        }
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) cancel()
         }
         val startNs = System.nanoTime()
         var count = 0
@@ -159,20 +261,85 @@ class NativeLlamaBridge {
                 )
             }
         }
-        withContext(Dispatchers.IO) {
-            nativeGenerateStream(prompt, maxTokens, temperature, topP, topK, cb)
-            val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.001)
-            val kvHits = lastKvPrefixHits()
-            trySend(
-                TokenStreamEvent(
-                    piece = "",
-                    tokenIndex = count,
-                    tokensPerSec = count / elapsedSec,
-                    kvPrefixHits = kvHits,
-                    isDone = true
-                )
-            )
-            close()
+        try {
+            withContext(Dispatchers.IO) {
+                val useExtended = hasCapability(CAP_REPEAT_PENALTY) ||
+                    (!grammar.isNullOrBlank() && hasCapability(CAP_GBNF_GRAMMAR))
+                val rc = if (useExtended) {
+                    runCatching {
+                        nativeGenerateStreamEx(
+                            prompt = prompt,
+                            maxTokens = maxTokens,
+                            temperature = temperature,
+                            topP = topP,
+                            topK = topK,
+                            repeatPenalty = repeatPenalty,
+                            repeatLastN = repeatLastN,
+                            grammarStr = if (hasCapability(CAP_GBNF_GRAMMAR)) grammar else null,
+                            grammarRoot = grammarRoot,
+                            callback = cb
+                        )
+                    }.getOrElse {
+                        nativeGenerateStream(prompt, maxTokens, temperature, topP, topK, cb)
+                    }
+                } else {
+                    nativeGenerateStream(prompt, maxTokens, temperature, topP, topK, cb)
+                }
+
+                // Flush any remaining trailing UTF-8 bytes
+                val tail = pendingBytes.toByteArray()
+                if (tail.isNotEmpty()) {
+                    val inBuf = java.nio.ByteBuffer.wrap(tail)
+                    val outBuf = java.nio.CharBuffer.allocate(tail.size * 2 + 2)
+                    utf8Decoder.decode(inBuf, outBuf, true)
+                    utf8Decoder.flush(outBuf)
+                    outBuf.flip()
+                    val tailPiece = outBuf.toString()
+                    if (tailPiece.isNotEmpty()) {
+                        count++
+                        val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.001)
+                        trySend(
+                            TokenStreamEvent(
+                                piece = tailPiece,
+                                tokenIndex = count,
+                                tokensPerSec = count / elapsedSec,
+                                kvPrefixHits = 0,
+                                isDone = false
+                            )
+                        )
+                    }
+                }
+
+                val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.001)
+                val kvHits = lastKvPrefixHits()
+                if (rc < 0) {
+                    trySend(
+                        TokenStreamEvent(
+                            piece = "",
+                            tokenIndex = count,
+                            tokensPerSec = count / elapsedSec,
+                            kvPrefixHits = kvHits,
+                            isDone = true,
+                            errorCode = rc
+                        )
+                    )
+                    close(NativeInferenceException(rc, "Native llama.cpp inference error (code=$rc)"))
+                } else {
+                    trySend(
+                        TokenStreamEvent(
+                            piece = "",
+                            tokenIndex = count,
+                            tokensPerSec = count / elapsedSec,
+                            kvPrefixHits = kvHits,
+                            isDone = true,
+                            errorCode = 0
+                        )
+                    )
+                    close()
+                }
+            }
+        } finally {
+            cancelHandle?.dispose()
         }
         awaitClose { cancel() }
     }.buffer(Channel.UNLIMITED)

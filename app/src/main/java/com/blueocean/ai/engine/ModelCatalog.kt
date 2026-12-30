@@ -87,7 +87,10 @@ object ModelCatalog {
     fun allowedFileNames(): Set<String> =
         allModels.map { it.fileName }.toSet()
 
-    fun byId(id: String): ModelSpec = allModels.firstOrNull { it.id == id } ?: allModels.first()
+    fun findById(id: String?): ModelSpec? =
+        if (id.isNullOrBlank()) null else allModels.firstOrNull { it.id == id }
+
+    fun byId(id: String): ModelSpec = findById(id) ?: allModels.first()
 
     /**
      * Returns the lean ordered list of models to provision automatically on first start

@@ -111,7 +111,7 @@ class CircleToSearchOverlayView(
     }
 
     init {
-        setLayerType(LAYER_TYPE_SOFTWARE, null)
+        // Hardware-accelerated glow strokes (no CPU software layer jank)
         isClickable = true
         isFocusable = true
     }
@@ -211,7 +211,11 @@ class CircleToSearchOverlayView(
                 invalidate()
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_CANCEL -> {
+                resetSelection()
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
                 val pad = dp(26f)
                 if (boundsRect.width() < pad && boundsRect.height() < pad) {
                     boundsRect.set(startX - pad, startY - pad, startX + pad, startY + pad)

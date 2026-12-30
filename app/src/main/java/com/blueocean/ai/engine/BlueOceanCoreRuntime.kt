@@ -10,15 +10,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 enum class InferenceOwner { NONE, INTERACTIVE, BACKGROUND_PROJECT }
 
 /**
  * Process-wide singleton sharing the loaded local llama.cpp model across MainActivity,
  * Live Voice Call, Background Agentic Projects, and the system-wide VoiceInteractionSession overlay.
- * Provides atomic cooperative preemption, thermal-aware Snapdragon thread scaling, dynamic
- * hardware-pushing context reloads (up to 16K on flagship 16GB Snapdragon devices), and instant
- * user-selectable model switching.
+ * Guarantees atomic cooperative preemption, single-lock ordering, thermal-aware thread scaling,
+ * and zero stale loadedModelId state on failures or unloads.
  */
 object BlueOceanCoreRuntime {
     val llamaBridge = NativeLlamaBridge()
@@ -28,10 +28,15 @@ object BlueOceanCoreRuntime {
     val waitingInteractiveCount = AtomicInteger(0)
     val preemptRequested = AtomicBoolean(false)
     private val legacyPurgeDone = AtomicBoolean(false)
+    private val ownerRef = AtomicReference(InferenceOwner.NONE)
 
-    @Volatile
-    var activeInferenceOwner: InferenceOwner = InferenceOwner.NONE
-        private set
+    private sealed class BgOutcome<out T> {
+        data object Preempted : BgOutcome<Nothing>()
+        data class Completed<T>(val value: T) : BgOutcome<T>()
+    }
+
+    val activeInferenceOwner: InferenceOwner
+        get() = ownerRef.get()
 
     @Volatile
     var loadedModelId: String? = null
@@ -55,13 +60,16 @@ object BlueOceanCoreRuntime {
 
     /**
      * Maximum safe context window for this device's RAM class.
-     * Unlocks 16,384 tokens on 16GB+ flagships and 8,192 tokens on 12GB flagships.
+     * Unlocks up to 32,768 tokens on 16GB+ flagships when Q8_0 KV cache is supported.
      */
-    fun safeMaxContextTokens(profile: DeviceHardwareProfile): Int = when {
-        profile.totalRamGb >= 14.0 -> 16384
-        profile.totalRamGb >= 10.0 -> 8192
-        profile.totalRamGb >= 7.5 -> 6144
-        else -> profile.recommendedContextTokens.coerceAtLeast(4096)
+    fun safeMaxContextTokens(profile: DeviceHardwareProfile): Int {
+        val hasQ8Kv = llamaBridge.hasCapability(NativeLlamaBridge.CAP_KV_Q8_0)
+        return when {
+            profile.totalRamGb >= 14.0 -> if (hasQ8Kv) 32768 else 16384
+            profile.totalRamGb >= 10.0 -> if (hasQ8Kv) 16384 else 8192
+            profile.totalRamGb >= 7.5 -> 6144
+            else -> profile.recommendedContextTokens.coerceAtLeast(4096)
+        }
     }
 
     fun resolveTargetContextTokens(
@@ -77,9 +85,43 @@ object BlueOceanCoreRuntime {
         thermalController = controller
     }
 
+    fun currentThermalController(): ThermalController? = thermalController
+
     private fun computeEffectiveThreads(profile: DeviceHardwareProfile): Int {
         val base = profile.generation.optimalDecodeThreads
         return thermalController?.effectiveThreads(base) ?: base
+    }
+
+    /** Atomically cancels active generation only if [expectedOwner] currently owns the engine. */
+    fun cancelIfOwner(expectedOwner: InferenceOwner): Boolean {
+        if (ownerRef.get() == expectedOwner) {
+            llamaBridge.cancel()
+            return true
+        }
+        return false
+    }
+
+    private suspend fun loadModelLocked(
+        modelPath: String,
+        modelId: String,
+        nCtx: Int,
+        profile: DeviceHardwareProfile
+    ): Boolean {
+        val ok = llamaBridge.loadModel(
+            modelPath = modelPath,
+            nCtx = nCtx,
+            nThreads = computeEffectiveThreads(profile),
+            nBatch = profile.generation.optimalBatchSize,
+            useMmap = profile.useMmapDefault
+        )
+        if (ok) {
+            loadedModelId = modelId
+            loadedContextTokens = nCtx
+        } else {
+            loadedModelId = null
+            loadedContextTokens = 0
+        }
+        return ok
     }
 
     /** Acquires inference lock with interactive priority, cooperatively preempting any background project pass. */
@@ -87,15 +129,13 @@ object BlueOceanCoreRuntime {
         waitingInteractiveCount.incrementAndGet()
         preemptRequested.set(true)
         return try {
-            if (activeInferenceOwner == InferenceOwner.BACKGROUND_PROJECT) {
-                llamaBridge.cancel()
-            }
+            cancelIfOwner(InferenceOwner.BACKGROUND_PROJECT)
             inferenceMutex.withLock {
-                activeInferenceOwner = InferenceOwner.INTERACTIVE
+                ownerRef.set(InferenceOwner.INTERACTIVE)
                 try {
                     block()
                 } finally {
-                    activeInferenceOwner = InferenceOwner.NONE
+                    ownerRef.compareAndSet(InferenceOwner.INTERACTIVE, InferenceOwner.NONE)
                 }
             }
         } finally {
@@ -111,20 +151,22 @@ object BlueOceanCoreRuntime {
             while (waitingInteractiveCount.get() > 0 || preemptRequested.get()) {
                 delay(100L)
             }
-            val acquired = inferenceMutex.withLock {
+            val outcome: BgOutcome<T> = inferenceMutex.withLock {
                 if (waitingInteractiveCount.get() > 0 || preemptRequested.get()) {
-                    activeInferenceOwner = InferenceOwner.NONE
-                    return@withLock null
+                    ownerRef.compareAndSet(InferenceOwner.BACKGROUND_PROJECT, InferenceOwner.NONE)
+                    return@withLock BgOutcome.Preempted
                 }
-                activeInferenceOwner = InferenceOwner.BACKGROUND_PROJECT
+                ownerRef.set(InferenceOwner.BACKGROUND_PROJECT)
                 try {
-                    block()
+                    BgOutcome.Completed(block())
                 } finally {
-                    activeInferenceOwner = InferenceOwner.NONE
+                    ownerRef.compareAndSet(InferenceOwner.BACKGROUND_PROJECT, InferenceOwner.NONE)
                 }
             }
-            if (acquired != null) return acquired
-            delay(100L)
+            when (outcome) {
+                is BgOutcome.Completed -> return outcome.value
+                BgOutcome.Preempted -> delay(100L)
+            }
         }
     }
 
@@ -148,7 +190,7 @@ object BlueOceanCoreRuntime {
             return@withLock true
         }
 
-        val preferredSpec = preferredModelId?.let { ModelCatalog.byId(it) }?.takeIf { installer.isInstalled(it) }
+        val preferredSpec = preferredModelId?.let { ModelCatalog.findById(it) }?.takeIf { installer.isInstalled(it) }
         val bestSpec = preferredSpec ?: installer.bestInstalledModel(profile)
         val (modelFile, targetId) = if (bestSpec != null) {
             installer.modelFile(bestSpec) to bestSpec.id
@@ -158,52 +200,33 @@ object BlueOceanCoreRuntime {
             starterFile to (matched?.id ?: ModelCatalog.BUNDLED_MODEL_ID)
         }
 
-        val ok = llamaBridge.loadModel(
-            modelPath = modelFile.absolutePath,
-            nCtx = targetCtx,
-            nThreads = computeEffectiveThreads(profile),
-            nBatch = profile.generation.optimalBatchSize,
-            useMmap = profile.useMmapDefault
-        )
-        if (ok) {
-            loadedModelId = targetId
-            loadedContextTokens = targetCtx
-        }
-        ok
+        loadModelLocked(modelFile.absolutePath, targetId, targetCtx, profile)
     }
 
     /**
-     * Dynamically reloads the active model when the user switches to Extra High thinking
-     * or raises Max Context in Settings beyond the currently loaded KV cache size.
+     * Dynamically reloads the active model only when requested context exceeds currently loaded KV capacity
+     * (never wastes KV cache by shrinking on XHIGH -> LOW transitions).
      */
     suspend fun ensureContextCapacity(
         context: Context,
-        targetContextTokens: Int
+        targetContextTokens: Int,
+        allowShrink: Boolean = false
     ): Boolean = withInteractivePriority {
         val appCtx = context.applicationContext
         val profile = hardwareProfile(appCtx)
         val clamped = resolveTargetContextTokens(profile, targetContextTokens)
-        if (llamaBridge.isModelLoaded() && loadedContextTokens == clamped) {
+        if (llamaBridge.isModelLoaded() &&
+            (if (allowShrink) loadedContextTokens == clamped else loadedContextTokens >= clamped)
+        ) {
             return@withInteractivePriority true
         }
         val activeId = loadedModelId ?: ModelCatalog.BUNDLED_MODEL_ID
         val installer = ModelInstaller(appCtx)
-        val spec = ModelCatalog.byId(activeId)?.takeIf { installer.isInstalled(it) }
+        val spec = ModelCatalog.findById(activeId)?.takeIf { installer.isInstalled(it) }
             ?: installer.bestInstalledModel(profile)
             ?: return@withInteractivePriority false
 
-        val ok = llamaBridge.loadModel(
-            modelPath = installer.modelFile(spec).absolutePath,
-            nCtx = clamped,
-            nThreads = computeEffectiveThreads(profile),
-            nBatch = profile.generation.optimalBatchSize,
-            useMmap = profile.useMmapDefault
-        )
-        if (ok) {
-            loadedModelId = spec.id
-            loadedContextTokens = clamped
-        }
-        ok
+        loadModelLocked(installer.modelFile(spec).absolutePath, spec.id, clamped, profile)
     }
 
     /** Explicitly switches the active local AI model (used by both Chat and Live Voice Call). */
@@ -215,28 +238,16 @@ object BlueOceanCoreRuntime {
         val appCtx = context.applicationContext
         val profile = hardwareProfile(appCtx)
         val targetCtx = resolveTargetContextTokens(profile, requestedContextTokens)
-        if (loadedModelId == spec.id && llamaBridge.isModelLoaded() && loadedContextTokens == targetCtx) {
+        if (loadedModelId == spec.id && llamaBridge.isModelLoaded() && loadedContextTokens >= targetCtx) {
             return@withInteractivePriority true
         }
         val installer = ModelInstaller(appCtx)
         if (!installer.isInstalled(spec)) return@withInteractivePriority false
-        val ok = llamaBridge.loadModel(
-            modelPath = installer.modelFile(spec).absolutePath,
-            nCtx = targetCtx,
-            nThreads = computeEffectiveThreads(profile),
-            nBatch = profile.generation.optimalBatchSize,
-            useMmap = profile.useMmapDefault
-        )
-        if (ok) {
-            loadedModelId = spec.id
-            loadedContextTokens = targetCtx
-        }
-        ok
+        loadModelLocked(installer.modelFile(spec).absolutePath, spec.id, targetCtx, profile)
     }
 
     /**
      * Non-blocking hot-swap to a newly provisioned flagship model ONLY when the engine is completely idle.
-     * Never interrupts an active voice call or chat generation.
      */
     suspend fun hotSwapModelIfIdle(
         context: Context,
@@ -246,7 +257,7 @@ object BlueOceanCoreRuntime {
         val appCtx = context.applicationContext
         val profile = hardwareProfile(appCtx)
         val targetCtx = resolveTargetContextTokens(profile, requestedContextTokens)
-        if (loadedModelId == spec.id && llamaBridge.isModelLoaded() && loadedContextTokens == targetCtx) return true
+        if (loadedModelId == spec.id && llamaBridge.isModelLoaded() && loadedContextTokens >= targetCtx) return true
         if (waitingInteractiveCount.get() > 0 || preemptRequested.get() || activeInferenceOwner != InferenceOwner.NONE) {
             return false
         }
@@ -255,19 +266,8 @@ object BlueOceanCoreRuntime {
 
         if (!inferenceMutex.tryLock()) return false
         return try {
-            if (loadedModelId == spec.id && llamaBridge.isModelLoaded() && loadedContextTokens == targetCtx) return true
-            val ok = llamaBridge.loadModel(
-                modelPath = installer.modelFile(spec).absolutePath,
-                nCtx = targetCtx,
-                nThreads = computeEffectiveThreads(profile),
-                nBatch = profile.generation.optimalBatchSize,
-                useMmap = profile.useMmapDefault
-            )
-            if (ok) {
-                loadedModelId = spec.id
-                loadedContextTokens = targetCtx
-            }
-            ok
+            if (loadedModelId == spec.id && llamaBridge.isModelLoaded() && loadedContextTokens >= targetCtx) return true
+            loadModelLocked(installer.modelFile(spec).absolutePath, spec.id, targetCtx, profile)
         } finally {
             inferenceMutex.unlock()
         }
@@ -302,7 +302,12 @@ object BlueOceanCoreRuntime {
                 onSwitchRequired = {
                     if (activeInferenceOwner != InferenceOwner.INTERACTIVE || !isBackground) {
                         llamaBridge.unloadModel()
+                        loadedModelId = null
+                        loadedContextTokens = 0
                     }
+                },
+                onLowMemoryPressure = {
+                    System.gc()
                 },
                 block = block
             )

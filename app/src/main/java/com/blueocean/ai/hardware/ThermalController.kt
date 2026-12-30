@@ -3,6 +3,7 @@ package com.blueocean.ai.hardware
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,10 +23,11 @@ enum class ThermalBand(
 
 /**
  * Hysteresis thermal controller adapted to non-root Android PowerManager APIs
- * with defensive runCatching guards for OEM thermal service quirks.
+ * with MainExecutor listener registration and cooldown recovery decay.
  */
 class ThermalController(context: Context) {
-    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    private val appContext = context.applicationContext
+    private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val _band = MutableStateFlow(ThermalBand.NOMINAL)
     val band: StateFlow<ThermalBand> = _band.asStateFlow()
 
@@ -42,7 +44,7 @@ class ThermalController(context: Context) {
         runCatching {
             val pm = powerManager ?: return@runCatching
             _band.value = mapStatus(pm.currentThermalStatus)
-            pm.addThermalStatusListener(listener)
+            pm.addThermalStatusListener(ContextCompat.getMainExecutor(appContext), listener)
             pollHeadroomIfAllowed()
         }
     }
@@ -57,13 +59,16 @@ class ThermalController(context: Context) {
         lastHeadroomPollMs = nowMs
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching {
-                val h = powerManager?.getThermalHeadroom(10) ?: Float.NaN
+                val pm = powerManager ?: return@runCatching
+                val h = pm.getThermalHeadroom(10)
                 if (!h.isNaN() && h >= 0f) {
                     _headroom.value = h
-                    if (h > 1.0f && _band.value.ordinal < ThermalBand.HARD_THROTTLE.ordinal) {
-                        _band.value = ThermalBand.HARD_THROTTLE
-                    } else if (h > 0.92f && _band.value == ThermalBand.NOMINAL) {
-                        _band.value = ThermalBand.SOFT_THROTTLE
+                    val osBand = mapStatus(pm.currentThermalStatus)
+                    _band.value = when {
+                        h > 1.0f -> maxOf(osBand, ThermalBand.HARD_THROTTLE)
+                        h > 0.92f -> maxOf(osBand, ThermalBand.SOFT_THROTTLE)
+                        h < 0.80f -> osBand // Hysteresis cooldown recovery
+                        else -> maxOf(osBand, _band.value)
                     }
                 }
             }
