@@ -190,6 +190,11 @@ object ResponseCleaner {
         RegexOption.IGNORE_CASE
     )
     private val openFileRegex = Regex("<blueocean_file\\s+name=\"([^\"]+)\"\\s*>[\\s\\S]*$", RegexOption.IGNORE_CASE)
+    private val toolCallBlockRegex = Regex(
+        "(?:<tool_call>[\\s\\S]*?(?:</tool_call>|$)|<\\|tool_call_start\\|>[\\s\\S]*?(?:<\\|tool_call_end\\|>|$))",
+        RegexOption.IGNORE_CASE
+    )
+    private val partialToolTailRegex = Regex("(?:</?t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?|<\\|tool_call_[a-z_]*)$", RegexOption.IGNORE_CASE)
     private val searchMarkerRegex = Regex("\\[SEARCH:\\s*([^\\]\\n]+)\\]", RegexOption.IGNORE_CASE)
     private val partialSearchMarkerRegex = Regex("\\[SEARCH:[^\\]]*$", RegexOption.IGNORE_CASE)
 
@@ -299,7 +304,8 @@ object ResponseCleaner {
     fun cleanForStreaming(raw: String, thinkingPreOpened: Boolean = false): String {
         val visible = extractFrontendOnly(raw, thinkingPreOpened)
         if (visible.isBlank()) return ""
-        val withoutSpecial = visible.replace(specialTokenRegex, "")
+        val withoutTools = visible.replace(toolCallBlockRegex, "").replace(partialToolTailRegex, "")
+        val withoutSpecial = withoutTools.replace(specialTokenRegex, "")
         val withoutPartialTail = withoutSpecial.replace(partialTagTailRegex, "")
         val withoutFiles = hideFileBlocksForStreaming(withoutPartialTail)
         val withoutSearch = stripSearchMarkers(withoutFiles)
@@ -308,9 +314,10 @@ object ResponseCleaner {
 
     fun cleanForFinal(raw: String, thinkingPreOpened: Boolean = false): String {
         val visible = extractFrontendOnly(raw, thinkingPreOpened)
+        val withoutTools = visible.replace(toolCallBlockRegex, "")
         val cleaned = stripLeadingMonologue(
             stripSearchMarkers(
-                visible.replace(specialTokenRegex, "")
+                withoutTools.replace(specialTokenRegex, "")
                     .replace(anyThinkTagRegex, "")
                     .trim()
             )
@@ -506,7 +513,9 @@ object PromptBuilder {
         searchFailed: Boolean = false,
         activeProjectSummary: String = "",
         currentDateLabel: String = LocalDate.now().format(DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.US)),
-        chatTemplate: ChatTemplate = ChatTemplate.CHATML
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML,
+        enableTools: Boolean = false,
+        includeScreenTools: Boolean = false
     ): String {
         val sb = StringBuilder()
         val sys = StringBuilder()
@@ -517,6 +526,9 @@ object PromptBuilder {
             if (sessionMode == SessionMode.TASK) {
                 sys.append(TASK_MODE_DIRECTIVE)
             }
+        }
+        if (enableTools) {
+            sys.append("\n\n").append(ToolCallEngine.buildToolsPromptBlock(includeScreenTools))
         }
         if (learnedSkillsBlock.isNotBlank()) {
             sys.append("\n\nUser Rules:\n").append(learnedSkillsBlock.trim())

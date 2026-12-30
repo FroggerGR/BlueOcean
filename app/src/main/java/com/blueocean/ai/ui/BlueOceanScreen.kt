@@ -2,9 +2,11 @@ package com.blueocean.ai.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.role.RoleManager
 import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -111,13 +113,32 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
     DisposableEffect(voiceState.isVoiceCallActive) {
         val act = context as? Activity
         if (voiceState.isVoiceCallActive) {
-            act?.volumeControlStream = AudioManager.STREAM_MUSIC
+            act?.volumeControlStream = AudioManager.STREAM_VOICE_CALL
         } else {
             act?.volumeControlStream = AudioManager.USE_DEFAULT_STREAM_TYPE
         }
         onDispose {
             act?.volumeControlStream = AudioManager.USE_DEFAULT_STREAM_TYPE
         }
+    }
+
+    var isDefaultAssistantHeld by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+            } else false
+        )
+    }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                isDefaultAssistantHeld = context.getSystemService(RoleManager::class.java)
+                    ?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val audioPermLauncher = rememberLauncherForActivityResult(
@@ -129,6 +150,8 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 PendingAudioAction.VOICE_CALL -> viewModel.startVoiceCall()
                 PendingAudioAction.NONE -> Unit
             }
+        } else {
+            viewModel.showTransientNotice("Microphone permission is required for voice. Enable it in App Settings.")
         }
         pendingAudioAction = PendingAudioAction.NONE
     }
@@ -149,7 +172,17 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
 
     val roleRequestLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
-    ) { }
+    ) {
+        val held = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+        } else false
+        isDefaultAssistantHeld = held
+        if (!held) {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
 
     LaunchedEffect(state.entries.size) {
         if (state.entries.isNotEmpty()) {
@@ -526,6 +559,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                     githubUpdateRepo = state.githubUpdateRepo,
                     githubUpdateToken = state.githubUpdateToken,
                     updateStatusText = updateState.statusText,
+                    isDefaultAssistantHeld = isDefaultAssistantHeld,
                     isScreenAgentEnabled = ScreenInteractionBridge.isConnectedFlow.collectAsState().value,
                     onSelectThinking = viewModel::setThinkingLevel,
                     onSelectVoicePreset = viewModel::selectVoicePreset,
@@ -647,6 +681,8 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 showWorkspacePreview = state.showVoiceWorkspacePreview,
                 previewPhotos = latestPhotos,
                 previewSources = latestSources,
+                swarmWorkers = state.activeSwarmWorkers,
+                previewCanvas = latestEntry?.canvasPayload,
                 gyro = gyro,
                 savedArtifactPaths = state.savedArtifactPaths,
                 onMinimizeCall = viewModel::minimizeVoiceCall,
@@ -656,7 +692,8 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 onTapPhoto = { viewModel.peekPhoto(it) },
                 onSelectSource = { viewModel.peekSource(it) },
                 onSaveArtifact = viewModel::saveArtifactToDownloads,
-                onOpenArtifact = viewModel::openArtifact
+                onOpenArtifact = viewModel::openArtifact,
+                onExportCanvas = viewModel::exportCanvasHtml
             )
         }
     }

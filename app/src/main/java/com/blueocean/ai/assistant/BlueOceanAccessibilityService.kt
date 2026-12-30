@@ -2,24 +2,54 @@ package com.blueocean.ai.assistant
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.lang.ref.WeakReference
 
+data class ScreenNodeBox(
+    val text: String,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val isClickable: Boolean = false,
+    val isEditable: Boolean = false
+) {
+    fun intersects(region: RectF): Boolean =
+        right >= region.left && left <= region.right && bottom >= region.top && top <= region.bottom
+
+    fun distanceSqTo(cx: Float, cy: Float): Float {
+        val nx = ((left + right) * 0.5f) - cx
+        val ny = ((top + bottom) * 0.5f) - cy
+        return nx * nx + ny * ny
+    }
+}
+
 sealed class ScreenAction {
     data class ClickText(val label: String) : ScreenAction()
+    data class LongClickText(val label: String) : ScreenAction()
     data class TypeText(val text: String, val targetHint: String? = null) : ScreenAction()
     data object ScrollDown : ScreenAction()
     data object ScrollUp : ScreenAction()
+    data object SwipeLeft : ScreenAction()
+    data object SwipeRight : ScreenAction()
     data object GoBack : ScreenAction()
     data object GoHome : ScreenAction()
+    data class OpenApp(val appName: String) : ScreenAction()
+    data class CopyText(val text: String) : ScreenAction()
 }
 
 /**
- * Process-local bridge to BlueOceanAccessibilityService for reading current screen context
- * and performing user-confirmed UI interactions on any screen.
+ * Process-local bridge to BlueOceanAccessibilityService for reading current screen context,
+ * Circle-to-Search spatial region extraction, and performing user-confirmed UI interactions.
  */
 object ScreenInteractionBridge {
     private val _connected = kotlinx.coroutines.flow.MutableStateFlow(false)
@@ -42,8 +72,39 @@ object ScreenInteractionBridge {
 
     fun isConnected(): Boolean = serviceRef?.get() != null
 
-    fun readActiveScreenSummary(maxChars: Int = 2000): String {
+    fun readActiveScreenSummary(maxChars: Int = 2400): String {
         return serviceRef?.get()?.captureActiveWindowText(maxChars).orEmpty()
+    }
+
+    fun captureVisibleNodeBoxes(): List<ScreenNodeBox> {
+        return serviceRef?.get()?.captureNodeBoxes().orEmpty()
+    }
+
+    fun extractTextInRegion(region: RectF, fallbackBoxes: List<ScreenNodeBox> = emptyList()): String =
+        extractTextInRegion(region.left, region.top, region.right, region.bottom, fallbackBoxes)
+
+    fun extractTextInRegion(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        fallbackBoxes: List<ScreenNodeBox> = emptyList()
+    ): String {
+        val boxes = captureVisibleNodeBoxes().ifEmpty { fallbackBoxes }
+        if (boxes.isEmpty()) return ""
+        val hits = boxes.filter {
+            it.text.isNotBlank() && it.right >= left && it.left <= right && it.bottom >= top && it.top <= bottom
+        }.distinctBy { it.text }
+        if (hits.isNotEmpty()) {
+            return hits.joinToString(" ") { it.text }.take(400)
+        }
+        val cx = (left + right) * 0.5f
+        val cy = (top + bottom) * 0.5f
+        return boxes.filter { it.text.isNotBlank() }
+            .minByOrNull { it.distanceSqTo(cx, cy) }
+            ?.text
+            ?.take(200)
+            .orEmpty()
     }
 
     fun executeAction(action: ScreenAction): Pair<Boolean, String> {
@@ -55,15 +116,33 @@ object ScreenInteractionBridge {
     /** Parses explicit user interaction intents from natural prompts (always executed only when user confirms). */
     fun parseRequestedAction(userPrompt: String): ScreenAction? {
         val trimmed = userPrompt.trim()
-        // Explicit slash commands or clear UI-targeted phrases avoid hijacking normal prompts like "write a poem"
         val slashClick = Regex("^/(?:tap|click)\\s+(.{1,48})$", RegexOption.IGNORE_CASE).find(trimmed)
         if (slashClick != null) return ScreenAction.ClickText(slashClick.groupValues[1].trim())
 
         val slashType = Regex("^/type\\s+(.{1,120})$", RegexOption.IGNORE_CASE).find(trimmed)
         if (slashType != null) return ScreenAction.TypeText(slashType.groupValues[1].trim())
 
+        val openAppMatch = Regex(
+            "^(?:open|launch|start)\\s+(?:the\\s+)?([a-zA-Z0-9 ._-]{2,40})(?:\\s+app)?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (openAppMatch != null) {
+            val target = openAppMatch.groupValues[1].trim()
+            if (target.isNotBlank() && !target.equals("app", true)) {
+                return ScreenAction.OpenApp(target)
+            }
+        }
+
+        val longPressMatch = Regex(
+            "^(?:long[- ]?press|hold)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?([^\"'\\n]{2,48})[\"']?$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (longPressMatch != null) {
+            return ScreenAction.LongClickText(longPressMatch.groupValues[1].trim())
+        }
+
         val clickMatch = Regex(
-            "^(?:tap|click|press)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?([^\"'\\n]{2,48})[\"']?$",
+            "^(?:tap|click|press|select)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?([^\"'\\n]{2,48})[\"']?$",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (clickMatch != null) {
@@ -71,18 +150,36 @@ object ScreenInteractionBridge {
             if (target.isNotBlank()) return ScreenAction.ClickText(target)
         }
 
+        val typeInMatch = Regex(
+            "^(?:type|enter|input|write)\\s+[\"']([^\"'\\n]{1,120})[\"']\\s+(?:in|into|on)\\s+(?:the\\s+)?([a-zA-Z0-9 ._-]{2,40})$",
+            RegexOption.IGNORE_CASE
+        ).find(trimmed)
+        if (typeInMatch != null) {
+            return ScreenAction.TypeText(
+                text = typeInMatch.groupValues[1].trim(),
+                targetHint = typeInMatch.groupValues[2].trim()
+            )
+        }
+
         val typeMatch = Regex(
-            "^(?:type|enter)\\s+[\"']?([^\"'\\n]{1,120})[\"']?$",
+            "^(?:type|enter|input)\\s+[\"']?([^\"'\\n]{1,120})[\"']?$",
             RegexOption.IGNORE_CASE
         ).find(trimmed)
         if (typeMatch != null) {
             return ScreenAction.TypeText(typeMatch.groupValues[1].trim())
         }
 
+        val copyMatch = Regex("^copy\\s+[\"']?([^\"'\\n]{2,200})[\"']?$", RegexOption.IGNORE_CASE).find(trimmed)
+        if (copyMatch != null) {
+            return ScreenAction.CopyText(copyMatch.groupValues[1].trim())
+        }
+
         val lower = trimmed.lowercase()
         return when {
             lower == "scroll down" || lower == "swipe down" -> ScreenAction.ScrollDown
             lower == "scroll up" || lower == "swipe up" -> ScreenAction.ScrollUp
+            lower == "swipe left" -> ScreenAction.SwipeLeft
+            lower == "swipe right" -> ScreenAction.SwipeRight
             lower == "go back" || lower == "back" -> ScreenAction.GoBack
             lower == "go home" || lower == "home" -> ScreenAction.GoHome
             else -> null
@@ -97,9 +194,7 @@ class BlueOceanAccessibilityService : AccessibilityService() {
         ScreenInteractionBridge.attach(this)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // On-demand screen reads happen when the user invokes BlueOcean; avoid heavy per-event work.
-    }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
 
     override fun onInterrupt() = Unit
 
@@ -131,13 +226,46 @@ class BlueOceanAccessibilityService : AccessibilityService() {
         return rootInActiveWindow?.takeIf { it.packageName?.toString() != packageName }
     }
 
-    fun captureActiveWindowText(maxChars: Int = 2000): String {
+    fun captureActiveWindowText(maxChars: Int = 2400): String {
         val root = findTargetAppRoot() ?: return ""
         val sb = StringBuilder()
         val pkg = root.packageName?.toString().orEmpty()
         if (pkg.isNotBlank()) sb.append("App: ").append(pkg).append("\n")
         collectNodeText(root, sb, maxChars)
         return sb.toString().trim()
+    }
+
+    fun captureNodeBoxes(): List<ScreenNodeBox> {
+        val root = findTargetAppRoot() ?: return emptyList()
+        val out = mutableListOf<ScreenNodeBox>()
+        collectNodeBoxes(root, out)
+        return out
+    }
+
+    private fun collectNodeBoxes(node: AccessibilityNodeInfo?, out: MutableList<ScreenNodeBox>) {
+        if (node == null || out.size >= 200) return
+        if (node.isPassword) return
+        val label = node.text?.toString()?.trim().orEmpty()
+            .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
+            .ifBlank { node.hintText?.toString()?.trim().orEmpty() }
+        if (label.isNotBlank() && node.isVisibleToUser) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (!rect.isEmpty) {
+                out += ScreenNodeBox(
+                    text = label.take(160),
+                    left = rect.left,
+                    top = rect.top,
+                    right = rect.right,
+                    bottom = rect.bottom,
+                    isClickable = node.isClickable,
+                    isEditable = node.isEditable
+                )
+            }
+        }
+        for (i in 0 until node.childCount) {
+            collectNodeBoxes(node.getChild(i), out)
+        }
     }
 
     private fun collectNodeText(node: AccessibilityNodeInfo?, sb: StringBuilder, maxChars: Int) {
@@ -172,57 +300,94 @@ class BlueOceanAccessibilityService : AccessibilityService() {
             }
             is ScreenAction.ScrollDown -> performScroll(forward = true)
             is ScreenAction.ScrollUp -> performScroll(forward = false)
-            is ScreenAction.ClickText -> performClickByLabel(action.label)
-            is ScreenAction.TypeText -> performSetText(action.text)
+            is ScreenAction.SwipeLeft -> performHorizontalSwipe(toLeft = true)
+            is ScreenAction.SwipeRight -> performHorizontalSwipe(toLeft = false)
+            is ScreenAction.ClickText -> performClickByLabel(action.label, longClick = false)
+            is ScreenAction.LongClickText -> performClickByLabel(action.label, longClick = true)
+            is ScreenAction.TypeText -> performSetText(action.text, action.targetHint)
+            is ScreenAction.OpenApp -> launchInstalledApp(action.appName)
+            is ScreenAction.CopyText -> copyToClipboard(action.text)
         }
     }
 
-    private fun performClickByLabel(label: String): Pair<Boolean, String> {
+    private fun copyToClipboard(text: String): Pair<Boolean, String> {
+        return runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("BlueOcean", text))
+            true to "Copied to clipboard."
+        }.getOrElse { false to "Could not copy text: ${it.message}" }
+    }
+
+    private fun launchInstalledApp(appName: String): Pair<Boolean, String> {
+        val pm = packageManager
+        val apps = runCatching { pm.getInstalledApplications(0) }.getOrDefault(emptyList())
+        val match = apps.firstOrNull { app ->
+            val label = pm.getApplicationLabel(app).toString()
+            label.equals(appName, ignoreCase = true) || app.packageName.equals(appName, ignoreCase = true)
+        } ?: apps.firstOrNull { app ->
+            val label = pm.getApplicationLabel(app).toString()
+            label.contains(appName, ignoreCase = true)
+        }
+        val pkg = match?.packageName ?: return false to "Could not find app “$appName”."
+        val launch = pm.getLaunchIntentForPackage(pkg)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } ?: return false to "App “$appName” has no launchable screen."
+        return runCatching {
+            startActivity(launch)
+            true to "Opened ${pm.getApplicationLabel(match)}."
+        }.getOrElse { false to "Could not open $appName: ${it.message}" }
+    }
+
+    private fun performClickByLabel(label: String, longClick: Boolean): Pair<Boolean, String> {
         val root = findTargetAppRoot() ?: return false to "No active screen window found."
+        val actionId = if (longClick) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+        val verb = if (longClick) "Long-pressed" else "Tapped"
         val matches = root.findAccessibilityNodeInfosByText(label).orEmpty()
         for (m in matches) {
             var cur: AccessibilityNodeInfo? = m
             while (cur != null) {
-                if (cur.isClickable && cur.isEnabled && cur.isVisibleToUser) {
-                    val ok = cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    if (ok) return true to "Tapped “$label”."
+                val eligible = if (longClick) cur.isLongClickable else cur.isClickable
+                if (eligible && cur.isEnabled && cur.isVisibleToUser) {
+                    val ok = cur.performAction(actionId)
+                    if (ok) return true to "$verb “$label”."
                     break
                 }
                 cur = cur.parent
             }
         }
-        // Fallback: match icon-only buttons by contentDescription (Chrome, YouTube, Compose apps)
-        val descNode = findClickableByContentDescription(root, label)
-        if (descNode != null && descNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            return true to "Tapped “$label”."
+        val descNode = findClickableByContentDescription(root, label, longClick)
+        if (descNode != null && descNode.performAction(actionId)) {
+            return true to "$verb “$label”."
         }
-        return false to "Could not find a clickable control matching “$label” on screen."
+        return false to "Could not find a control matching “$label” on screen."
     }
 
     private fun findClickableByContentDescription(
         node: AccessibilityNodeInfo?,
-        label: String
+        label: String,
+        longClick: Boolean
     ): AccessibilityNodeInfo? {
         if (node == null) return null
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
         if (desc.contains(label, ignoreCase = true) && node.isEnabled && node.isVisibleToUser) {
             var cur: AccessibilityNodeInfo? = node
             while (cur != null) {
-                if (cur.isClickable && cur.isEnabled && cur.isVisibleToUser) return cur
+                val eligible = if (longClick) cur.isLongClickable else cur.isClickable
+                if (eligible && cur.isEnabled && cur.isVisibleToUser) return cur
                 cur = cur.parent
             }
         }
         for (i in 0 until node.childCount) {
-            val found = findClickableByContentDescription(node.getChild(i), label)
+            val found = findClickableByContentDescription(node.getChild(i), label, longClick)
             if (found != null) return found
         }
         return null
     }
 
-    private fun performSetText(text: String): Pair<Boolean, String> {
+    private fun performSetText(text: String, targetHint: String?): Pair<Boolean, String> {
         val root = findTargetAppRoot() ?: return false to "No active screen window found."
-        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?.takeIf { !it.isPassword && it.isEditable }
+        val target = (if (!targetHint.isNullOrBlank()) findEditableByHint(root, targetHint) else null)
+            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { !it.isPassword && it.isEditable }
             ?: findFirstEditable(root)
             ?: return false to "No editable text field found on screen."
         if (!target.isFocused) {
@@ -235,6 +400,23 @@ class BlueOceanAccessibilityService : AccessibilityService() {
         return ok to if (ok) "Entered text into field." else "Could not enter text into field."
     }
 
+    private fun findEditableByHint(node: AccessibilityNodeInfo?, hint: String): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable && !node.isPassword) {
+            val h = listOfNotNull(
+                node.hintText?.toString(),
+                node.contentDescription?.toString(),
+                node.text?.toString()
+            ).joinToString(" ")
+            if (h.contains(hint, ignoreCase = true)) return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findEditableByHint(node.getChild(i), hint)
+            if (found != null) return found
+        }
+        return null
+    }
+
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
         if (node == null) return null
         if (node.isEditable && !node.isPassword) return node
@@ -245,6 +427,22 @@ class BlueOceanAccessibilityService : AccessibilityService() {
         return null
     }
 
+    private fun performHorizontalSwipe(toLeft: Boolean): Pair<Boolean, String> {
+        val dm = resources.displayMetrics
+        val cy = dm.heightPixels * 0.5f
+        val startX = if (toLeft) dm.widthPixels * 0.82f else dm.widthPixels * 0.18f
+        val endX = if (toLeft) dm.widthPixels * 0.18f else dm.widthPixels * 0.82f
+        val path = Path().apply {
+            moveTo(startX, cy)
+            lineTo(endX, cy)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
+            .build()
+        val ok = dispatchGesture(gesture, null, null)
+        return ok to if (ok) (if (toLeft) "Swiped left." else "Swiped right.") else "Swipe failed."
+    }
+
     private fun performScroll(forward: Boolean): Pair<Boolean, String> {
         val root = findTargetAppRoot() ?: return false to "No active screen window found."
         val scrollable = findFirstScrollable(root)
@@ -253,7 +451,6 @@ class BlueOceanAccessibilityService : AccessibilityService() {
             val ok = scrollable.performAction(act)
             if (ok) return true to if (forward) "Scrolled down." else "Scrolled up."
         }
-        // Fallback swipe gesture
         val dm = resources.displayMetrics
         val cx = dm.widthPixels * 0.5f
         val startY = if (forward) dm.heightPixels * 0.68f else dm.heightPixels * 0.32f

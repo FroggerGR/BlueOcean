@@ -66,6 +66,7 @@ fun SpatialControlPanel(
     githubUpdateRepo: String,
     githubUpdateToken: String,
     updateStatusText: String,
+    isDefaultAssistantHeld: Boolean = false,
     isScreenAgentEnabled: Boolean,
     onSelectThinking: (ThinkingLevel) -> Unit,
     onSelectVoicePreset: (FemaleVoicePreset) -> Unit,
@@ -271,9 +272,15 @@ fun SpatialControlPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("SYSTEM AI AGENT (HOLD AI BUTTON)", color = BlueOceanColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            val allReady = isDefaultAssistantHeld && isScreenAgentEnabled
             Text(
-                text = if (isScreenAgentEnabled) "SCREEN ON" else "SETUP",
-                color = if (isScreenAgentEnabled) Color(0xFF34D399) else BlueOceanColors.StarlightCyan,
+                text = when {
+                    allReady -> "GEMINI-MODE ON"
+                    isScreenAgentEnabled -> "SCREEN ON"
+                    isDefaultAssistantHeld -> "OVERLAY ON"
+                    else -> "SETUP"
+                },
+                color = if (allReady || isScreenAgentEnabled || isDefaultAssistantHeld) Color(0xFF34D399) else BlueOceanColors.StarlightCyan,
                 fontSize = 10.5.sp,
                 fontWeight = FontWeight.Bold
             )
@@ -289,7 +296,7 @@ fun SpatialControlPanel(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "Hold your phone's AI / Side button on any screen to summon BlueOcean's dark-blue bottom glow, read screen context, and tap/type on command.",
+                text = "Hold your phone's AI / Side button on any screen to summon BlueOcean's Gemini-style overlay with Circle to Search, screen analysis, web search, and tap/type/app control.",
                 color = BlueOceanColors.TextSecondary,
                 fontSize = 11.5.sp,
                 lineHeight = 16.sp
@@ -303,13 +310,19 @@ fun SpatialControlPanel(
                         .weight(1f)
                         .clip(RoundedCornerShape(10.dp))
                         .background(
-                            Brush.horizontalGradient(listOf(BlueOceanColors.PelagicSapphire, BlueOceanColors.CeruleanGlow))
+                            if (isDefaultAssistantHeld) Brush.horizontalGradient(listOf(Color(0xFF065F46), Color(0xFF10B981)))
+                            else Brush.horizontalGradient(listOf(BlueOceanColors.PelagicSapphire, BlueOceanColors.CeruleanGlow))
                         )
                         .clickable { onOpenAssistantSettings() }
                         .padding(vertical = 8.dp, horizontal = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("1. Default AI", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (isDefaultAssistantHeld) "1. Default AI ✓" else "1. Default AI",
+                        color = Color.White,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Box(
                     modifier = Modifier

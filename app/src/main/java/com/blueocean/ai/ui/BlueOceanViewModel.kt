@@ -29,12 +29,14 @@ import com.blueocean.ai.engine.ModelCatalog
 import com.blueocean.ai.engine.ModelInstallProgress
 import com.blueocean.ai.engine.ModelInstaller
 import com.blueocean.ai.engine.ModelSpec
+import com.blueocean.ai.engine.ParsedFileSpec
 import com.blueocean.ai.engine.PromptBuilder
 import com.blueocean.ai.engine.RepetitionGuard
 import com.blueocean.ai.engine.ResponseCleaner
 import com.blueocean.ai.engine.SessionMode
 import com.blueocean.ai.engine.ThinkingLevel
 import com.blueocean.ai.engine.ThreadTurn
+import com.blueocean.ai.engine.ToolCallEngine
 import com.blueocean.ai.hardware.DeviceHardwareProfile
 import com.blueocean.ai.hardware.ModelLeaseManager
 import com.blueocean.ai.hardware.ThermalBand
@@ -673,7 +675,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 isVoiceCall = true,
                 searchFailed = webCtx.searchFailed,
                 activeProjectSummary = projSummary,
-                chatTemplate = voiceTemplate
+                chatTemplate = voiceTemplate,
+                enableTools = true
             )
 
             val isMiniModel = _uiState.value.activeModelId == ModelCatalog.BUNDLED_MODEL_ID
@@ -695,9 +698,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
 
+            var currentPrompt = prompt
             var pass = streamSinglePass(
-                prompt = prompt,
-                maxTokens = 220,
+                prompt = currentPrompt,
+                maxTokens = 240,
                 temperature = voiceTemp,
                 topP = voiceTopP,
                 topK = voiceTopK,
@@ -708,6 +712,53 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 isBackgroundProject = false,
                 onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
             )
+
+            val voiceSearchCfg = SearchConfig(
+                searxngBaseUrl = state.searxngUrl,
+                braveApiKey = state.braveApiKey,
+                maxResults = 4
+            )
+            var voiceToolRound = 0
+            while (voiceToolRound < 2 && !interactiveCancelled) {
+                val calls = ToolCallEngine.parseToolCalls(pass.rawText, maxCalls = 2)
+                if (calls.isEmpty()) break
+                voiceToolRound++
+                updateEntry(entryId) { it.copy(statusLine = "Voice Call · Running ${calls.first().name}…") }
+                val results = calls.map { ToolCallEngine.executeToolCall(it, searchEngine, voiceSearchCfg) }
+                val newSources = results.flatMap { it.sources }
+                val newPhotos = results.flatMap { it.photos }
+                if (newSources.isNotEmpty() || newPhotos.isNotEmpty()) {
+                    val mergedSources = (activeWebCtx.sources + newSources).distinctBy { it.url }.mapIndexed { i, s -> s.copy(index = i + 1) }
+                    val mergedPhotos = (activeWebCtx.photos + newPhotos).distinctBy { it.imageUrl }.take(3)
+                    activeWebCtx = activeWebCtx.copy(
+                        sources = mergedSources,
+                        photos = mergedPhotos,
+                        heroPhoto = mergedPhotos.firstOrNull() ?: activeWebCtx.heroPhoto
+                    )
+                    updateEntry(entryId) { it.copy(sources = mergedSources, photos = mergedPhotos, heroPhoto = activeWebCtx.heroPhoto) }
+                    if (voiceState.value.isVoiceCallActive) {
+                        _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
+                    }
+                }
+                val assistantTurnEnd = if (voiceTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|eot_id|>" else "<|im_end|>\n"
+                val nextAssistantStart = if (voiceTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|start_header_id|>assistant<|end_header_id|>\n\n" else "<|im_start|>assistant\n<think>\n</think>\n"
+                currentPrompt = currentPrompt + pass.rawText + assistantTurnEnd +
+                    ToolCallEngine.formatToolResponsesTurn(results, voiceTemplate) + nextAssistantStart
+                segmenter.reset()
+                pass = streamSinglePass(
+                    prompt = currentPrompt,
+                    maxTokens = 220,
+                    temperature = voiceTemp,
+                    topP = voiceTopP,
+                    topK = voiceTopK,
+                    thinkingPreOpened = false,
+                    entryId = entryId,
+                    statusPrefix = "Voice Call",
+                    interceptSearchMarker = false,
+                    isBackgroundProject = false,
+                    onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
+                )
+            }
 
             // Tier 2 mid-thinking autonomous search inside Voice Call (when a reasoning model emits [SEARCH: ...])
             if (pass.triggeredSearchQuery != null && !interactiveCancelled) {
@@ -937,7 +988,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun showTransientNotice(msg: String) {
+    fun showTransientNotice(msg: String) {
         _uiState.update { it.copy(noticeBanner = msg) }
         viewModelScope.launch {
             delay(3600)
@@ -1050,32 +1101,49 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun selectOrDownloadModel(spec: ModelSpec) {
+        if (_uiState.value.downloadProgress != null || _uiState.value.isInitializingModel) {
+            showTransientNotice("Please wait for the current model download/load to finish.")
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            val file = if (installer.isInstalled(spec)) {
-                installer.modelFile(spec)
-            } else {
+            if (!installer.isInstalled(spec)) {
                 _uiState.update {
                     it.copy(downloadProgress = ModelInstallProgress(spec.id, 0L, spec.sizeMb * 1024L * 1024L, "Starting ${spec.displayName}…"))
                 }
                 val res = installer.downloadModelResumable(spec) { prog ->
                     _uiState.update { it.copy(downloadProgress = prog) }
                 }
-                res.getOrNull() ?: run {
-                    _uiState.update { it.copy(downloadProgress = null) }
+                if (res.isFailure) {
+                    val msg = res.exceptionOrNull()?.message ?: "Download failed"
+                    _uiState.update {
+                        it.copy(downloadProgress = null, initStatusText = "Download failed: $msg")
+                    }
+                    showTransientNotice("Could not download ${spec.displayName}: $msg")
                     return@launch
                 }
             }
 
             _uiState.update { it.copy(isInitializingModel = true, initStatusText = "Loading ${spec.displayName}…") }
-            BlueOceanCoreRuntime.switchActiveModel(appContext, spec)
-            _uiState.update {
-                it.copy(
-                    activeModelId = spec.id,
-                    activeModelLabel = spec.displayName,
-                    isInitializingModel = false,
-                    downloadProgress = null,
-                    initStatusText = "Active · ${spec.displayName}"
-                )
+            val switched = BlueOceanCoreRuntime.switchActiveModel(appContext, spec)
+            if (switched) {
+                _uiState.update {
+                    it.copy(
+                        activeModelId = spec.id,
+                        activeModelLabel = spec.displayName,
+                        isInitializingModel = false,
+                        downloadProgress = null,
+                        initStatusText = "Active · ${spec.displayName}"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isInitializingModel = false,
+                        downloadProgress = null,
+                        initStatusText = "Failed to load ${spec.displayName}"
+                    )
+                }
+                showTransientNotice("Failed to load ${spec.displayName} — check available RAM.")
             }
             refreshStateFromDb()
         }
@@ -1422,7 +1490,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         searchFailedInitially: Boolean = false,
         allowMidThinkSearch: Boolean = false,
         isBackgroundProject: Boolean = false,
-        onMidThinkSearch: (suspend (String) -> WebContextResult)? = null
+        onMidThinkSearch: (suspend (String) -> WebContextResult)? = null,
+        onFinalRawText: ((String) -> Unit)? = null
     ): Triple<String, Double, WebContextResult?> {
         val chatTemplate = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
         val thinkingPreOpened = thinkingLevel != ThinkingLevel.LOW && chatTemplate == com.blueocean.ai.engine.ChatTemplate.CHATML
@@ -1513,7 +1582,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var lastPassTokens = pass1.tokensGenerated
         var wasLoopAborted = pass1.loopAborted && accumulatedFrontend.isNotBlank()
 
-        if (accumulatedFrontend.isBlank() && thinkingPreOpened && !isCancelledCheck()) {
+        val hasToolCallsInPass1 = ToolCallEngine.parseToolCalls(pass1.rawText).isNotEmpty()
+        if (accumulatedFrontend.isBlank() && !hasToolCallsInPass1 && thinkingPreOpened && !isCancelledCheck()) {
             val thinkingNotes = ResponseCleaner.extractBackendThinking(pass1.rawText, thinkingPreOpened = true)
             val synthPrompt = PromptBuilder.buildThinkingToAnswerPrompt(
                 userQuery = userQuery,
@@ -1563,6 +1633,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             if (contRes.loopAborted) break
         }
 
+        onFinalRawText?.invoke(pass1.rawText)
         return Triple(RepetitionGuard.sanitize(accumulatedFrontend), lastTps, midSearchResult)
     }
 
@@ -2123,6 +2194,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
         val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
         val projSummary = formatActiveProjectForPrompt(state.activeProject)
+        val chatTemplate = PromptBuilder.chatTemplateForModel(state.activeModelId)
         val prompt = PromptBuilder.buildChatPrompt(
             userQuery = query,
             thinkingLevel = state.thinkingLevel,
@@ -2132,13 +2204,15 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             historyTurns = historyTurns,
             searchFailed = webCtx.searchFailed,
             activeProjectSummary = projSummary,
-            chatTemplate = PromptBuilder.chatTemplateForModel(state.activeModelId)
+            chatTemplate = chatTemplate,
+            enableTools = true
         )
 
         val allowTier2Search = !webCtx.searchAttempted &&
             WebSearchEngine.classifySearchNeed(query) == SearchDecision.DEFER_TO_THINKING
 
-        val (frontendAnswer, lastTps, midSearchCtx) = runUnlimitedGeneration(
+        var capturedRawText = ""
+        var (frontendAnswer, lastTps, midSearchCtx) = runUnlimitedGeneration(
             initialPrompt = prompt,
             userQuery = query,
             sourcesBlock = webCtx.sourcesBlock,
@@ -2156,15 +2230,70 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 } else {
                     fetchWebContextIfNeeded(entryId, cleaned, multiHopSwarm = false, forceSearch = true)
                 }
-            }
+            },
+            onFinalRawText = { raw -> capturedRawText = raw }
         )
         if (midSearchCtx != null) {
             webCtx = midSearchCtx
         }
 
+        // Native LFM3/Qwen3.5 tool-calling loop (up to 4 rounds)
+        val toolCreatedFiles = mutableListOf<ParsedFileSpec>()
+        val chatSearchCfg = SearchConfig(
+            searxngBaseUrl = state.searxngUrl,
+            braveApiKey = state.braveApiKey,
+            maxResults = 6
+        )
+        var toolPrompt = prompt
+        var toolRound = 0
+        var lastRawForTools = capturedRawText.ifBlank { frontendAnswer }
+        while (toolRound < 4 && !interactiveCancelled) {
+            val calls = ToolCallEngine.parseToolCalls(lastRawForTools, maxCalls = 3)
+            if (calls.isEmpty()) break
+            toolRound++
+            updateEntry(entryId) { it.copy(statusLine = "Tool · ${calls.joinToString(", ") { c -> c.name }}…") }
+            val results = calls.map { ToolCallEngine.executeToolCall(it, searchEngine, chatSearchCfg) }
+            val newSources = results.flatMap { it.sources }
+            val newPhotos = results.flatMap { it.photos }
+            results.mapNotNullTo(toolCreatedFiles) { it.createdFile }
+            if (newSources.isNotEmpty() || newPhotos.isNotEmpty()) {
+                val mergedSources = (webCtx.sources + newSources).distinctBy { it.url }.mapIndexed { i, s -> s.copy(index = i + 1) }
+                val mergedPhotos = (webCtx.photos + newPhotos).distinctBy { it.imageUrl }.take(3)
+                webCtx = webCtx.copy(
+                    sources = mergedSources,
+                    photos = mergedPhotos,
+                    heroPhoto = mergedPhotos.firstOrNull() ?: webCtx.heroPhoto
+                )
+                updateEntry(entryId) { it.copy(sources = mergedSources, photos = mergedPhotos, heroPhoto = webCtx.heroPhoto) }
+            }
+            val assistantTurnEnd = if (chatTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|eot_id|>" else "<|im_end|>\n"
+            val nextAssistantStart = if (chatTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|start_header_id|>assistant<|end_header_id|>\n\n" else "<|im_start|>assistant\n<think>\n</think>\n"
+            toolPrompt = toolPrompt + lastRawForTools + assistantTurnEnd +
+                ToolCallEngine.formatToolResponsesTurn(results, chatTemplate) + nextAssistantStart
+            val nextPass = streamSinglePass(
+                prompt = toolPrompt,
+                maxTokens = state.thinkingLevel.maxOutputTokens,
+                temperature = state.thinkingLevel.temperature,
+                topP = state.thinkingLevel.topP,
+                topK = state.thinkingLevel.topK,
+                thinkingPreOpened = false,
+                entryId = entryId,
+                statusPrefix = if (state.sessionMode == SessionMode.TASK) "Task · Tool Synthesis" else "Tool Synthesis",
+                interceptSearchMarker = false,
+                isBackgroundProject = false
+            )
+            lastRawForTools = nextPass.rawText.ifBlank { nextPass.frontendText }
+            frontendAnswer = nextPass.frontendText.ifBlank { frontendAnswer }
+            if (nextPass.lastTps > 0.1) lastTps = nextPass.lastTps
+        }
+
+        val toolTagText = toolCreatedFiles.joinToString("\n\n") { f ->
+            "<blueocean_file name=\"${f.fileName}\">\n${f.content}\n</blueocean_file>"
+        }
+        val combinedForArtifacts = if (toolTagText.isNotBlank()) "$frontendAnswer\n\n$toolTagText" else frontendAnswer
         val extracted = FileArtifactEngine.extractAndMaterialize(
             context = appContext,
-            rawText = frontendAnswer,
+            rawText = combinedForArtifacts,
             userPrompt = displayQuestion,
             isTaskMode = isTaskMode
         )

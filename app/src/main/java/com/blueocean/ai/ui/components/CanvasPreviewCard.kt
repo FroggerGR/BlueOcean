@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -321,6 +322,7 @@ private fun SandboxedCanvasWebView(
     onJsError: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val currentOnJsError by rememberUpdatedState(onJsError)
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
@@ -341,16 +343,27 @@ private fun SandboxedCanvasWebView(
                     loadWithOverviewMode = true
                 }
                 addJavascriptInterface(
-                    CanvasJsErrorBridge { msg -> post { onJsError(msg) } },
+                    CanvasJsErrorBridge { msg -> post { currentOnJsError(msg) } },
                     CanvasPreviewEngine.JS_BRIDGE_NAME
                 )
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val url = request?.url?.toString().orEmpty()
+                        return !url.equals("about:blank", ignoreCase = true)
+                    }
+
                     override fun shouldInterceptRequest(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
                         val url = request?.url?.toString().orEmpty()
-                        if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                        if (!url.equals("about:blank", ignoreCase = true) &&
+                            !url.startsWith("data:", ignoreCase = true) &&
+                            !url.startsWith("blob:", ignoreCase = true)
+                        ) {
                             return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                         }
                         return null
@@ -376,6 +389,11 @@ private fun SandboxedCanvasWebView(
                 webView.tag = key
                 webView.loadDataWithBaseURL("about:blank", html, "text/html", "utf-8", null)
             }
+        },
+        onRelease = { webView ->
+            webView.stopLoading()
+            webView.removeJavascriptInterface(CanvasPreviewEngine.JS_BRIDGE_NAME)
+            webView.destroy()
         }
     )
 }
