@@ -43,15 +43,14 @@ class V210DeepUpgradeTestSuite {
     fun swarmExecutor_marksResearchFailedWhenZeroSourcesReturned() = runBlocking {
         val statuses = mutableMapOf<String, AgentTaskStatus>()
         val executor = SwarmExecutor(
-            searchFn = { SearchOutcome(sources = emptyList(), photos = emptyList(), heroPhoto = null) },
-            generateFn = { _, _, _, _ -> "Offline fallback synthesis." to 18.0 },
-            onWorkerUpdated = { id, status, _, _ -> statuses[id] = status }
+            searchFn = { emptyList<WebSource>() to emptyList() },
+            generateFn = { _, _, _, _ -> "Offline fallback synthesis." to 18.0 }
         )
         val workers = listOf(
-            SwarmWorkerSpec("w_res", "Live Search", SwarmWorkerRole.WEB_RESEARCH, "solid state battery 2026"),
-            SwarmWorkerSpec("w_syn", "Synthesis", SwarmWorkerRole.SYNTHESIS, "solid state battery 2026")
+            SwarmWorkerSpec("w_res", SwarmWorkerRole.WEB_RESEARCH, "Live Search", WorkerExecutionLane.IO_PARALLEL, "solid state battery 2026"),
+            SwarmWorkerSpec("w_syn", SwarmWorkerRole.SYNTHESIS, "Synthesis", WorkerExecutionLane.LLM_SERIALIZED, "solid state battery 2026")
         )
-        val result = executor.execute(workers)
+        val result = executor.execute(workers, onTelemetry = { list -> list.forEach { statuses[it.id] = it.status } })
         assertTrue(result.searchFailed)
         assertEquals(AgentTaskStatus.FAILED, statuses["w_res"])
     }
@@ -61,18 +60,17 @@ class V210DeepUpgradeTestSuite {
         val statuses = mutableMapOf<String, AgentTaskStatus>()
         val brokenHtml = "<blueocean_canvas title=\"Broken\"><html><body><script>function x() {</script></body></html></blueocean_canvas>"
         val executor = SwarmExecutor(
-            searchFn = { SearchOutcome(emptyList(), emptyList(), null) },
+            searchFn = { emptyList<WebSource>() to emptyList() },
             generateFn = { worker, _, _, _ ->
                 if (worker.role == SwarmWorkerRole.CANVAS_BUILDER) brokenHtml to 22.0 else "Summary ready." to 25.0
             },
-            repairFn = { _, _, _, _, _ -> brokenHtml to 20.0 },
-            onWorkerUpdated = { id, status, _, _ -> statuses[id] = status }
+            repairFn = { _, _, _, _, _ -> brokenHtml to 20.0 }
         )
         val workers = listOf(
-            SwarmWorkerSpec("w_bld", "Canvas Builder", SwarmWorkerRole.CANVAS_BUILDER, "build interactive app"),
-            SwarmWorkerSpec("w_syn", "Synthesis", SwarmWorkerRole.SYNTHESIS, "build interactive app")
+            SwarmWorkerSpec("w_bld", SwarmWorkerRole.CANVAS_BUILDER, "Canvas Builder", WorkerExecutionLane.LLM_SERIALIZED, "build interactive app"),
+            SwarmWorkerSpec("w_syn", SwarmWorkerRole.SYNTHESIS, "Synthesis", WorkerExecutionLane.LLM_SERIALIZED, "build interactive app")
         )
-        executor.execute(workers)
+        executor.execute(workers, onTelemetry = { list -> list.forEach { statuses[it.id] = it.status } })
         assertEquals(AgentTaskStatus.DEGRADED, statuses["w_bld"])
     }
 
@@ -174,7 +172,7 @@ class V210DeepUpgradeTestSuite {
         assertTrue(grammar.contains("web_search"))
         assertTrue(grammar.contains("save_memory"))
 
-        val sources = listOf(WebSource(1, "Test", "https://example.com", "example.com", "fact", "fact"))
+        val sources = listOf(WebSource(1, "Test", "https://example.com", "example.com", "fact", "fact", "test"))
         val best = CognitiveOverlayEngine.selectBestCandidate(
             candidates = listOf(
                 "Bad answer with fake citations [9] [10] [11].",
