@@ -167,7 +167,11 @@ data class BlueOceanUiState(
     val activeContextTokens: Int = 4096,
     val pendingPermissionRequest: String? = null,
     val showImportMemoriesSheet: Boolean = false,
-    val prefillImportText: String = ""
+    val prefillImportText: String = "",
+    val attachedImageUri: String? = null,
+    val attachedImageLabel: String? = null,
+    val attachedImageAnalysis: String? = null,
+    val isAnalyzingImage: Boolean = false
 )
 
 private data class PassResult(
@@ -222,6 +226,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     private val corePrefs = appContext.getSharedPreferences("blueocean_core_prefs", Context.MODE_PRIVATE)
 
     init {
+        com.blueocean.ai.engine.overlay.CognitiveOverlayEngine.loadMicroModelsFromAssets(appContext)
         val prefs = appContext.getSharedPreferences(FemaleVoicePresets.PREFS_NAME, Context.MODE_PRIVATE)
         val savedPreset = FemaleVoicePresets.byId(prefs.getString(FemaleVoicePresets.KEY_PRESET_ID, FemaleVoicePresets.DEFAULT_PRESET_ID))
         voiceEngine.setVoicePreset(savedPreset)
@@ -440,6 +445,86 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun onInputChange(value: String) = _uiState.update { it.copy(inputText = value) }
+
+    fun clearAttachedImage() = _uiState.update {
+        it.copy(
+            attachedImageUri = null,
+            attachedImageLabel = null,
+            attachedImageAnalysis = null,
+            isAnalyzingImage = false
+        )
+    }
+
+    /** Attaches a photo from Gallery or Camera and runs 100% on-device ML Kit OCR + Vision Labeling + Exif. */
+    fun attachImageUri(uri: android.net.Uri) {
+        val displayLabel = runCatching {
+            appContext.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Photo"
+        _uiState.update {
+            it.copy(
+                attachedImageUri = uri.toString(),
+                attachedImageLabel = "$displayLabel · Analyzing…",
+                attachedImageAnalysis = null,
+                isAnalyzingImage = true
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = com.blueocean.ai.assistant.DeviceToolsEngine.inspectPhotoUri(appContext, uri)
+            val analysis = res.output.trim()
+            val hasOcr = analysis.contains("Extracted Text (OCR):") && !analysis.contains("(no readable text detected)")
+            val badge = buildString {
+                append(displayLabel)
+                append(if (hasOcr) " · OCR + Vision ready" else " · Vision ready")
+            }
+            _uiState.update {
+                if (it.attachedImageUri == uri.toString()) {
+                    it.copy(
+                        attachedImageLabel = badge,
+                        attachedImageAnalysis = analysis,
+                        isAnalyzingImage = false
+                    )
+                } else it
+            }
+        }
+    }
+
+    /** Ingests a user-selected document (.txt, .md, .csv, .json, etc.) into the Local Vault (SQLite v8 + FTS4). */
+    fun ingestVaultDocument(uri: android.net.Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val displayName = runCatching {
+                    appContext.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Document.txt"
+                val mime = appContext.contentResolver.getType(uri) ?: "text/plain"
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: error("Unable to read selected file")
+                val rawText = bytes.decodeToString().trim()
+                if (rawText.isBlank()) error("Selected document has no readable text")
+                val sha = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(bytes).joinToString("") { "%02x".format(it) }
+                val chunkSize = 700
+                val chunks = rawText.chunked(chunkSize).take(80).mapIndexed { idx, body ->
+                    Triple(idx + 1, "Section ${idx + 1}", body.trim())
+                }
+                db.upsertVaultDocument(
+                    title = displayName.substringBeforeLast('.'),
+                    fileName = displayName,
+                    mimeType = mime,
+                    sha256 = sha,
+                    sizeBytes = bytes.size.toLong(),
+                    pageCount = chunks.size.coerceAtLeast(1),
+                    chunks = chunks
+                )
+                showTransientNotice("Indexed '$displayName' into Local Vault (${chunks.size} chunks)")
+            }.onFailure { err ->
+                showTransientNotice("Could not index document: ${err.message ?: "unsupported format"}")
+            }
+        }
+    }
     fun setThinkingLevel(level: ThinkingLevel) {
         corePrefs.edit().putString("thinking_level", level.name).apply()
         val targetCtx = computeTargetContextTokens(thinkingLevel = level)
@@ -1491,8 +1576,13 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun submitQuery() {
-        val raw = _uiState.value.inputText.trim()
-        if (raw.isEmpty() || _uiState.value.isGenerating) return
+        val stateSnap = _uiState.value
+        val attachedUri = stateSnap.attachedImageUri
+        val attachedAnalysis = stateSnap.attachedImageAnalysis
+        val rawInput = stateSnap.inputText.trim()
+        if ((rawInput.isEmpty() && attachedUri == null) || stateSnap.isGenerating) return
+        val raw = rawInput.ifEmpty { "Analyze this image and describe what you see, including any readable text." }
+        if (attachedUri != null) clearAttachedImage()
         if (voiceState.value.isListening) voiceEngine.stopListening()
 
         // Allow natural chat-based steering of a running background project too
@@ -1617,7 +1707,27 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 is NeonCommand.Gauntlet -> Unit // handled above
                 is NeonCommand.StandardAsk -> {
-                    runInferencePipeline(threadId, entryId, raw, parsedCmd.prompt)
+                    val overlayPlan = com.blueocean.ai.engine.overlay.CognitiveOverlayEngine.routeAndPlan(
+                        prompt = parsedCmd.prompt,
+                        currentThinking = _uiState.value.thinkingLevel,
+                        isVoiceCall = false
+                    )
+                    val vaultBlock = if (overlayPlan.needsVaultSearch) {
+                        com.blueocean.ai.engine.overlay.CognitiveOverlayEngine.buildVaultContextBlock(db, parsedCmd.prompt)
+                    } else ""
+                    val augmentedPrompt = buildString {
+                        if (!attachedAnalysis.isNullOrBlank()) {
+                            append("[ATTACHED IMAGE ANALYSIS (100% On-Device ML Kit Vision + OCR)]\n")
+                            append(attachedAnalysis)
+                            append("\n\n")
+                        }
+                        if (vaultBlock.isNotBlank()) {
+                            append(vaultBlock)
+                            append("\n\n")
+                        }
+                        append(parsedCmd.prompt)
+                    }
+                    runInferencePipeline(threadId, entryId, raw, augmentedPrompt)
                 }
             }
         }

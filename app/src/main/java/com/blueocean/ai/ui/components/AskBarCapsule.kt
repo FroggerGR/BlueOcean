@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
@@ -41,8 +42,8 @@ import com.blueocean.ai.ui.theme.BlueOceanColors
 
 /**
  * Floating sculpted 3D dark-glass Ask capsule hovering over the pelagic blue horizon glow,
- * with Voice-to-Text (Mic), Live Voice Call mode, 3D Controls, and Send/Stop.
- * Web search is fully autonomous (no manual search toggle button).
+ * with Image/Camera/Vault Attachment trigger, Voice-to-Text (Mic), Live Voice Call mode,
+ * 3D Controls, and Send/Stop.
  */
 @Composable
 fun AskBarCapsule(
@@ -56,10 +57,13 @@ fun AskBarCapsule(
     onOpenControls: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
+    hasAttachment: Boolean = false,
+    onToggleAttachMenu: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val haptics = LocalHapticFeedback.current
     val shape = RoundedCornerShape(26.dp)
+    val canSend = text.isNotBlank() || hasAttachment
 
     Row(
         modifier = modifier
@@ -79,16 +83,36 @@ fun AskBarCapsule(
                 width = 1.dp,
                 brush = Brush.linearGradient(
                     listOf(
-                        if (isListening) BlueOceanColors.StarlightCyan else BlueOceanColors.SpecularCyanRim,
+                        if (isListening || hasAttachment) BlueOceanColors.StarlightCyan else BlueOceanColors.SpecularCyanRim,
                         Color(0x221D4ED8)
                     )
                 ),
                 shape = shape
             )
-            .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        // Photo / Camera / Vault Doc Attachment button
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(if (hasAttachment) Color(0x550EA5E9) else Color(0x2238BDF8))
+                .clickable {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggleAttachMenu()
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AddPhotoAlternate,
+                contentDescription = "Attach Photo, Camera, or Vault Document",
+                tint = if (hasAttachment) Color.White else BlueOceanColors.StarlightCyan,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+
         // Input field
         Box(
             modifier = Modifier.weight(1f),
@@ -96,8 +120,12 @@ fun AskBarCapsule(
         ) {
             if (text.isEmpty()) {
                 Text(
-                    text = if (isListening) "Listening…" else "Ask BlueOcean…",
-                    color = if (isListening) BlueOceanColors.StarlightCyan else BlueOceanColors.TextMuted,
+                    text = when {
+                        isListening -> "Listening…"
+                        hasAttachment -> "Ask about this image…"
+                        else -> "Ask BlueOcean…"
+                    },
+                    color = if (isListening || hasAttachment) BlueOceanColors.StarlightCyan else BlueOceanColors.TextMuted,
                     fontSize = 14.5.sp
                 )
             }
@@ -109,7 +137,7 @@ fun AskBarCapsule(
                 singleLine = false,
                 maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (text.isNotBlank() && !isGenerating) onSend() }),
+                keyboardActions = KeyboardActions(onSend = { if (canSend && !isGenerating) onSend() }),
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -187,7 +215,7 @@ fun AskBarCapsule(
                 )
                 .clickable {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    if (isGenerating) onStop() else if (text.isNotBlank()) onSend()
+                    if (isGenerating) onStop() else if (canSend) onSend()
                 },
             contentAlignment = Alignment.Center
         ) {

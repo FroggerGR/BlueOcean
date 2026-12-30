@@ -9,7 +9,10 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
@@ -44,7 +47,10 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -78,7 +84,9 @@ import com.blueocean.ai.engine.GeneratedArtifact
 import com.blueocean.ai.engine.SessionMode
 import com.blueocean.ai.update.UpdatePhase
 import com.blueocean.ai.search.WebSource
+import com.blueocean.ai.engine.InlineWidgetEngine
 import com.blueocean.ai.ui.components.AskBarCapsule
+import com.blueocean.ai.ui.components.InlineWidgetCard
 import com.blueocean.ai.ui.components.BlueWaveLogo
 import com.blueocean.ai.ui.components.CitationPrismPeek
 import com.blueocean.ai.ui.components.MiniVoiceCallBar
@@ -109,6 +117,52 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
     val isBusy = state.isInitializingModel || state.isGenerating || (state.activeProject?.isRunning == true)
 
     var pendingAudioAction by remember { mutableStateOf(PendingAudioAction.NONE) }
+    var showAttachMenu by remember { mutableStateOf(false) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachImageUri(uri)
+        }
+    }
+
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { ok ->
+        val uri = pendingCameraUri
+        if (ok && uri != null) {
+            viewModel.attachImageUri(uri)
+        }
+        pendingCameraUri = null
+    }
+
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            runCatching {
+                val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+                val photoFile = File(dir, "capture_${System.currentTimeMillis()}.jpg")
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+                pendingCameraUri = uri
+                cameraCaptureLauncher.launch(uri)
+            }.onFailure {
+                viewModel.showTransientNotice("Could not launch camera: ${it.message}")
+            }
+        } else {
+            viewModel.showTransientNotice("Camera permission is required to take a photo.")
+        }
+    }
+
+    val vaultDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.ingestVaultDocument(uri)
+        }
+    }
 
     // Route hardware volume keys to Call volume while in Live Voice Call (USAGE_VOICE_COMMUNICATION)
     DisposableEffect(voiceState.isVoiceCallActive) {
@@ -476,11 +530,22 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                 )
                             }
                             Spacer(Modifier.height(14.dp))
+                            val parsedWidgets = remember(entry.answer) {
+                                InlineWidgetEngine.parseWidgets(entry.answer)
+                            }
                             CitedAnswerText(
-                                answer = entry.answer.ifBlank { if (entry.isStreaming) "…" else "" },
+                                answer = parsedWidgets.cleanedText.ifBlank { if (entry.isStreaming) "…" else "" },
                                 sources = entry.sources,
                                 onCitationTap = { viewModel.peekSource(it) }
                             )
+                            if (parsedWidgets.widgets.isNotEmpty()) {
+                                Spacer(Modifier.height(10.dp))
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    for (widget in parsedWidgets.widgets) {
+                                        InlineWidgetCard(widget = widget)
+                                    }
+                                }
+                            }
                             entry.canvasPayload?.let { canvas ->
                                 Spacer(Modifier.height(12.dp))
                                 CanvasPreviewCard(
@@ -564,12 +629,119 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 )
             }
 
+            // Attached Image Preview Pill (shows OCR + Vision status right above composer)
+            AnimatedVisibility(visible = state.attachedImageUri != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xDD0B1C38))
+                        .border(1.dp, BlueOceanColors.SpecularCyanRim, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoLibrary,
+                        contentDescription = null,
+                        tint = BlueOceanColors.StarlightCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = state.attachedImageLabel ?: "Image attached",
+                        color = BlueOceanColors.TextPrimary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Remove attached image",
+                        tint = BlueOceanColors.TextMuted,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable { viewModel.clearAttachedImage() }
+                    )
+                }
+            }
+
+            // Compact Image / Camera / Vault Document Action Strip
+            AnimatedVisibility(visible = showAttachMenu) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xDD0D2140))
+                            .border(1.dp, BlueOceanColors.SpecularCyanRim, RoundedCornerShape(14.dp))
+                            .clickable {
+                                showAttachMenu = false
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(Icons.Rounded.PhotoLibrary, null, tint = BlueOceanColors.StarlightCyan, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Photo", color = BlueOceanColors.TextPrimary, fontSize = 12.sp)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xDD0D2140))
+                            .border(1.dp, BlueOceanColors.SpecularCyanRim, RoundedCornerShape(14.dp))
+                            .clickable {
+                                showAttachMenu = false
+                                cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(Icons.Rounded.CameraAlt, null, tint = BlueOceanColors.StarlightCyan, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Camera", color = BlueOceanColors.TextPrimary, fontSize = 12.sp)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xDD0D2140))
+                            .border(1.dp, BlueOceanColors.SpecularCyanRim, RoundedCornerShape(14.dp))
+                            .clickable {
+                                showAttachMenu = false
+                                vaultDocLauncher.launch(arrayOf("text/*", "application/json", "application/markdown"))
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(Icons.Rounded.Description, null, tint = BlueOceanColors.StarlightCyan, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Vault Doc", color = BlueOceanColors.TextPrimary, fontSize = 12.sp)
+                    }
+                }
+            }
+
             // Floating 3D Glass Ask Capsule (fully autonomous search — no search toggle button)
             AskBarCapsule(
                 text = state.inputText,
                 isGenerating = state.isGenerating,
                 isListening = voiceState.isListening && !voiceState.isVoiceCallActive,
                 gyro = gyro,
+                hasAttachment = state.attachedImageUri != null,
+                onToggleAttachMenu = { showAttachMenu = !showAttachMenu },
                 onTextChange = viewModel::onInputChange,
                 onToggleMic = {
                     if (viewModel.hasRecordAudioPermission()) {
@@ -588,7 +760,10 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                     }
                 },
                 onOpenControls = { viewModel.setShowControlPanel(true) },
-                onSend = viewModel::submitQuery,
+                onSend = {
+                    showAttachMenu = false
+                    viewModel.submitQuery()
+                },
                 onStop = viewModel::stopGeneration
             )
         }

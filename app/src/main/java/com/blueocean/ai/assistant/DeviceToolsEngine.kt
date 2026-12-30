@@ -260,6 +260,54 @@ object DeviceToolsEngine {
         }
     }
 
+    /**
+     * Directly inspects a user-picked or camera-captured image Uri (Android Photo Picker / FileProvider)
+     * without requiring broad READ_MEDIA_IMAGES permission. Runs 100% on-device Exif + ML Kit OCR + Labeling.
+     */
+    suspend fun inspectPhotoUri(context: Context, targetUri: Uri): DeviceToolResult = withContext(Dispatchers.IO) {
+        val exifSummary = runCatching {
+            context.contentResolver.openInputStream(targetUri)?.use { stream ->
+                val exif = ExifInterface(stream)
+                val dt = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                    ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+                val make = exif.getAttribute(ExifInterface.TAG_MAKE).orEmpty()
+                val model = exif.getAttribute(ExifInterface.TAG_MODEL).orEmpty()
+                val latLong = exif.latLong
+                buildString {
+                    if (!dt.isNullOrBlank()) append("Captured: $dt\n")
+                    if (make.isNotBlank() || model.isNotBlank()) append("Camera: $make $model".trim() + "\n")
+                    if (latLong != null) {
+                        append(String.format(Locale.US, "GPS: %.5f, %.5f\n", latLong[0], latLong[1]))
+                    }
+                }
+            }.orEmpty()
+        }.getOrDefault("")
+
+        val bitmap = decodeDownscaledBitmap(context, targetUri, maxDim = 1024)
+            ?: return@withContext DeviceToolResult("Could not decode attached image.")
+
+        return@withContext try {
+            val inputImage = InputImage.fromBitmap(bitmap, 0)
+            val ocrText = runMlKitOcr(inputImage)
+            val labels = runMlKitLabels(inputImage)
+
+            val summary = buildString {
+                if (exifSummary.isNotBlank()) append(exifSummary)
+                if (labels.isNotEmpty()) {
+                    append("Detected Objects/Scenes: ${labels.joinToString(", ")}\n")
+                }
+                if (ocrText.isNotBlank()) {
+                    append("Extracted Text (OCR):\n${ocrText.take(1500)}")
+                } else {
+                    append("Extracted Text (OCR): (no readable text detected)")
+                }
+            }.trim()
+            DeviceToolResult(summary)
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+    }
+
     private fun findMostRecentPhotoUri(context: Context, query: String): Uri? {
         val tokens = query.lowercase(Locale.US).split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
         return runCatching {
