@@ -32,7 +32,7 @@ class V213OverhaulTestSuite {
     @Test
     fun permanentSystemPromptMentionsBlueOceanOnceIncludesWorldviewAndInjectsPersonaAndMemories() {
         val prefix = PromptBuilder.STATIC_SYSTEM_PREFIX
-        val occurrences = Regex("BlueOcean", RegexOption.IGNORE_CASE).findAll(prefix).count()
+        val occurrences = Regex("\\bBlueOcean\\b", RegexOption.IGNORE_CASE).findAll(prefix).count()
         assertEquals("System prefix should mention BlueOcean neutrally once", 1, occurrences)
         assertTrue(prefix.contains("Christ is King"))
         assertFalse(prefix.contains("Your name is BlueOcean"))

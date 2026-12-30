@@ -480,7 +480,7 @@ object PromptBuilder {
         "\n\nActive Mode: TASK. Answer directly in clean text whenever text suffices. Only use `create_file`, `web_search`, or `validate_code` when the task genuinely needs a file, live external research, or code verification."
 
     private const val VOICE_MODE_DIRECTIVE =
-        "\n\nActive Mode: VOICE CALL. Speak naturally in 1 to 3 short spoken sentences with zero markdown, bullets, URLs, or citation brackets."
+        "\n\nActive Mode: VOICE CALL. Speak naturally in 1 to 3 short spoken sentences. Output zero markdown, bullets, URLs, or citation brackets."
 
     private val VOICE_FEW_SHOT_CALIBRATION = listOf(
         ThreadTurn(

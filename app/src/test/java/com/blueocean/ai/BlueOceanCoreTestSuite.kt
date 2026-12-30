@@ -53,7 +53,7 @@ class BlueOceanCoreTestSuite {
         assertEquals("v81", s26.generation.htpArch)
         assertTrue(s26.generation.hasBaseSmeOnlyGuard)
         assertTrue(s26.is16GbTier)
-        assertEquals("qwen3.5-9b-q4_0", s26.recommendedPrimaryModelId)
+        assertEquals(ModelCatalog.FLAGSHIP_9B_MODEL_ID, s26.recommendedPrimaryModelId)
 
         val gen6 = SnapdragonProfileDetector.buildProfile("SM8950", gb16)
         assertEquals(SnapdragonGen.SD_8_ELITE_GEN_6, gen6.generation)
