@@ -385,7 +385,7 @@ object CognitiveOverlayEngine {
             t.startsWith("- ") || t.startsWith("* ") || t.startsWith("#") || Regex("^\\d+\\.\\s+").containsMatchIn(t)
         }
         f[13] = (structLines / 5f).coerceIn(0f, 1f)
-        f[14] = if (InlineWidgetEngine.parseWidgets(trimmed).widgets.isNotEmpty()) 1f else 0f
+        f[14] = if (InlineWidgetEngine.extractAndStrip(trimmed).second.isNotEmpty()) 1f else 0f
         f[15] = if (words.isEmpty()) 0f else (words.toSet().size.toFloat() / words.size.toFloat()).coerceIn(0f, 1f)
         return f
     }

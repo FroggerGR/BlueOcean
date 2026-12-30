@@ -472,7 +472,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
         viewModelScope.launch(Dispatchers.IO) {
             val res = com.blueocean.ai.assistant.DeviceToolsEngine.inspectPhotoUri(appContext, uri)
-            val analysis = res.output.trim()
+            val analysis = res.summary.trim()
             val hasOcr = analysis.contains("Extracted Text (OCR):") && !analysis.contains("(no readable text detected)")
             val badge = buildString {
                 append(displayLabel)

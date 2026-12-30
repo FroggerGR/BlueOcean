@@ -237,12 +237,12 @@ class EndToEndUserSimulationTest {
             Let me know if you want changes.
         """.trimIndent()
 
-        val parsed = InlineWidgetEngine.parseWidgets(raw)
-        assertEquals(2, parsed.widgets.size)
-        assertTrue(parsed.widgets[0] is InlineWidgetSpec.MetricGrid)
-        assertTrue(parsed.widgets[1] is InlineWidgetSpec.ActionChecklist)
-        assertFalse("Raw widget tags must never leak to chat text", parsed.cleanedText.contains("<blueocean_widget"))
-        assertTrue(parsed.cleanedText.contains("Here is your quick summary."))
+        val (cleanedText, widgets) = InlineWidgetEngine.extractAndStrip(raw)
+        assertEquals(2, widgets.size)
+        assertTrue(widgets[0] is InlineWidgetSpec.MetricGrid)
+        assertTrue(widgets[1] is InlineWidgetSpec.ActionChecklist)
+        assertFalse("Raw widget tags must never leak to chat text", cleanedText.contains("<blueocean_widget"))
+        assertTrue(cleanedText.contains("Here is your quick summary."))
     }
 
     @Test

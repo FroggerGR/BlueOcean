@@ -530,18 +530,18 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                 )
                             }
                             Spacer(Modifier.height(14.dp))
-                            val parsedWidgets = remember(entry.answer) {
-                                InlineWidgetEngine.parseWidgets(entry.answer)
+                            val (cleanedAnswerText, inlineWidgets) = remember(entry.answer) {
+                                InlineWidgetEngine.extractAndStrip(entry.answer)
                             }
                             CitedAnswerText(
-                                answer = parsedWidgets.cleanedText.ifBlank { if (entry.isStreaming) "…" else "" },
+                                answer = cleanedAnswerText.ifBlank { if (entry.isStreaming) "…" else "" },
                                 sources = entry.sources,
                                 onCitationTap = { viewModel.peekSource(it) }
                             )
-                            if (parsedWidgets.widgets.isNotEmpty()) {
+                            if (inlineWidgets.isNotEmpty()) {
                                 Spacer(Modifier.height(10.dp))
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    for (widget in parsedWidgets.widgets) {
+                                    for (widget in inlineWidgets) {
                                         InlineWidgetCard(widget = widget)
                                     }
                                 }
