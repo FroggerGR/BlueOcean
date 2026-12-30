@@ -198,7 +198,7 @@ class SwarmExecutor(
                     mergedSources.take(8).mapIndexed { i, s -> s.copy(index = i + 1) },
                     maxFacts = 8
                 )
-                val followUpQueries = runCatching { gapQueryFn.invoke(researchWorker.queryOrObjective, wave1Facts) }
+                val followUpQueries = runCatching { gapQueryFn?.invoke(researchWorker.queryOrObjective, wave1Facts).orEmpty() }
                     .getOrDefault(emptyList())
                     .filter { it.length >= 3 }
                     .distinctBy { it.lowercase() }
@@ -261,7 +261,7 @@ class SwarmExecutor(
             // Stage 1 (Detailed Canvas): Architecture Blueprint before full code build
             if (isDetailedCanvas && architectureFn != null) {
                 updateWorker(builderWorker.id, AgentTaskStatus.RUNNING, 0.22f, "Designing visual architecture spec…")
-                val blueprint = runCatching { architectureFn.invoke(builderWorker, extractedFactsBlock) }.getOrDefault("")
+                val blueprint = runCatching { architectureFn?.invoke(builderWorker, extractedFactsBlock).orEmpty() }.getOrDefault("")
                 if (blueprint.isNotBlank()) {
                     enrichedFacts = buildString {
                         if (extractedFactsBlock.isNotBlank()) {

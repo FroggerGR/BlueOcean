@@ -227,7 +227,7 @@ object MemoryManager {
 
     /** True when the user pasted a multi-item memory export list directly into chat. */
     private val sectionHeaderRegex = Regex(
-        "^#{1,3}\s+(?:profile|preferences|instructions|projects|people|facts|memories)\b",
+        """^#{1,3}\s+(?:profile|preferences|instructions|projects|people|facts|memories)\b""",
         RegexOption.IGNORE_CASE
     )
 
