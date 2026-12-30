@@ -986,6 +986,11 @@ class WebSearchEngine(
         return null
     }
 
+    fun fetchReadableUrl(url: String): Pair<String, String>? {
+        val page = runCatching { fetchPageText(url) }.getOrNull() ?: return null
+        return page.title to page.cleanText
+    }
+
     private fun fetchPageText(url: String): ExtractedPage? {
         val req = Request.Builder()
             .url(url)

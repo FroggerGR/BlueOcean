@@ -190,13 +190,16 @@ object CanvasPreviewEngine {
         var dpr = Math.min(window.devicePixelRatio || 1, 2);
         el.width = Math.max(1, Math.floor(w * dpr));
         el.height = Math.max(1, Math.floor(h * dpr));
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         state.width = w;
         state.height = h;
       }
 
       state._resize = resize;
       window.addEventListener('resize', resize);
+      if (typeof ResizeObserver === 'function' && el.parentElement) {
+        try { new ResizeObserver(resize).observe(el.parentElement); } catch (_e) {}
+      }
       resize();
       return state;
     },
@@ -233,6 +236,7 @@ object CanvasPreviewEngine {
         btn.className = 'bo-btn';
         btn.textContent = label || 'Action';
         if (typeof onClick === 'function') btn.addEventListener('click', onClick);
+        getDock().appendChild(btn);
         return btn;
       },
 
@@ -343,7 +347,15 @@ object CanvasPreviewEngine {
           step: function(dt) {
             if (!playing) return current;
             current += dt * speeds[speedIdx] * (o.rate != null ? o.rate : 1);
-            if (current > duration) current = o.loop === false ? duration : 0;
+            if (current >= duration) {
+              if (o.loop === false) {
+                current = duration;
+                playing = false;
+                playBtn.textContent = 'Play';
+              } else {
+                current = 0;
+              }
+            }
             input.value = String(current);
             readout.textContent = formatTime(current);
             if (typeof o.onUpdate === 'function') o.onUpdate(current, current / duration);
@@ -353,6 +365,7 @@ object CanvasPreviewEngine {
             current = Math.min(duration, Math.max(0, t));
             input.value = String(current);
             readout.textContent = formatTime(current);
+            if (typeof o.onUpdate === 'function') o.onUpdate(current, current / duration);
           }
         };
       }
@@ -361,7 +374,7 @@ object CanvasPreviewEngine {
     draw: {
       grid: function(ctx, w, h, opts) {
         var o = opts || {};
-        var step = o.step || 40;
+        var step = Math.max(4, Math.abs(o.step || 40));
         ctx.save();
         ctx.strokeStyle = o.color || 'rgba(56,189,248,0.09)';
         ctx.lineWidth = o.lineWidth || 0.7;
@@ -775,14 +788,17 @@ $html
 </html>"""
         }
 
-        if (!html.contains("Content-Security-Policy", ignoreCase = true)) {
+        if (!Regex("<meta[^>]+http-equiv\\s*=\\s*[\"']Content-Security-Policy[\"']", RegexOption.IGNORE_CASE).containsMatchIn(html)) {
             val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
             val htmlMatch = Regex("<html[^>]*>", RegexOption.IGNORE_CASE).find(html)
+            val doctypeMatch = Regex("<!DOCTYPE[^>]*>", RegexOption.IGNORE_CASE).find(html)
             html = when {
                 headMatch != null ->
                     html.replaceRange(headMatch.range, "${headMatch.value}\n$OFFLINE_CSP_META")
                 htmlMatch != null ->
                     html.replaceRange(htmlMatch.range, "${htmlMatch.value}\n<head>\n$OFFLINE_CSP_META\n</head>")
+                doctypeMatch != null ->
+                    html.replaceRange(doctypeMatch.range, "${doctypeMatch.value}\n<head>\n$OFFLINE_CSP_META\n</head>")
                 else -> "$OFFLINE_CSP_META\n$html"
             }
         }

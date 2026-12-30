@@ -45,7 +45,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleAssistIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_ASSIST) return
+        if (intent == null) return
+        if (intent.getBooleanExtra(com.blueocean.ai.assistant.BlueOceanAssistantSession.EXTRA_LAUNCH_VOICE_CALL, false)) {
+            viewModel.startVoiceCall()
+        }
+        if (intent.action != Intent.ACTION_ASSIST) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
