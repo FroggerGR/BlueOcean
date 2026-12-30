@@ -114,7 +114,7 @@ object NotificationContextBridge {
         val q = filterQuery.trim().lowercase()
         return synchronized(lock) {
             pruneLocked(now)
-            buffer.reversed()
+            buffer.toList().asReversed()
                 .filter { item ->
                     q.isBlank() ||
                         item.appLabel.lowercase().contains(q) ||
