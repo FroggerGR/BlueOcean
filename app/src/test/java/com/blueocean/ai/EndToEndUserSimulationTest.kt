@@ -151,12 +151,12 @@ class EndToEndUserSimulationTest {
         val vecB = floatArrayOf(0.78f, 0.48f, -0.18f, 0.12f, 0.88f, -0.35f, 0.28f, 0.02f)
         val vecC = floatArrayOf(-0.8f, -0.5f, 0.2f, -0.1f, -0.9f, 0.4f, -0.3f, 0.0f)
 
-        val qA = EmbeddingCodec.quantizeInt8(vecA)
-        val qB = EmbeddingCodec.quantizeInt8(vecB)
-        val qC = EmbeddingCodec.quantizeInt8(vecC)
+        val qA = EmbeddingCodec.encodeInt8(vecA)
+        val qB = EmbeddingCodec.encodeInt8(vecB)
+        val qC = EmbeddingCodec.encodeInt8(vecC)
 
-        val simSame = EmbeddingCodec.cosineSimilarity(EmbeddingCodec.dequantizeInt8(qA), EmbeddingCodec.dequantizeInt8(qB))
-        val simOpp = EmbeddingCodec.cosineSimilarity(EmbeddingCodec.dequantizeInt8(qA), EmbeddingCodec.dequantizeInt8(qC))
+        val simSame = EmbeddingCodec.cosine(EmbeddingCodec.decodeInt8(qA, vecA.size), EmbeddingCodec.decodeInt8(qB, vecB.size))
+        val simOpp = EmbeddingCodec.cosine(EmbeddingCodec.decodeInt8(qA, vecA.size), EmbeddingCodec.decodeInt8(qC, vecC.size))
         assertTrue("Near-identical quantized vectors must have >0.98 cosine ($simSame)", simSame > 0.98)
         assertTrue("Opposite quantized vectors must have <-0.98 cosine ($simOpp)", simOpp < -0.98)
     }
