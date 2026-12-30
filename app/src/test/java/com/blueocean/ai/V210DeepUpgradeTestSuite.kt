@@ -3,6 +3,7 @@ package com.blueocean.ai
 import com.blueocean.ai.agent.SwarmExecutor
 import com.blueocean.ai.agent.SwarmModelProfile
 import com.blueocean.ai.agent.SwarmWorkerSpec
+import com.blueocean.ai.agent.WorkerExecutionLane
 import com.blueocean.ai.agent.SwarmWorkerRole
 import com.blueocean.ai.assistant.LocalNotificationItem
 import com.blueocean.ai.assistant.NotificationContextBridge
