@@ -80,7 +80,7 @@ object NotificationContextBridge {
     private const val TTL_MS = 6L * 60L * 60L * 1000L // 6 hours
 
     private val deniedSubstrings = listOf(
-        "1password", "bitwarden", "keepass", "lastpass", "dashlane", "proton.pass",
+        "1password", "onepassword", "bitwarden", "keepass", "lastpass", "dashlane", "proton.pass", "nordpass", "enpass", "roboform",
         "authenticator", "authy", "duo.mobile", "okta"
     )
 

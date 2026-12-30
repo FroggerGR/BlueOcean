@@ -236,7 +236,7 @@ object CognitiveOverlayEngine {
         val isMemory = Regex("\\b(remember that|don['’]t forget|save to memory|forget that|what do you remember)\\b").containsMatchIn(lower)
         val isQuickWrite = Regex("\\b(quick write|reply to this|rewrite this message|draft a reply|insert into)\\b").containsMatchIn(lower)
         val isVision = Regex("\\b(this image|this photo|this picture|attached image|ocr this|screenshot|my photos|find photo)\\b").containsMatchIn(lower)
-        val isDeviceTool = Regex("\\b(calendar|schedule a meeting|set an alarm|set a timer|remind me|draft an email|text |sms |missed messages|notifications)\\b").containsMatchIn(lower)
+        val isDeviceTool = Regex("\\b(calendar|schedule a meeting|set an? (?:alarm|timer|reminder)|remind me|draft an email|text |sms |missed messages|notifications)\\b").containsMatchIn(lower)
         val isCanvas = Regex("\\b(build an? (?:interactive|app|game|calculator|dashboard|chart|visualizer|simulation)|draw an?|animate)\\b").containsMatchIn(lower)
         val isSwarm = lower.startsWith("/swarm") || lower.startsWith("/gauntlet") ||
             Regex("\\b(deep research|comprehensive report|compare .* in detail)\\b").containsMatchIn(lower)
@@ -258,7 +258,7 @@ object CognitiveOverlayEngine {
         val neural = classifyIntentNeural(prompt)
         val intent = if (ruleIntent != OverlayIntent.CHAT) {
             ruleIntent
-        } else if (neural != null && neural.second >= 0.52f) {
+        } else if (neural != null && neural.second >= 0.38f) {
             neural.first
         } else {
             OverlayIntent.CHAT
