@@ -123,11 +123,9 @@ object ContextWindowManager {
 
         val selectedReversed = mutableListOf<ThreadTurn>()
         var remaining = charBudget - olderDigest.length.coerceAtMost(900)
-        for ((offsetFromNewest, turn) in recentSlice.reversed().withIndex()) {
-            val uCap = if (offsetFromNewest == 0) 340 else 220
-            val aCap = if (offsetFromNewest == 0) 420 else 280
-            val uText = turn.user.trim().take(uCap)
-            val aText = turn.assistant.trim().take(aCap)
+        for (turn in recentSlice.reversed()) {
+            val uText = turn.user.trim().take(320)
+            val aText = turn.assistant.trim().take(400)
             val cost = uText.length + aText.length
             if (selectedReversed.isNotEmpty() && cost > remaining) break
             selectedReversed.add(ThreadTurn(uText, aText))
@@ -190,8 +188,12 @@ object ResponseCleaner {
         RegexOption.IGNORE_CASE
     )
     private val openFileRegex = Regex("<blueocean_file\\s+name=\"([^\"]+)\"\\s*>[\\s\\S]*$", RegexOption.IGNORE_CASE)
-    private val toolCallBlockRegex = Regex(
-        "(?:<tool_call>[\\s\\S]*?(?:</tool_call>|$)|<\\|tool_call_start\\|>[\\s\\S]*?(?:<\\|tool_call_end\\|>|$))",
+    private val closedToolCallBlockRegex = Regex(
+        "(?:<tool_call>[\\s\\S]*?</tool_call>|<\\|tool_call_start\\|>[\\s\\S]*?<\\|tool_call_end\\|>)",
+        RegexOption.IGNORE_CASE
+    )
+    private val unclosedToolCallTailRegex = Regex(
+        "(?:<tool_call>|<\\|tool_call_start\\|>)[\\s\\S]*$",
         RegexOption.IGNORE_CASE
     )
     private val partialToolTailRegex = Regex("(?:</?t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?|<\\|tool_call_[a-z_]*)$", RegexOption.IGNORE_CASE)
@@ -304,7 +306,10 @@ object ResponseCleaner {
     fun cleanForStreaming(raw: String, thinkingPreOpened: Boolean = false): String {
         val visible = extractFrontendOnly(raw, thinkingPreOpened)
         if (visible.isBlank()) return ""
-        val withoutTools = visible.replace(toolCallBlockRegex, "").replace(partialToolTailRegex, "")
+        val withoutTools = visible
+            .replace(closedToolCallBlockRegex, "")
+            .replace(unclosedToolCallTailRegex, "")
+            .replace(partialToolTailRegex, "")
         val withoutSpecial = withoutTools.replace(specialTokenRegex, "")
         val withoutPartialTail = withoutSpecial.replace(partialTagTailRegex, "")
         val withoutFiles = hideFileBlocksForStreaming(withoutPartialTail)
@@ -314,7 +319,7 @@ object ResponseCleaner {
 
     fun cleanForFinal(raw: String, thinkingPreOpened: Boolean = false): String {
         val visible = extractFrontendOnly(raw, thinkingPreOpened)
-        val withoutTools = visible.replace(toolCallBlockRegex, "")
+        val withoutTools = visible.replace(closedToolCallBlockRegex, "")
         val cleaned = stripLeadingMonologue(
             stripSearchMarkers(
                 withoutTools.replace(specialTokenRegex, "")
@@ -463,7 +468,7 @@ object PromptBuilder {
             "Output zero markdown, zero bullets, zero URLs, zero bracket citations, no em-dashes, and zero stage directions."
 
     private const val TASK_MODE_DIRECTIVE =
-        "\n\nActive Mode: TASK (Autonomous Agent). Execute the user's task thoroughly, produce clean complete code or files using <blueocean_file name=\"...\"> tags when appropriate, and verify every edge case."
+        "\n\nActive Mode: TASK (Autonomous Agent). Answer directly in clean text whenever text suffices. Only use `create_file` (or `<blueocean_file>`), `web_search`, or `validate_code` when the task genuinely requires a downloadable file, live external info, or code verification."
 
     private const val VOICE_MODE_DIRECTIVE =
         "\n\nActive Mode: VOICE CALL. Speak warmly, naturally, and concisely in 1 to 3 short spoken sentences. Output zero markdown, zero bullets, zero URLs, zero citation brackets, and zero stage directions."
@@ -528,20 +533,14 @@ object PromptBuilder {
             }
         }
         if (enableTools) {
-            sys.append("\n\n").append(ToolCallEngine.buildToolsPromptBlock(includeScreenTools))
-        }
-        if (learnedSkillsBlock.isNotBlank()) {
-            sys.append("\n\nUser Rules:\n").append(learnedSkillsBlock.trim())
-        }
-        if (activeProjectSummary.isNotBlank()) {
-            sys.append("\n\nActive Background Project:\n").append(activeProjectSummary.trim())
+            sys.append("\n\n").append(ToolCallEngine.buildToolsPromptBlock(includeScreenTools, isVoiceCall))
         }
         appendMessage(sb, chatTemplate, "system", sys.toString())
 
         val weighted = ContextWindowManager.buildWeightedHistory(historyTurns, currentQuery = userQuery)
 
-        // Seed short few-shot calibration turns on fresh threads to anchor human tone immediately
-        if (weighted.verbatimTurns.isEmpty() && sessionMode == SessionMode.CHAT) {
+        // Seed short few-shot calibration turns consistently in CHAT mode so Turn 1->2->3 share the exact KV prefix
+        if (sessionMode == SessionMode.CHAT) {
             val calibration = if (isVoiceCall) VOICE_FEW_SHOT_CALIBRATION else CHAT_FEW_SHOT_CALIBRATION
             for (ex in calibration) {
                 appendMessage(sb, chatTemplate, "user", ex.user)
@@ -555,6 +554,12 @@ object PromptBuilder {
         }
 
         val userMsg = StringBuilder()
+        if (learnedSkillsBlock.isNotBlank()) {
+            userMsg.append("User Rules:\n").append(learnedSkillsBlock.trim()).append("\n\n")
+        }
+        if (activeProjectSummary.isNotBlank()) {
+            userMsg.append("Active Background Project:\n").append(activeProjectSummary.trim()).append("\n\n")
+        }
         // Place olderDigest in the current user turn so the static system prefix stays 100% KV-cached
         if (weighted.olderDigest.isNotBlank()) {
             userMsg.append("Earlier Context (already answered, reference only):\n")
@@ -565,8 +570,8 @@ object PromptBuilder {
         }
         if (sourcesBlock.isNotBlank()) {
             userMsg.append("Current Date: ").append(currentDateLabel).append("\n")
-            userMsg.append("Live Web Sources (synthesize the real facts accurately, highlight what's most interesting or why it matters, and ")
-            userMsg.append(if (isVoiceCall) "weave them smoothly into natural speech without bracket citations" else "cite inline as [1], [2]")
+            userMsg.append("Live Web Sources (check topical relevance first: ignore any source that is off-topic or about an unrelated game/subject, and answer from your own knowledge if none apply; otherwise synthesize accurately and ")
+            userMsg.append(if (isVoiceCall) "weave facts smoothly into natural speech without bracket citations" else "cite inline as [1], [2]")
             userMsg.append(". Never invent facts not in the sources):\n")
             userMsg.append(sourcesBlock.trim()).append("\n\n")
         }

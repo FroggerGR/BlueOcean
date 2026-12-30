@@ -87,12 +87,17 @@ class WebSearchEngine(
         )
 
         private val nonSearchAckRegex = Regex(
-            "^(ok|okay|k|kk|yes|yeah|yep|yup|no|nope|nah|sure|thanks|thank you|thx|got it|cool|nice|alright|hmm|hi|hey|hello|yo|gm|gn|lol|haha|good morning|good afternoon|good evening|how are you(\\s+today)?|hey how'?s it going|what'?s up|ok cool thanks|bye|goodbye|continue|go on|keep going)[.,!?;:\\s]*$",
+            "^(ok|okay|k|kk|yes|yeah|yep|yup|no|nope|nah|sure|thanks|thank you|thx|got it|cool|nice|alright|hmm|hi|hey|hello|yo|gm|gn|lol|haha|good morning|good afternoon|good evening|how are you(\\s+today|\\s+doing)?|how('?s|\\s+is)\\s+it\\s+going|how\\s+have\\s+you\\s+been|what'?s\\s+up(\\s+with\\s+you)?|what('?s|\\s+is)\\s+going\\s+on(\\s+with\\s+you)?|what\\s+are\\s+you\\s+up\\s+to|ok cool thanks|bye|goodbye|continue|go on|keep going)[.,!?;:\\s]*$",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val smallTalkWithYouRegex = Regex(
+            "^(?:hey|hi|hello|yo|so|well|anyway)?[,\\s]*(?:how\\s+(?:are\\s+you|have\\s+you\\s+been|is\\s+it\\s+going|'?s\\s+it\\s+going)|what\\s*(?:'?s|\\s+is)\\s+(?:up|new|going\\s+on)\\s+with\\s+you|what\\s+are\\s+you\\s+(?:doing|up\\s+to|thinking))\\b",
             RegexOption.IGNORE_CASE
         )
 
         private val identityOrMetaRegex = Regex(
-            "\\b(who are you|what are you|what'?s your name|your name|what model are you|who made you|who created you|what did you (just )?say|repeat that|say that again|summarize (that|this|above)|explain (that|this) more)\\b",
+            "\\b(who are you|what are you|what'?s your name|your name|what model are you|who made you|who created you|what did you (just )?say|repeat that|say that again|summarize (that|this|above)|explain (that|this) more|tell me about yourself)\\b",
             RegexOption.IGNORE_CASE
         )
 
@@ -127,7 +132,7 @@ class WebSearchEngine(
         )
 
         private val timeSensitiveRegex = Regex(
-            "\\b(right now|today|tonight|yesterday|this week|this month|this year|latest|currently|breaking|news|happening|going on|recently|strikes|conflict|scores|standings|weather|forecast|hurricane|stock price|stock|ticker|crypto|bitcoin|eth|exchange rate|release date|just announced|election|202[5-9])\\b|\\b(current|live|recent|updated?)\\s+(price|prices|news|events|status|results|score|scores|weather|standings|version|release)\\b",
+            "\\b(right now|today|tonight|yesterday|this week|this month|this year|latest|currently|breaking|news|happening|recently|strikes|conflict|scores|standings|weather|forecast|hurricane|stock price|stock|ticker|crypto|bitcoin|eth|exchange rate|release date|just announced|election|202[5-9])\\b|\\b(current|live|recent|updated?)\\s+(price|prices|news|events|status|results|score|scores|weather|standings|version|release)\\b",
             RegexOption.IGNORE_CASE
         )
 
@@ -137,19 +142,22 @@ class WebSearchEngine(
         )
 
         private val leadingNoiseWords = setOf(
-            "ok", "okay", "please", "write", "me", "an", "a", "the", "essay", "about", "on", "of", "for", "and"
+            "ok", "okay", "please", "write", "me", "an", "a", "the", "essay", "about", "on", "of", "for", "and",
+            "what", "which", "where", "when", "who", "how", "why", "are", "is", "was", "were", "do", "does", "did",
+            "best", "top", "good", "great", "most", "with", "from", "that", "this", "into", "your", "can", "could"
         )
 
         /**
          * Tier 1 Autonomous Search Classifier:
-         * - NEVER_SEARCH for greetings, identity, pure math, coding/files, creative writing, and follow-up edits.
+         * - NEVER_SEARCH for greetings, small talk, identity, pure math, coding/files, creative writing, and follow-up edits.
          * - AUTO_SEARCH for live/news/weather/prices/current events, photo requests, and explicit web lookups.
-         * - DEFER_TO_THINKING for ambiguous evergreen queries so the model can emit [SEARCH: query] inside <think> if needed.
+         * - DEFER_TO_THINKING for ambiguous queries so the model decides on its own whether to invoke web_search.
          */
         fun classifySearchNeed(rawQuery: String): SearchDecision {
             val trimmed = rawQuery.trim()
             if (trimmed.isBlank()) return SearchDecision.NEVER_SEARCH
             if (nonSearchAckRegex.matches(trimmed)) return SearchDecision.NEVER_SEARCH
+            if (smallTalkWithYouRegex.containsMatchIn(trimmed)) return SearchDecision.NEVER_SEARCH
             if (identityOrMetaRegex.containsMatchIn(trimmed)) return SearchDecision.NEVER_SEARCH
             if (pureMathRegex.matches(trimmed)) return SearchDecision.NEVER_SEARCH
 
@@ -293,8 +301,12 @@ class WebSearchEngine(
                 val bingWebJob = async { withTimeoutOrNull(4_000L) { runCatching { queryBingWebRss(cleanQuery, 4) }.onFailure(::recordFailure).getOrDefault(emptyList()) } ?: emptyList() }
                 val ddgLiteJob = async { withTimeoutOrNull(4_000L) { runCatching { queryDuckDuckGoLite(cleanQuery, 4) }.onFailure(::recordFailure).getOrDefault(emptyList()) } ?: emptyList() }
                 val ddgInstantJob = async { withTimeoutOrNull(3_500L) { runCatching { queryDuckDuckGoInstant(cleanQuery) }.onFailure(::recordFailure).getOrNull() } }
-                val bingNewsJob = async { withTimeoutOrNull(4_000L) { runCatching { queryBingNewsRss(cleanQuery, 5) }.onFailure(::recordFailure).getOrDefault(emptyList()) } ?: emptyList() }
-                val googleNewsJob = async { withTimeoutOrNull(4_000L) { runCatching { queryGoogleNewsRss(cleanQuery, 5) }.onFailure(::recordFailure).getOrDefault(emptyList()) } ?: emptyList() }
+                val bingNewsJob: kotlinx.coroutines.Deferred<List<WebSource>>? = if (isNewsQuery) {
+                    async { withTimeoutOrNull(4_000L) { runCatching { queryBingNewsRss(cleanQuery, 5) }.onFailure(::recordFailure).getOrDefault(emptyList()) } ?: emptyList() }
+                } else null
+                val googleNewsJob: kotlinx.coroutines.Deferred<List<WebSource>>? = if (isNewsQuery) {
+                    async { withTimeoutOrNull(4_000L) { runCatching { queryGoogleNewsRss(cleanQuery, 5) }.onFailure(::recordFailure).getOrDefault(emptyList()) } ?: emptyList() }
+                } else null
                 val wikiJob = async { withTimeoutOrNull(4_000L) { runCatching { queryWikipediaWithImages(cleanQuery, 3) }.onFailure(::recordFailure).getOrDefault(emptyList()) } ?: emptyList() }
                 val bingImgJob: kotlinx.coroutines.Deferred<List<WebPhoto>>? = if (isPhotoReq || isNewsQuery) {
                     async { withTimeoutOrNull(3_800L) { runCatching { queryBingImagesAsync(cleanQuery, 4) }.getOrDefault(emptyList()) } ?: emptyList() }
@@ -309,8 +321,8 @@ class WebSearchEngine(
                 val bingWeb = bingWebJob.await()
                 val ddgLite = ddgLiteJob.await()
                 val ddgInstant = ddgInstantJob.await()
-                val bingNews = bingNewsJob.await()
-                val googleNews = googleNewsJob.await()
+                val bingNews = bingNewsJob?.await().orEmpty()
+                val googleNews = googleNewsJob?.await().orEmpty()
                 val wiki = wikiJob.await()
                 bingImgJob?.await()?.let { extraPhotos.addAll(it) }
                 commonsJob?.await()?.let { extraPhotos.add(it) }
@@ -334,8 +346,6 @@ class WebSearchEngine(
                 } else {
                     if (bingWeb.isNotEmpty()) engineBuckets += "Bing Web" to bingWeb
                     if (ddgCombined.isNotEmpty()) engineBuckets += "DuckDuckGo" to ddgCombined
-                    if (bingNews.isNotEmpty()) engineBuckets += "Bing News" to bingNews
-                    if (googleNews.isNotEmpty()) engineBuckets += "Google News" to googleNews
                     if (wiki.isNotEmpty()) engineBuckets += "Wikipedia" to wiki
                 }
             }
@@ -347,11 +357,16 @@ class WebSearchEngine(
             .toSet()
         val phraseLower = cleanQuery.lowercase(Locale.US)
         val rawInterleaved = interleaveDistinct(engineBuckets.map { it.second }, config.maxResults * 3)
+        val minRequiredHits = if (queryTokens.size >= 2) (queryTokens.size + 1) / 2 else 1
+        val tokenRegexes = queryTokens.associateWith { tok ->
+            if (tok.length >= 3) Regex("\\b${Regex.escape(tok)}\\b", RegexOption.IGNORE_CASE)
+            else Regex("\\b${Regex.escape(tok)}\\b", RegexOption.IGNORE_CASE)
+        }
         val ranked = if (queryTokens.isNotEmpty()) {
             rawInterleaved.mapNotNull { src ->
                 val haystack = "${src.title} ${src.snippet} ${src.domain}".lowercase(Locale.US)
-                val hits = queryTokens.count { tok -> haystack.contains(tok) }
-                if (hits == 0) return@mapNotNull null
+                val hits = tokenRegexes.count { (_, rx) -> rx.containsMatchIn(haystack) }
+                if (hits < minRequiredHits) return@mapNotNull null
                 val coverage = hits.toDouble() / queryTokens.size.toDouble()
                 val phraseBonus = if (phraseLower.length >= 6 && haystack.contains(phraseLower)) 0.5 else 0.0
                 val newsBonus = if (isNewsQuery && src.provider.contains("News", ignoreCase = true)) 0.4 else 0.0
@@ -360,7 +375,7 @@ class WebSearchEngine(
         } else {
             rawInterleaved
         }
-        val pool = if (ranked.isNotEmpty()) ranked else rawInterleaved
+        val pool = if (queryTokens.isNotEmpty()) ranked else rawInterleaved
         val interleaved = mutableListOf<WebSource>()
         val domainCounts = HashMap<String, Int>()
         for (src in pool) {

@@ -322,19 +322,14 @@ object NeonAgentOrchestrator {
         val trimmed = rawInput.trim()
         if (trimmed.isBlank()) return false
         if (swarmIntentRegex.containsMatchIn(trimmed)) return true
-        if (com.blueocean.ai.engine.CanvasPreviewEngine.detectCanvasIntent(trimmed).isCanvasRequest) return true
-        val wantsResearch = researchVerbRegex.containsMatchIn(trimmed)
-        val wantsBuild = buildVerbRegex.containsMatchIn(trimmed)
-        val isMultiPart = multiPartConnectorRegex.containsMatchIn(trimmed)
-        return (wantsResearch && wantsBuild) || (wantsResearch && isMultiPart) || (wantsBuild && isMultiPart)
+        return com.blueocean.ai.engine.CanvasPreviewEngine.detectCanvasIntent(trimmed).isCanvasRequest
     }
 
     fun needsResearchWorker(objective: String): Boolean =
         researchVerbRegex.containsMatchIn(objective) ||
             com.blueocean.ai.engine.CanvasPreviewEngine.detectCanvasIntent(objective).needsResearch ||
             com.blueocean.ai.search.WebSearchEngine.isTimeSensitiveQuery(objective) ||
-            com.blueocean.ai.search.WebSearchEngine.isPhotoQuery(objective) ||
-            !buildVerbRegex.containsMatchIn(objective)
+            com.blueocean.ai.search.WebSearchEngine.isPhotoQuery(objective)
 
     fun needsBuilderWorker(objective: String): Boolean =
         buildVerbRegex.containsMatchIn(objective) ||
