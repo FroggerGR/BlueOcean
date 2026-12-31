@@ -208,7 +208,7 @@ object ResponseCleaner {
         RegexOption.IGNORE_CASE
     )
     private val unclosedToolCallTailRegex = Regex(
-        "(?:<tool_call>\s*(?:\{|<function=)|<\\|tool_call_start\\|>)[\\s\\S]*$",
+        """(?:<tool_call>\s*(?:\{|<function=)|<\|tool_call_start\|>)[\s\S]*$""", 
         RegexOption.IGNORE_CASE
     )
     private val partialToolTailRegex = Regex("(?:</?t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?|<\\|tool_call_[a-z_]*)$", RegexOption.IGNORE_CASE)
