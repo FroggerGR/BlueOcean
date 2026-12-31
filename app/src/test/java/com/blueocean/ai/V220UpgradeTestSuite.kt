@@ -50,7 +50,7 @@ class V220UpgradeTestSuite {
         assertTrue(toolTurn.endsWith("<end_of_turn>\n"))
 
         val leaked = "Here is the answer.<end_of_turn><start_of_turn>model"
-        val cleaned = ResponseCleaner.split(leaked, thinkingPreOpened = false).frontendVisible
+        val cleaned = ResponseCleaner.cleanForFinal(leaked, thinkingPreOpened = false)
         assertEquals("Here is the answer.", cleaned)
     }
 
