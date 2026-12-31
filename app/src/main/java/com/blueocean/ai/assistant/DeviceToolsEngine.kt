@@ -687,8 +687,7 @@ object DeviceToolsEngine {
         buildString {
             if (labels.isNotEmpty()) append("Objects: ${labels.take(5).joinToString(", ")}")
             if (ocr.isNotBlank()) {
-                if (isNotEmpty()) append("
-")
+                if (isNotEmpty()) append("\n")
                 append("Text: ${ocr.replace("\n", " ").take(400)}")
             }
         }.trim()
@@ -805,7 +804,7 @@ object DeviceToolsEngine {
                 )
             }
             if (contact == null || contact.phoneNumber.isNullOrBlank()) {
-                return DeviceToolResult("Could not find a phone number for contact "$cleanTarget" in your Contacts.")
+                return DeviceToolResult("Could not find a phone number for contact \"$cleanTarget\" in your Contacts.")
             }
             dialNumber = contact.phoneNumber
             resolvedLabel = "${contact.displayName} ($dialNumber)"
