@@ -165,7 +165,7 @@ object ResponseCleaner {
     private val anyThinkTagRegex = Regex("</?(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
 
     private val specialTokenRegex = Regex(
-        "(?:<\\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|assistant|user|system|thought|/thought|begin_of_text|end_of_text|turn)[^|]*\\|>|<(?:start_of_turn|end_of_turn)(?:\s*(?:user|model|system))?>|<turn\\|>)",
+        "(?:<\\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|assistant|user|system|thought|/thought|begin_of_text|end_of_text|turn)[^|]*\\|>|<(?:start_of_turn|end_of_turn)>(?:\\s*(?:user|model|system)\\b)?|<turn\\|>)",
         RegexOption.IGNORE_CASE
     )
 
