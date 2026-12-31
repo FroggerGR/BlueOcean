@@ -14,6 +14,7 @@ import com.blueocean.ai.agent.SwarmExecutor
 import com.blueocean.ai.agent.SwarmOrigin
 import com.blueocean.ai.agent.SwarmWorkerRole
 import com.blueocean.ai.agent.SwarmWorkerState
+import com.blueocean.ai.engine.AgentTurnPipeline
 import com.blueocean.ai.engine.CanvasPayload
 import com.blueocean.ai.engine.CanvasPreviewEngine
 import com.blueocean.ai.voice.VoiceSpeechSegmenter
@@ -966,14 +967,21 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             // Zero-latency deterministic fast-path for unambiguous phone commands in Voice Call
             val fastVoiceTool = ToolCallEngine.tryFastPathDeviceCommand(spokenQuery)
             if (fastVoiceTool != null) {
-                val exec = ToolCallEngine.execute(
-                    context = appContext,
-                    db = db,
+                val exec = ToolCallEngine.executeToolCall(
                     call = fastVoiceTool,
-                    searchConfig = SearchConfig(braveApiKey = _uiState.value.braveApiKey)
+                    searchEngine = searchEngine,
+                    searchConfig = SearchConfig(
+                        searxngBaseUrl = _uiState.value.searxngUrl,
+                        braveApiKey = _uiState.value.braveApiKey
+                    ),
+                    context = appContext,
+                    db = if (_uiState.value.isMemoryEnabled) db else null,
+                    activeThreadId = threadId
                 )
-                exec.missingPermission?.let { perm -> requestMissingToolPermission(perm) }
-                val reply = exec.output.ifBlank { "Done." }
+                exec.missingPermission?.let { perm ->
+                    _uiState.update { it.copy(pendingPermissionRequest = perm) }
+                }
+                val reply = exec.resultSummary.ifBlank { "Done." }
                 finishAndPersist(
                     threadId = threadId,
                     entryId = entryId,
@@ -985,8 +993,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     status = "Phone action · instant",
                     tps = 0.0
                 )
-                voiceEngine.speakStreamChunk(reply)
-                voiceEngine.markStreamComplete()
+                voiceEngine.enqueueSentence(reply, isParagraphBreakAfter = false)
+                voiceEngine.markSpokenTurnComplete()
                 return@launch
             }
             val state = _uiState.value
@@ -1630,6 +1638,12 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             )
         }
+    }
+
+    fun submitQuery(overrideText: String) {
+        if (overrideText.isBlank() || _uiState.value.isGenerating) return
+        _uiState.update { it.copy(inputText = overrideText) }
+        submitQuery()
     }
 
     fun submitQuery() {
@@ -2544,18 +2558,25 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         // Zero-latency deterministic fast-path for unambiguous Android phone commands
         val fastTool = ToolCallEngine.tryFastPathDeviceCommand(displayQuestion)
         if (fastTool != null && !multiHopSwarm) {
-            val exec = ToolCallEngine.execute(
-                context = appContext,
-                db = db,
+            val exec = ToolCallEngine.executeToolCall(
                 call = fastTool,
-                searchConfig = SearchConfig(braveApiKey = state.braveApiKey)
+                searchEngine = searchEngine,
+                searchConfig = SearchConfig(
+                    searxngBaseUrl = state.searxngUrl,
+                    braveApiKey = state.braveApiKey
+                ),
+                context = appContext,
+                db = if (state.isMemoryEnabled) db else null,
+                activeThreadId = threadId
             )
-            exec.missingPermission?.let { perm -> requestMissingToolPermission(perm) }
+            exec.missingPermission?.let { perm ->
+                _uiState.update { it.copy(pendingPermissionRequest = perm) }
+            }
             finishAndPersist(
                 threadId = threadId,
                 entryId = entryId,
                 question = displayQuestion,
-                answer = exec.output.ifBlank { "Done." },
+                answer = exec.resultSummary.ifBlank { "Done." },
                 sources = emptyList(),
                 artifacts = emptyList(),
                 heroPhoto = null,
@@ -2606,8 +2627,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val effectiveQuery = if (canvasIntent.isCanvasRequest) {
             query + "\n\n" + CanvasPreviewEngine.buildCanvasBuilderPrompt(
                 userPrompt = displayQuestion,
-                kind = canvasIntent.kind,
-                researchContext = webCtx.sourcesBlock
+                factsBlock = webCtx.sourcesBlock,
+                intent = canvasIntent
             )
         } else {
             query
@@ -2769,7 +2790,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 rawModelOutput = frontendAnswer,
                 userPrompt = displayQuestion,
                 sources = webCtx.sources
-            ).takeIf { it.hasRenderableMarkup }
+            )?.takeIf { it.hasRenderableMarkup }
         } else {
             null
         }
@@ -2811,7 +2832,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 db = db,
                 userMessage = displayQuestion,
                 toolMemoryEventsAlreadyRecorded = false,
-                memoryEnabled = state.memoryEnabled,
+                memoryEnabled = state.isMemoryEnabled,
                 sourceChatId = threadId
             )
         }
