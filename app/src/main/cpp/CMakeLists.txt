@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(blueocean_llama LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF CACHE BOOL "" FORCE)
 set(CMAKE_BUILD_TYPE Release)
 
 # Enforce 16 KB ELF page alignment (Android 15/16 & Play 2027 compliance)
@@ -10,7 +11,6 @@ add_link_options("-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
 
 # Max-performance ARM64 Snapdragon flags (8 Gen 3 / 8 Elite: dotprod + fp16 + i8mm)
 if(ANDROID_ABI STREQUAL "arm64-v8a")
-    add_compile_options(-O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16+i8mm -fomit-frame-pointer)
     set(GGML_CPU_AARCH64 ON CACHE BOOL "" FORCE)
 endif()
 
