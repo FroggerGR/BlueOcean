@@ -272,6 +272,7 @@ class NativeLlamaBridge {
                 )
             }
         }
+        var completedNormally = false
         try {
             withContext(Dispatchers.IO) {
                 val useExtended = hasCapability(CAP_REPEAT_PENALTY) ||
@@ -323,6 +324,7 @@ class NativeLlamaBridge {
 
                 val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.001)
                 val kvHits = lastKvPrefixHits()
+                completedNormally = true
                 if (rc < 0) {
                     trySend(
                         TokenStreamEvent(
@@ -352,6 +354,8 @@ class NativeLlamaBridge {
         } finally {
             cancelHandle?.dispose()
         }
-        awaitClose { cancel() }
+        awaitClose {
+            if (!completedNormally) cancel()
+        }
     }.buffer(Channel.UNLIMITED)
 }

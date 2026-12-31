@@ -147,9 +147,19 @@ class WebSearchEngine(
             "best", "top", "good", "great", "most", "with", "from", "that", "this", "into", "your", "can", "could"
         )
 
+        private val phoneDeviceControlRegex = Regex(
+            "\\b(?:flashlight|torch|volume|mute|unmute|set\\s+(?:an?\\s+)?(?:alarm|timer|reminder)|" +
+                "(?:my|check|read|what(?:'s|\\s+is)\\s+on\\s+my)\\s+(?:calendar|schedule|events|agenda|notifications?|battery|photos?|gallery|contacts?)|" +
+                "what\\s+time\\s+is\\s+it|" +
+                "(?:turn|switch)\\s+(?:on|off)\\s+(?:the\\s+|my\\s+)?(?:flashlight|torch|wifi|wi-fi|bluetooth)|" +
+                "(?:pause|resume|skip|stop|next|previous)\\s+(?:the\\s+)?(?:music|song|track|playback|audio)|" +
+                "open\\s+(?:wifi|wi-fi|bluetooth|display|sound|battery|location|airplane)\\s+settings)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
         /**
          * Tier 1 Autonomous Search Classifier:
-         * - NEVER_SEARCH for greetings, small talk, identity, pure math, coding/files, creative writing, and follow-up edits.
+         * - NEVER_SEARCH for greetings, small talk, identity, pure math, coding/files, creative writing, phone actions/personal data, and follow-up edits.
          * - AUTO_SEARCH for live/news/weather/prices/current events, photo requests, and explicit web lookups.
          * - DEFER_TO_THINKING for ambiguous queries so the model decides on its own whether to invoke web_search.
          */
@@ -164,6 +174,7 @@ class WebSearchEngine(
             val hasExplicitWeb = explicitWebRegex.containsMatchIn(trimmed)
             val isTimeSensitive = timeSensitiveRegex.containsMatchIn(trimmed)
             if (!hasExplicitWeb) {
+                if (phoneDeviceControlRegex.containsMatchIn(trimmed)) return SearchDecision.NEVER_SEARCH
                 if (threadRecallOrEditRegex.containsMatchIn(trimmed)) return SearchDecision.NEVER_SEARCH
                 if (codingOrFileRegex.containsMatchIn(trimmed)) return SearchDecision.NEVER_SEARCH
                 if (creativeWritingRegex.containsMatchIn(trimmed) && !(isTimeSensitive && trimmed.contains("essay", ignoreCase = true))) {

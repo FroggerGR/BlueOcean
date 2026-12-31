@@ -132,8 +132,9 @@ jobs:
           fi
 
           if [[ "$BUILD_OK" -eq 0 ]]; then
+            echo "Attempting CPU ARMv8.2 dotprod+fp16+i8mm + KleidiAI native build..."
             rm -rf /tmp/bo_native_build
-            cmake -S app/src/main/cpp -B /tmp/bo_native_build -G Ninja \
+            if cmake -S app/src/main/cpp -B /tmp/bo_native_build -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
               -DANDROID_ABI=arm64-v8a \
               -DANDROID_PLATFORM=android-34 \
@@ -143,9 +144,27 @@ jobs:
               -DCMAKE_C_FLAGS="-O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16+i8mm -fomit-frame-pointer" \
               -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16+i8mm -fomit-frame-pointer" \
               -DBLUEOCEAN_ENABLE_VULKAN=OFF \
-              -DBLUEOCEAN_ENABLE_KLEIDIAI=OFF
-            cmake --build /tmp/bo_native_build --target blueocean_llama -j"$(nproc)"
-            echo "CPU ARMv8.2 dotprod+fp16+i8mm native build SUCCEEDED!"
+              -DBLUEOCEAN_ENABLE_KLEIDIAI=ON \
+              && cmake --build /tmp/bo_native_build --target blueocean_llama -j"$(nproc)"; then
+              BUILD_OK=1
+              echo "CPU ARMv8.2 + KleidiAI native build SUCCEEDED!"
+            else
+              echo "CPU + KleidiAI build failed; falling back to CPU ARMv8.2 dotprod+fp16+i8mm..."
+              rm -rf /tmp/bo_native_build
+              cmake -S app/src/main/cpp -B /tmp/bo_native_build -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+                -DANDROID_ABI=arm64-v8a \
+                -DANDROID_PLATFORM=android-34 \
+                -DANDROID_STL=c++_shared \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+                -DCMAKE_C_FLAGS="-O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16+i8mm -fomit-frame-pointer" \
+                -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16+i8mm -fomit-frame-pointer" \
+                -DBLUEOCEAN_ENABLE_VULKAN=OFF \
+                -DBLUEOCEAN_ENABLE_KLEIDIAI=OFF
+              cmake --build /tmp/bo_native_build --target blueocean_llama -j"$(nproc)"
+              echo "CPU ARMv8.2 dotprod+fp16+i8mm native build SUCCEEDED!"
+            fi
           fi
 
           mkdir -p app/src/main/jniLibs/arm64-v8a

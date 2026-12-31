@@ -24,6 +24,7 @@ object AgentTurnPipeline {
             .replace("<turn|>", "")
             .replace("<|turn>model", "")
             .replace("<|turn>user", "")
+            .replace(Regex("<\\|?tool_response>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
             .trimEnd()
         val openXmlCount = Regex("<think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
         val closeXmlCount = Regex("</think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
@@ -36,6 +37,28 @@ object AgentTurnPipeline {
             cleaned += "\n<channel|>"
         }
         return cleaned
+    }
+
+    /**
+     * Appends the assistant's tool call round plus tool responses using each model family's
+     * native continuation structure (intra-turn for Gemma 4; role-switched for ChatML/Llama 3).
+     */
+    fun appendToolContinuation(
+        currentPrompt: String,
+        rawRound: String,
+        results: List<ToolExecutionResult>,
+        template: ChatTemplate
+    ): String {
+        val cleanedRaw = sanitizeRawTurnForToolContinuation(rawRound)
+        val formattedResponses = ToolCallEngine.formatToolResponsesTurn(results, template)
+        return when (template) {
+            ChatTemplate.GEMMA4 -> currentPrompt + cleanedRaw + formattedResponses
+            ChatTemplate.CHATML, ChatTemplate.LLAMA3 -> {
+                val turnEnd = PromptBuilder.assistantTurnEndToken(template)
+                val nextStart = PromptBuilder.assistantTurnStartToken(template, preOpenThink = false)
+                currentPrompt + cleanedRaw + turnEnd + formattedResponses + nextStart
+            }
+        }
     }
 
     /**

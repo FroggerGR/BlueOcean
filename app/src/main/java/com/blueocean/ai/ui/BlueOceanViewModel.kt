@@ -965,40 +965,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val threadId = _uiState.value.activeThreadId ?: db.createThread(spokenQuery, currentMode).also { newId ->
                 _uiState.update { it.copy(activeThreadId = newId) }
             }
-            // Zero-latency deterministic fast-path for unambiguous phone commands in Voice Call
-            val fastVoiceTool = ToolCallEngine.tryFastPathDeviceCommand(spokenQuery)
-            if (fastVoiceTool != null) {
-                val exec = ToolCallEngine.executeToolCall(
-                    call = fastVoiceTool,
-                    searchEngine = searchEngine,
-                    searchConfig = SearchConfig(
-                        searxngBaseUrl = _uiState.value.searxngUrl,
-                        braveApiKey = _uiState.value.braveApiKey
-                    ),
-                    context = appContext,
-                    db = if (_uiState.value.isMemoryEnabled) db else null,
-                    activeThreadId = threadId
-                )
-                exec.missingPermission?.let { perm ->
-                    _uiState.update { it.copy(pendingPermissionRequest = perm) }
-                }
-                val reply = exec.resultSummary.ifBlank { "Done." }
-                finishAndPersist(
-                    threadId = threadId,
-                    entryId = entryId,
-                    question = spokenQuery,
-                    answer = reply,
-                    sources = emptyList(),
-                    artifacts = emptyList(),
-                    heroPhoto = null,
-                    status = "Phone action · instant",
-                    tps = 0.0
-                )
-                voiceTurnGenerating.set(false)
-                voiceEngine.enqueueSentence(reply, isParagraphBreakAfter = false)
-                voiceEngine.markSpokenTurnComplete()
-                return@launch
-            }
             val state = _uiState.value
             val historyTurns = state.entries
                 .filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
@@ -1100,11 +1066,12 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 maxResults = 4
             )
             var voiceToolRound = 0
-            while (allowVoiceTools && voiceToolRound < 2 && !interactiveCancelled) {
-                val calls = ToolCallEngine.parseToolCalls(pass.rawText, maxCalls = 2)
+            var lastVoiceToolSummary = ""
+            while (allowVoiceTools && voiceToolRound < 3 && !interactiveCancelled) {
+                val calls = ToolCallEngine.parseToolCalls(pass.rawText, maxCalls = 3)
                 if (calls.isEmpty()) break
                 voiceToolRound++
-                updateEntry(entryId) { it.copy(statusLine = "Voice Call · Running ${calls.first().name}…") }
+                updateEntry(entryId) { it.copy(statusLine = "Voice Call · Running ${calls.joinToString(", ") { c -> c.name }}…") }
                 val results = calls.map {
                     ToolCallEngine.executeToolCall(
                         call = it,
@@ -1115,6 +1082,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         activeThreadId = threadId
                     )
                 }
+                lastVoiceToolSummary = results.joinToString("\n") { it.resultSummary }.trim()
                 results.firstNotNullOfOrNull { it.missingPermission }?.let { perm ->
                     _uiState.update { it.copy(pendingPermissionRequest = perm) }
                 }
@@ -1138,11 +1106,12 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         _uiState.update { it.copy(showVoiceWorkspacePreview = true) }
                     }
                 }
-                val cleanedRawRound = sanitizeRawTurnForToolContinuation(pass.rawText)
-                val assistantTurnEnd = PromptBuilder.assistantTurnEndToken(voiceTemplate)
-                val nextAssistantStart = PromptBuilder.assistantTurnStartToken(voiceTemplate, preOpenThink = false)
-                currentPrompt = currentPrompt + cleanedRawRound + assistantTurnEnd +
-                    ToolCallEngine.formatToolResponsesTurn(results, voiceTemplate) + nextAssistantStart
+                currentPrompt = AgentTurnPipeline.appendToolContinuation(
+                    currentPrompt = currentPrompt,
+                    rawRound = pass.rawText,
+                    results = results,
+                    template = voiceTemplate
+                )
                 segmenter.reset()
                 pass = streamSinglePass(
                     prompt = currentPrompt,
@@ -1161,9 +1130,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
             // Guarantee a forced final spoken answer if tool rounds exhausted without visible prose
             if (pass.frontendText.isBlank() && voiceToolRound > 0 && !interactiveCancelled) {
+                val toolNote = if (lastVoiceToolSummary.isNotBlank()) "\n\nCompleted Tool Result:\n$lastVoiceToolSummary" else ""
                 val forcedPrompt = PromptBuilder.buildChatPrompt(
-                    userQuery = spokenQuery,
-                    thinkingLevel = ThinkingLevel.LOW,
+                    userQuery = spokenQuery + toolNote,
+                    thinkingLevel = ThinkingLevel.OFF,
                     sessionMode = SessionMode.CHAT,
                     sourcesBlock = activeWebCtx.sources.joinToString("\n\n") { s ->
                         "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(400)}"
@@ -1171,6 +1141,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     learnedSkillsBlock = learnedSkills,
                     historyTurns = historyTurns,
                     isVoiceCall = true,
+                    screenContext = liveCamCtx,
                     searchFailed = activeWebCtx.searchFailed,
                     activeProjectSummary = projSummary,
                     chatTemplate = voiceTemplate,
@@ -1190,6 +1161,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     isBackgroundProject = false,
                     onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
                 )
+                if (pass.frontendText.isBlank() && lastVoiceToolSummary.isNotBlank()) {
+                    pass = pass.copy(frontendText = lastVoiceToolSummary)
+                }
             }
 
             // Tier 2 mid-thinking autonomous search inside Voice Call (when a reasoning model emits [SEARCH: ...])
@@ -2604,37 +2578,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val state = _uiState.value
         val isTaskMode = state.sessionMode == SessionMode.TASK
 
-        // Zero-latency deterministic fast-path for unambiguous Android phone commands
-        val fastTool = ToolCallEngine.tryFastPathDeviceCommand(displayQuestion)
-        if (fastTool != null && !multiHopSwarm) {
-            val exec = ToolCallEngine.executeToolCall(
-                call = fastTool,
-                searchEngine = searchEngine,
-                searchConfig = SearchConfig(
-                    searxngBaseUrl = state.searxngUrl,
-                    braveApiKey = state.braveApiKey
-                ),
-                context = appContext,
-                db = if (state.isMemoryEnabled) db else null,
-                activeThreadId = threadId
-            )
-            exec.missingPermission?.let { perm ->
-                _uiState.update { it.copy(pendingPermissionRequest = perm) }
-            }
-            finishAndPersist(
-                threadId = threadId,
-                entryId = entryId,
-                question = displayQuestion,
-                answer = exec.resultSummary.ifBlank { "Done." },
-                sources = emptyList(),
-                artifacts = emptyList(),
-                heroPhoto = null,
-                status = "Phone action · instant",
-                tps = 0.0
-            )
-            return
-        }
-
         val canvasIntent = CanvasPreviewEngine.detectCanvasIntent(displayQuestion)
         val historyTurns = state.entries
             .filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
@@ -2736,6 +2679,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var toolPrompt = prompt
         var toolRound = 0
         var lastRawForTools = capturedRawText.ifBlank { frontendAnswer }
+        var lastChatToolSummary = ""
         while (allowChatTools && toolRound < 4 && !interactiveCancelled) {
             val calls = ToolCallEngine.parseToolCalls(lastRawForTools, maxCalls = 3)
             if (calls.isEmpty()) break
@@ -2751,6 +2695,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     activeThreadId = threadId
                 )
             }
+            lastChatToolSummary = results.joinToString("\n") { it.resultSummary }.trim()
             results.firstNotNullOfOrNull { it.missingPermission }?.let { perm ->
                 _uiState.update { it.copy(pendingPermissionRequest = perm) }
             }
@@ -2772,11 +2717,12 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 )
                 updateEntry(entryId) { it.copy(sources = mergedSources, photos = mergedPhotos, heroPhoto = webCtx.heroPhoto) }
             }
-            val cleanedRawRound = sanitizeRawTurnForToolContinuation(lastRawForTools)
-            val assistantTurnEnd = PromptBuilder.assistantTurnEndToken(chatTemplate)
-            val nextAssistantStart = PromptBuilder.assistantTurnStartToken(chatTemplate, preOpenThink = false)
-            toolPrompt = toolPrompt + cleanedRawRound + assistantTurnEnd +
-                ToolCallEngine.formatToolResponsesTurn(results, chatTemplate) + nextAssistantStart
+            toolPrompt = AgentTurnPipeline.appendToolContinuation(
+                currentPrompt = toolPrompt,
+                rawRound = lastRawForTools,
+                results = results,
+                template = chatTemplate
+            )
             val nextPass = streamSinglePass(
                 prompt = toolPrompt,
                 maxTokens = state.thinkingLevel.maxOutputTokens,
@@ -2799,9 +2745,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val fallbackSourcesBlock = webCtx.sources.joinToString("\n\n") { s ->
                 "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(500)}"
             }
+            val toolNote = if (lastChatToolSummary.isNotBlank()) "\n\nCompleted Tool Result:\n$lastChatToolSummary" else ""
             val forcedPrompt = PromptBuilder.buildChatPrompt(
-                userQuery = query,
-                thinkingLevel = ThinkingLevel.LOW,
+                userQuery = query + toolNote,
+                thinkingLevel = ThinkingLevel.OFF,
                 sessionMode = state.sessionMode,
                 sourcesBlock = fallbackSourcesBlock,
                 learnedSkillsBlock = learnedSkills,
@@ -2823,7 +2770,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 interceptSearchMarker = false,
                 isBackgroundProject = false
             )
-            frontendAnswer = forcedPass.frontendText
+            frontendAnswer = forcedPass.frontendText.ifBlank {
+                ResponseCleaner.extractLooseFallback(forcedPass.rawText, thinkingPreOpened = false)
+            }.ifBlank { lastChatToolSummary }
             if (forcedPass.lastTps > 0.1) lastTps = forcedPass.lastTps
         }
 
