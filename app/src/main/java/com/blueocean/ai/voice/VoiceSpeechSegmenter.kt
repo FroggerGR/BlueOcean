@@ -32,6 +32,7 @@ object KokoroTextNormalizer {
             .replace(Regex("(\\d)%"), "$1 percent")
             .replace(Regex("[*_`~#]"), "")
             .replace(whitespaceRegex, " ")
+            .replace(Regex(" ([.,?!;:])"), "$1")
             .trim()
         // Strip leading stray punctuation left by removed markdown
         s = s.trimStart(',', ';', ':', '-')

@@ -157,8 +157,8 @@ class BlueOceanCoreTestSuite {
     fun promptBuilderEnforcesBlueOceanIdentityAbliteratedDefaultAndRecencyWeighting() {
         val defaultModel = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID)
         assertEquals("hauhau-gemma4-e2b-uncensored-q4_k_p", defaultModel.id)
-        assertTrue(defaultModel.fileName.contains("Qwen3.5-2B-Uncensored", ignoreCase = true))
-        assertTrue(defaultModel.downloadUrl.contains("HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive"))
+        assertTrue(defaultModel.fileName.contains("Gemma-4-E2B-Uncensored", ignoreCase = true))
+        assertTrue(defaultModel.downloadUrl.contains("HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive"))
 
         val history = listOf(
             ThreadTurn("first topic", "No output generated."),
