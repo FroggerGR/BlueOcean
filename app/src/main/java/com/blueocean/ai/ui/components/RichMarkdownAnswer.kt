@@ -63,7 +63,7 @@ sealed class MarkdownBlock {
  */
 object MarkdownBlockParser {
     private val UNCLOSED_STREAM_TAG_REGEX = Regex(
-        """<(?:blueocean_widget|blueocean_canvas|blueocean_file|tool_call|think)\b[\s\S]*$""",
+        """(?:<(?:blueocean_widget|blueocean_canvas|blueocean_file|tool_call|think)\b|<\|\s*(?:channel>thought|tool_call))[\s\S]*$""",
         setOf(RegexOption.IGNORE_CASE)
     )
     private val IMAGE_LINE_REGEX = Regex("""^\s*!\[([^\]]*)]\((https://[^\s)]+)\)\s*$""")
@@ -73,10 +73,15 @@ object MarkdownBlockParser {
     private val TABLE_SEP_REGEX = Regex("""^\s*\|?[\s:-]+\|[\s|:-]*$""")
 
     fun sanitizeForDisplay(raw: String): String {
-        return UNCLOSED_STREAM_TAG_REGEX.replace(raw, "")
+        val withoutClosed = raw
+            .replace(Regex("<think\\b[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
             .replace(Regex("<blueocean_file\\b[\\s\\S]*?</blueocean_file>", RegexOption.IGNORE_CASE), "")
             .replace(Regex("<blueocean_canvas\\b[\\s\\S]*?</blueocean_canvas>", RegexOption.IGNORE_CASE), "")
             .replace(Regex("<tool_call\\b[\\s\\S]*?</tool_call>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<\\|tool_call>[\\s\\S]*?<tool_call\\|>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<\\|channel>thought\\b[\\s\\S]*?<channel\\|>", RegexOption.IGNORE_CASE), "")
+        return UNCLOSED_STREAM_TAG_REGEX.replace(withoutClosed, "")
+            .replace(Regex("(?:<\\|turn>(?:user|model|system|assistant)?\\b|<turn\\|>|<\\|think\\|>|<channel\\|>)", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\n{3,}"), "\n\n")
             .trim()
     }
@@ -403,6 +408,17 @@ fun RichMarkdownAnswer(
                 }
                 is MarkdownBlock.Table -> {
                     val shape = RoundedCornerShape(10.dp)
+                    val colWidths = block.headers.indices.map { cIdx ->
+                        val hLen = block.headers[cIdx].replace("**", "").length
+                        val maxCell = block.rows.maxOfOrNull { it.getOrNull(cIdx).orEmpty().replace("**", "").length } ?: 0
+                        val best = maxOf(hLen, maxCell)
+                        when {
+                            best <= 6 -> 84.dp
+                            best <= 14 -> 118.dp
+                            best <= 24 -> 156.dp
+                            else -> 196.dp
+                        }
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -414,16 +430,16 @@ fun RichMarkdownAnswer(
                         Row(
                             modifier = Modifier
                                 .background(Color(0xFF0E213C))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            block.headers.forEach { header ->
+                            block.headers.forEachIndexed { cIdx, header ->
                                 Text(
                                     text = header.replace("**", ""),
                                     color = BlueOceanColors.StarlightCyan,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.width(128.dp)
+                                    modifier = Modifier.width(colWidths[cIdx])
                                 )
                             }
                         }
@@ -431,7 +447,7 @@ fun RichMarkdownAnswer(
                             Row(
                                 modifier = Modifier
                                     .background(if (rIdx % 2 == 0) Color.Transparent else Color(0x330F2644))
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
                                 block.headers.indices.forEach { cIdx ->
@@ -440,7 +456,7 @@ fun RichMarkdownAnswer(
                                         text = cell,
                                         color = BlueOceanColors.TextPrimary,
                                         fontSize = 12.sp,
-                                        modifier = Modifier.width(128.dp)
+                                        modifier = Modifier.width(colWidths[cIdx])
                                     )
                                 }
                             }

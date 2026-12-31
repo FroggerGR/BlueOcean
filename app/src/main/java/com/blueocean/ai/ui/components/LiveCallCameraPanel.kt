@@ -120,16 +120,17 @@ fun LiveCallCameraPanel(
         }
     }
 
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var isCameraBound by remember { mutableStateOf(false) }
+
     DisposableEffect(boundCamera) {
         val cam = boundCamera
         if (cam == null) {
             onDispose { }
         } else {
             val observer = androidx.lifecycle.Observer<androidx.camera.core.ZoomState> { zs ->
-                if (zs != null) {
-                    minZoomRatio = zs.minZoomRatio.coerceAtLeast(0.5f)
-                    maxZoomRatio = zs.maxZoomRatio.coerceAtLeast(1f)
-                }
+                minZoomRatio = zs.minZoomRatio.coerceAtLeast(0.5f)
+                maxZoomRatio = zs.maxZoomRatio.coerceAtLeast(1f)
             }
             cam.cameraInfo.zoomState.observe(lifecycleOwner, observer)
             onDispose { cam.cameraInfo.zoomState.removeObserver(observer) }
@@ -139,16 +140,27 @@ fun LiveCallCameraPanel(
     LaunchedEffect(useFrontCamera) {
         if (useFrontCamera) torchEnabled = false
         zoomRatio = 1f
+        cameraError = null
+        isCameraBound = false
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
             if (isDisposed.get() || analysisExecutor.isShutdown) return@addListener
             runCatching {
                 val provider = providerFuture.get()
                 cameraProviderRef = provider
-                val selector = if (useFrontCamera) {
+                val desiredSelector = if (useFrontCamera) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
                 } else {
                     CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                val selector = when {
+                    runCatching { provider.hasCamera(desiredSelector) }.getOrDefault(false) -> desiredSelector
+                    runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false) -> CameraSelector.DEFAULT_BACK_CAMERA
+                    runCatching { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false) -> CameraSelector.DEFAULT_FRONT_CAMERA
+                    else -> {
+                        cameraError = "No camera hardware available on this device"
+                        return@runCatching
+                    }
                 }
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
@@ -160,7 +172,7 @@ fun LiveCallCameraPanel(
                 analysis.setAnalyzer(analysisExecutor) { proxy ->
                     val now = System.currentTimeMillis()
                     val forced = forceNextFrame.getAndSet(false)
-                    if (!forced && (now - lastAnalyzeMs.get() < 1600L || isAnalyzing.get())) {
+                    if (!forced && (now - lastAnalyzeMs.get() < 1400L || isAnalyzing.get())) {
                         proxy.close()
                         return@setAnalyzer
                     }
@@ -189,10 +201,13 @@ fun LiveCallCameraPanel(
                 }
                 if (boundUseCases.isNotEmpty()) {
                     runCatching { provider.unbind(*boundUseCases.toTypedArray()) }
+                } else {
+                    runCatching { provider.unbindAll() }
                 }
                 val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
                 boundUseCases = listOf(preview, analysis)
                 boundCamera = cam
+                isCameraBound = true
                 cam.cameraInfo.zoomState.value?.let { zs ->
                     minZoomRatio = zs.minZoomRatio.coerceAtLeast(0.5f)
                     maxZoomRatio = zs.maxZoomRatio.coerceAtLeast(1f)
@@ -200,6 +215,7 @@ fun LiveCallCameraPanel(
                 cam.cameraControl.setZoomRatio(1f.coerceIn(minZoomRatio, maxZoomRatio))
             }.onFailure { err ->
                 Log.w("LiveCallCameraPanel", "CameraX bind failed: ${err.message}")
+                cameraError = err.message ?: "Unable to start camera preview"
             }
         }, ContextCompat.getMainExecutor(context))
     }
@@ -211,14 +227,13 @@ fun LiveCallCameraPanel(
         }
     }
 
-    val shape = RoundedCornerShape(24.dp)
+    val shape = RoundedCornerShape(26.dp)
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(340.dp)
             .clip(shape)
             .background(Color(0xFF040A16))
-            .border(1.dp, BlueOceanColors.SpecularCyanRim.copy(alpha = 0.65f), shape)
+            .border(1.dp, BlueOceanColors.SpecularCyanRim.copy(alpha = 0.55f), shape)
             .pointerInput(boundCamera, minZoomRatio, maxZoomRatio) {
                 detectTransformGestures { _, _, zoomChange, _ ->
                     if (zoomChange != 1f) {
@@ -244,14 +259,31 @@ fun LiveCallCameraPanel(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Top-left live vision badge
+        if (cameraError != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xCC030712))
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = cameraError ?: "Camera unavailable",
+                    color = Color(0xFFFCA5A5),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+
+        // Top-left minimal OpenAI-style live status pill (no probability percentages)
         Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(12.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xB8040D1E))
-                .border(1.dp, Color(0x4438BDF8), RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xAA040D1E))
+                .border(1.dp, Color(0x3838BDF8), RoundedCornerShape(16.dp))
                 .padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -260,26 +292,36 @@ fun LiveCallCameraPanel(
                 modifier = Modifier
                     .size(7.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF22D3EE))
+                    .background(
+                        when {
+                            cameraError != null -> Color(0xFFEF4444)
+                            isCameraBound -> Color(0xFF22D3EE)
+                            else -> Color(0xFFFBBF24)
+                        }
+                    )
             )
             Text(
-                text = if (liveVisionSummary.isNotBlank()) "Live Vision Active" else "Scanning scene…",
+                text = when {
+                    cameraError != null -> "Camera offline"
+                    !isCameraBound -> "Starting camera…"
+                    else -> "Live"
+                },
                 color = BlueOceanColors.TextPrimary,
-                fontSize = 11.sp,
+                fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
 
-        // Top-right camera controls: Torch + Flip Front/Back + Instant Look
+        // Top-right camera controls: Torch + Scan Now + Flip Front/Back
         Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(10.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (!useFrontCamera) {
+            if (!useFrontCamera && boundCamera?.cameraInfo?.hasFlashUnit() == true) {
                 Box(
                     modifier = Modifier
                         .size(36.dp)
@@ -328,50 +370,37 @@ fun LiveCallCameraPanel(
             }
         }
 
-        // Bottom zoom pills (1x / 2x / 3x) + live detected summary
-        Column(
+        // Clean frosted zoom pills at bottom-center (cluttered percentages removed)
+        Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(Color(0x88020714))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(bottom = 12.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0x88040D1E))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                listOf(1f, 2f, 3f).filter { it <= maxZoomRatio + 0.1f }.forEach { preset ->
-                    val active = kotlin.math.abs(zoomRatio - preset) < 0.35f
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (active) Color(0xCC0EA5E9) else Color(0x880C1E3A))
-                            .clickable {
-                                val target = preset.coerceIn(minZoomRatio, maxZoomRatio)
-                                zoomRatio = target
-                                boundCamera?.cameraControl?.setZoomRatio(target)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = "${preset.toInt()}x",
-                            color = Color.White,
-                            fontSize = 11.5.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
-                        )
-                    }
+            listOf(1f, 2f, 3f).filter { it <= maxZoomRatio + 0.1f }.forEach { preset ->
+                val active = kotlin.math.abs(zoomRatio - preset) < 0.35f
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (active) Color(0xCC0EA5E9) else Color.Transparent)
+                        .clickable {
+                            val target = preset.coerceIn(minZoomRatio, maxZoomRatio)
+                            zoomRatio = target
+                            boundCamera?.cameraControl?.setZoomRatio(target)
+                        }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "${preset.toInt()}x",
+                        color = Color.White,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                    )
                 }
-            }
-            if (liveVisionSummary.isNotBlank()) {
-                Text(
-                    text = liveVisionSummary.replace("\n", " · "),
-                    color = BlueOceanColors.TextPrimary.copy(alpha = 0.88f),
-                    fontSize = 11.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
         }
     }

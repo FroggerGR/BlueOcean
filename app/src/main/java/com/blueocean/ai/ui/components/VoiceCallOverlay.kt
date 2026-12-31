@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -116,27 +117,27 @@ fun VoiceCallOverlay(
 
     var dragSum by remember { mutableFloatStateOf(0f) }
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
                     listOf(
-                        Color(0xF8020714),
-                        Color(0xF806142B),
-                        Color(0xF8020714)
+                        Color(0xFA020714),
+                        Color(0xFA06142B),
+                        Color(0xFA020714)
                     )
                 )
             )
             .statusBarsPadding()
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // Top header with subtle minimize chevron + centered live status (supports swipe-down to shrink)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.TopCenter)
                 .pointerInput(Unit) {
                     detectVerticalDragGestures(
                         onDragEnd = {
@@ -174,19 +175,19 @@ fun VoiceCallOverlay(
                 Text(
                     text = "BlueOcean Live",
                     color = BlueOceanColors.TextPrimary,
-                    fontSize = 18.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.3.sp
+                    letterSpacing = 0.2.sp
                 )
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(3.dp))
                 Text(
                     text = liveStatus,
                     color = BlueOceanColors.StarlightCyan,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Medium
                 )
                 if (activeProject != null && (activeProject.isRunning || activeProject.isPaused) && !showWorkspacePreview) {
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(4.dp))
                     val projLabel = buildString {
                         append(activeProject.phase.label)
                         if (activeProject.maxCycles > 0) {
@@ -196,7 +197,7 @@ fun VoiceCallOverlay(
                     Text(
                         text = "$projLabel · ${activeProject.statusText}",
                         color = BlueOceanColors.StarlightCyan.copy(alpha = 0.8f),
-                        fontSize = 11.5.sp,
+                        fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -204,12 +205,12 @@ fun VoiceCallOverlay(
             }
         }
 
-        // Center borderless app-icon wave animation (NO border, NO card, NO clickable handler)
+        // Weighted center stage: never overlaps header, workspace preview, or bottom call dock
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.Center)
-                .padding(bottom = if (showWorkspacePreview) 240.dp else 20.dp)
+                .weight(1f)
+                .padding(vertical = 12.dp)
                 .pointerInput(Unit) {
                     detectVerticalDragGestures(
                         onDragEnd = {
@@ -222,42 +223,44 @@ fun VoiceCallOverlay(
                         }
                     )
                 },
-            horizontalAlignment = Alignment.CenterHorizontally
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
             if (isCameraEnabled) {
                 LiveCallCameraPanel(
                     liveVisionSummary = liveCameraVisionSummary,
                     onVisionContextUpdated = onCameraVisionUpdated,
-                    modifier = Modifier.padding(horizontal = 4.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(min = 210.dp, max = if (showWorkspacePreview) 260.dp else 400.dp)
                 )
             } else {
                 AppIconVoiceWave(
                     voiceState = voiceState,
                     isGenerating = isGenerating,
-                    modifier = Modifier
-                        .size(if (showWorkspacePreview) 136.dp else 184.dp)
-                        .align(Alignment.CenterHorizontally)
+                    modifier = Modifier.size(if (showWorkspacePreview) 132.dp else 186.dp)
                 )
             }
 
             if (!showWorkspacePreview) {
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(18.dp))
                 val caption = when {
                     voiceState.partialTranscript.isNotBlank() -> voiceState.partialTranscript
                     voiceState.isSpeaking && lastAssistantText.isNotBlank() -> lastAssistantText
                     lastUserText.isNotBlank() && isGenerating -> lastUserText
                     lastAssistantText.isNotBlank() -> lastAssistantText
-                    else -> "Just start speaking — I'm listening."
+                    else -> if (isCameraEnabled) "Point your camera and ask anything." else "Start speaking — I'm listening."
                 }
                 Text(
                     text = caption,
-                    color = BlueOceanColors.TextPrimary.copy(alpha = 0.90f),
+                    color = BlueOceanColors.TextPrimary.copy(alpha = 0.88f),
                     fontSize = 14.5.sp,
                     lineHeight = 21.sp,
                     textAlign = TextAlign.Center,
-                    maxLines = 4,
+                    maxLines = if (isCameraEnabled) 2 else 4,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 14.dp)
+                    modifier = Modifier.padding(horizontal = 12.dp)
                 )
             }
         }
@@ -269,14 +272,15 @@ fun VoiceCallOverlay(
             activeProject?.latestPhotos?.takeIf { it.isNotEmpty() }
                 ?: listOfNotNull(activeProject?.latestHeroPhoto)
         }
-        val hasPreviewContent = activeProject != null || resolvedPhotos.isNotEmpty() || previewSources.isNotEmpty()
+        val hasPreviewContent = activeProject != null || resolvedPhotos.isNotEmpty() ||
+            previewSources.isNotEmpty() || swarmWorkers.isNotEmpty() || previewCanvas != null
         AnimatedVisibility(
             visible = showWorkspacePreview && hasPreviewContent,
             enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
             exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 92.dp)
+                .fillMaxWidth()
+                .padding(bottom = 12.dp)
         ) {
             LiveWorkspacePreviewSheet(
                 activeProject = activeProject,
@@ -297,10 +301,8 @@ fun VoiceCallOverlay(
 
         // Bottom controls: Live Camera + Mic-Only Mute + End Call
         Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            modifier = Modifier.padding(bottom = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(28.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -326,7 +328,7 @@ fun VoiceCallOverlay(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (isCameraEnabled) "Cam On" else "Camera",
+                    text = if (isCameraEnabled) "Cam On" else "Video",
                     color = BlueOceanColors.TextMuted,
                     fontSize = 11.5.sp
                 )
@@ -592,7 +594,7 @@ private fun LiveWorkspacePreviewSheet(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .fillMaxHeight(0.46f)
+            .heightIn(min = 150.dp, max = 250.dp)
             .clip(shape)
             .background(Color(0xEE08162E))
             .border(1.dp, BlueOceanColors.SpecularCyanRim.copy(alpha = 0.65f), shape)
@@ -678,18 +680,16 @@ private fun LiveWorkspacePreviewSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (swarmWorkers.isNotEmpty()) {
-            SwarmWorkerStrip(workers = swarmWorkers)
-            Spacer(Modifier.height(10.dp))
-        }
-        if (previewCanvas != null) {
-            CanvasPreviewCard(
-                payload = previewCanvas,
-                onExportHtml = onExportCanvas,
-                previewHeight = 260.dp
-            )
-            Spacer(Modifier.height(10.dp))
-        }
-        if (previewPhotos.isNotEmpty()) {
+                SwarmWorkerStrip(workers = swarmWorkers)
+            }
+            if (previewCanvas != null) {
+                CanvasPreviewCard(
+                    payload = previewCanvas,
+                    onExportHtml = onExportCanvas,
+                    previewHeight = 200.dp
+                )
+            }
+            if (previewPhotos.isNotEmpty()) {
                 OnlinePhotoGallery(
                     photos = previewPhotos,
                     gyro = gyro,

@@ -22,11 +22,18 @@ object AgentTurnPipeline {
             .replace("<|eot_id|>", "")
             .replace("<end_of_turn>", "")
             .replace("<turn|>", "")
+            .replace("<|turn>model", "")
+            .replace("<|turn>user", "")
             .trimEnd()
-        val openCount = Regex("<think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
-        val closeCount = Regex("</think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
-        if (openCount > closeCount) {
+        val openXmlCount = Regex("<think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
+        val closeXmlCount = Regex("</think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
+        if (openXmlCount > closeXmlCount) {
             cleaned += "\n</think>"
+        }
+        val openGemmaCount = Regex("<\\|channel>thought\\b", RegexOption.IGNORE_CASE).findAll(cleaned).count()
+        val closeGemmaCount = Regex("<channel\\|>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
+        if (openGemmaCount > closeGemmaCount) {
+            cleaned += "\n<channel|>"
         }
         return cleaned
     }

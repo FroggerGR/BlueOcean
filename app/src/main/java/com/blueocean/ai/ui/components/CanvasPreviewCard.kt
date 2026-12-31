@@ -143,19 +143,18 @@ fun CanvasPreviewCard(
                 RoundedCornerShape(18.dp)
             )
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF07142A))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Text(
                     text = payload.title,
                     color = BlueOceanColors.TextPrimary,
-                    fontSize = 12.5.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -164,14 +163,19 @@ fun CanvasPreviewCard(
                     text = payload.kind.label + when {
                         !payload.hasRenderableMarkup -> " · Build Defect"
                         activeError != null -> " · Runtime Error"
-                        else -> " · From-Scratch Live Preview"
+                        else -> " · Interactive Preview"
                     },
                     color = if (activeError != null) Color(0xFFFCA5A5) else BlueOceanColors.StarlightCyan.copy(alpha = 0.85f),
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     maxLines = 1
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 CanvasActionChip(if (showCode) "Preview" else "Code") { showCode = !showCode }
                 if (onRetryCanvas != null && activeError != null) {
                     CanvasActionChip("Retry") {

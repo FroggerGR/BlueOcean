@@ -43,7 +43,12 @@ data class ToolExecutionResult(
 object ToolCallEngine {
 
     private val toolCallBlockRegex = Regex(
-        "(?:<tool_call>([\\s\\S]*?)</tool_call>|<\\|tool_call_start\\|>([\\s\\S]*?)<\\|tool_call_end\\|>)",
+        "(?:<tool_call>([\\s\\S]*?)</tool_call>|<\\|tool_call_start\\|>([\\s\\S]*?)<\\|tool_call_end\\|>|<\\|tool_call>([\\s\\S]*?)<tool_call\\|>)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val gemmaNativeCallRegex = Regex(
+        "^\\s*call:([a-zA-Z0-9_.-]+)\\s*\\{([\\s\\S]*)\\}\\s*$",
         RegexOption.IGNORE_CASE
     )
 
@@ -65,8 +70,8 @@ object ToolCallEngine {
     ): String = buildString {
         append("# Tools\n")
         append("Answer directly from your own knowledge by default. ONLY call a tool when you genuinely need live web data, phone info/photos/calendar/contacts, saved memories, exact math, or a requested file.\n")
-        append("NEVER call `web_search` for greetings, small talk (\"what's up\", \"how are you\"), opinions, coding, math, or timeless facts.\n")
-        append("Emit `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` (or XML `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`) and stop.\n")
+        append("NEVER call `web_search` for greetings, small talk (\"what's up\", \"how are you\"), casual questions, opinions, coding, math, or timeless facts.\n")
+        append("Emit `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` (or native tool call syntax) and stop.\n")
         append("Available tools:\n")
         append("- `web_search(query, type)`: Live web lookup (`type`: `web`, `news`, `images`, or `deep` for thorough multi-source research).\n")
         append("- `fetch_url(url)`: Read clean text from an https:// URL.\n")
@@ -104,32 +109,104 @@ object ToolCallEngine {
         if (includeScreenTools) {
             append("- `screen_action(action, target, text)`: Interact with the current screen (`tap`, `long_press`, `type`, `scroll_down`, `scroll_up`, `swipe_left`, `swipe_right`, `back`, `home`, `open_app`, `copy`).\n")
         }
-        append("Wait for `<tool_response>` before answering.")
+        append("Wait for tool output before answering.")
     }
 
     fun parseToolCalls(rawModelOutput: String, maxCalls: Int = 3): List<ParsedToolCall> {
         if (rawModelOutput.isBlank()) return emptyList()
         val withoutClosedThink = rawModelOutput.replace(
-            Regex("<(?:think|thought|reasoning)>[\\s\\S]*?</(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE),
+            Regex("(?:<(?:think|thought|reasoning)>[\\s\\S]*?</(?:think|thought|reasoning)>|<\\|channel>thought\\b[\\s\\S]*?<channel\\|>)", RegexOption.IGNORE_CASE),
             ""
         )
         val out = mutableListOf<ParsedToolCall>()
         for (match in toolCallBlockRegex.findAll(withoutClosedThink)) {
             if (out.size >= maxCalls) break
-            val inner = (match.groupValues[1].ifBlank { match.groupValues[2] }).trim()
+            val inner = (match.groupValues[1].ifBlank { match.groupValues[2] }.ifBlank { match.groupValues[3] }).trim()
             if (inner.isBlank()) continue
             val parsed = parseSingleToolBody(inner, match.value)
             if (parsed != null) out += parsed
         }
-        // Recover complete JSON inside an unclosed <tool_call> at EOF (common on maxTokens cutoff)
-        if (out.isEmpty() && withoutClosedThink.contains("<tool_call>", ignoreCase = true)) {
-            val tail = withoutClosedThink.substringAfterLast("<tool_call>").trim()
-            parseSingleToolBody(tail, "<tool_call>$tail")?.let { out += it }
+        // Recover complete call inside an unclosed <tool_call> or <|tool_call> at EOF (common on maxTokens cutoff)
+        if (out.isEmpty()) {
+            if (withoutClosedThink.contains("<tool_call>", ignoreCase = true)) {
+                val tail = withoutClosedThink.substringAfterLast("<tool_call>").trim()
+                parseSingleToolBody(tail, "<tool_call>$tail")?.let { out += it }
+            } else if (withoutClosedThink.contains("<|tool_call>", ignoreCase = true)) {
+                val tail = withoutClosedThink.substringAfterLast("<|tool_call>").trim()
+                parseSingleToolBody(tail, "<|tool_call>$tail")?.let { out += it }
+            }
         }
         return out
     }
 
+    private fun parseGemmaNativeArgs(body: String): Map<String, String> {
+        val args = linkedMapOf<String, String>()
+        val quoteToken = "<|\"|>"
+        var i = 0
+        val n = body.length
+        while (i < n) {
+            while (i < n && (body[i].isWhitespace() || body[i] == ',')) i++
+            if (i >= n) break
+            val colon = body.indexOf(':', i)
+            if (colon <= i) break
+            val key = body.substring(i, colon).trim().trim('"', '\'')
+            i = colon + 1
+            while (i < n && body[i].isWhitespace()) i++
+            val value: String
+            if (body.startsWith(quoteToken, i)) {
+                i += quoteToken.length
+                val endIdx = body.indexOf(quoteToken, i)
+                if (endIdx >= 0) {
+                    value = body.substring(i, endIdx)
+                    i = endIdx + quoteToken.length
+                } else {
+                    value = body.substring(i)
+                    i = n
+                }
+            } else if (i < n && (body[i] == '"' || body[i] == '\'')) {
+                val q = body[i++]
+                val sb = StringBuilder()
+                while (i < n) {
+                    if (body[i] == '\\' && i + 1 < n) {
+                        sb.append(body[i + 1])
+                        i += 2
+                    } else if (body[i] == q) {
+                        i++
+                        break
+                    } else {
+                        sb.append(body[i++])
+                    }
+                }
+                value = sb.toString()
+            } else {
+                var depth = 0
+                val start = i
+                while (i < n) {
+                    when (body[i]) {
+                        '{', '[' -> depth++
+                        '}', ']' -> if (depth > 0) depth--
+                        ',' -> if (depth == 0) break
+                    }
+                    i++
+                }
+                value = body.substring(start, i).trim()
+            }
+            if (key.isNotEmpty()) args[key] = value
+        }
+        return args
+    }
+
     private fun parseSingleToolBody(body: String, rawBlock: String): ParsedToolCall? {
+        // 0. Try Gemma 4 native syntax: call:name{key:<|"|>val<|"|>, ...}
+        val gemmaMatch = gemmaNativeCallRegex.find(body)
+        if (gemmaMatch != null) {
+            val name = gemmaMatch.groupValues[1].trim()
+            val argsBody = gemmaMatch.groupValues[2]
+            if (name.isNotEmpty()) {
+                return ParsedToolCall(name, parseGemmaNativeArgs(argsBody), rawBlock)
+            }
+        }
+
         // 1. Try XML <function=name><parameter=key>val</parameter></function>
         val fnMatch = xmlFunctionRegex.find(body)
         if (fnMatch != null) {
@@ -197,9 +274,13 @@ object ToolCallEngine {
                 sb.append("<|eot_id|>")
             }
             ChatTemplate.GEMMA4 -> {
-                sb.append("<start_of_turn>user\n")
-                sb.append(body)
-                sb.append("<end_of_turn>\n")
+                val gemmaBody = results.joinToString("\n") { res ->
+                    val safeSummary = res.resultSummary.take(3600).replace("<|\"|>", "\"")
+                    "<|tool_response>response:${res.toolName}{output:<|\"|>$safeSummary<|\"|>}<tool_response|>"
+                }
+                sb.append("<|turn>user\n")
+                sb.append(gemmaBody)
+                sb.append("<turn|>\n")
             }
             ChatTemplate.CHATML -> {
                 sb.append("<|im_start|>user\n")

@@ -161,7 +161,23 @@ fun SpatialControlPanel(
                 Text(
                     text = "${hardwareProfile.badgeLabel} · ${thermalBand.label}",
                     color = BlueOceanColors.TextSecondary,
-                    fontSize = 11.5.sp
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val caps = BlueOceanCoreRuntime.llamaBridge.capabilities()
+                val computeLabel = buildList {
+                    if ((caps and com.blueocean.ai.engine.NativeLlamaBridge.CAP_VULKAN_GPU) != 0) add("Vulkan GPU")
+                    if ((caps and com.blueocean.ai.engine.NativeLlamaBridge.CAP_KLEIDIAI) != 0) add("KleidiAI")
+                    if ((caps and com.blueocean.ai.engine.NativeLlamaBridge.CAP_KV_Q8_0) != 0) add("Q8 KV")
+                    add("${hardwareProfile.generation.optimalDecodeThreads}D/${hardwareProfile.generation.optimalBatchThreads}P")
+                }.joinToString(" · ")
+                Text(
+                    text = computeLabel,
+                    color = BlueOceanColors.StarlightCyan.copy(alpha = 0.78f),
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
