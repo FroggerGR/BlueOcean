@@ -334,7 +334,10 @@ object ResponseCleaner {
 
     fun cleanForFinal(raw: String, thinkingPreOpened: Boolean = false): String {
         val visible = extractFrontendOnly(raw, thinkingPreOpened)
-        val withoutTools = visible.replace(closedToolCallBlockRegex, "")
+        val withoutTools = visible
+            .replace(closedToolCallBlockRegex, "")
+            .replace(unclosedToolCallTailRegex, "")
+            .replace(partialToolTailRegex, "")
         val cleaned = stripLeadingMonologue(
             stripSearchMarkers(
                 withoutTools.replace(specialTokenRegex, "")

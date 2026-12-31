@@ -648,6 +648,7 @@ private fun CoreSettingsSection(
         value = braveApiKey,
         onValueChange = onBraveKeyChange,
         singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
         placeholder = { Text("Brave Search BYOK key (optional)", fontSize = 12.sp, color = BlueOceanColors.TextMuted) },
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = BlueOceanColors.CeruleanGlow,
@@ -698,6 +699,7 @@ private fun CoreSettingsSection(
         value = githubUpdateToken,
         onValueChange = onGithubTokenChange,
         singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
         placeholder = { Text("GitHub PAT (optional for public repos)", fontSize = 12.sp, color = BlueOceanColors.TextMuted) },
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = BlueOceanColors.CeruleanGlow,

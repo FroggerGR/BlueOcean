@@ -18,7 +18,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -190,6 +193,34 @@ fun CitationPrismPeek(
                 maxLines = 4,
                 overflow = TextOverflow.Ellipsis
             )
+            if (source.url.startsWith("http://") || source.url.startsWith("https://")) {
+                val ctx = LocalContext.current
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Text(
+                        text = "Open in Browser ↗",
+                        color = BlueOceanColors.CeruleanGlow,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0x280EA5E9))
+                            .border(1.dp, Color(0x5538BDF8), RoundedCornerShape(8.dp))
+                            .clickable {
+                                runCatching {
+                                    ctx.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(source.url))
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
         }
     }
 }

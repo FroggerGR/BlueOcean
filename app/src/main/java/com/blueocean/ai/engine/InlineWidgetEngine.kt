@@ -56,6 +56,10 @@ object InlineWidgetEngine {
         """<blueocean_widget\s+([^>]*)>([\s\S]*?)</blueocean_widget>""",
         setOf(RegexOption.IGNORE_CASE)
     )
+    private val unclosedWidgetTailRegex = Regex(
+        """<blueocean_widget\b[\s\S]*$""",
+        setOf(RegexOption.IGNORE_CASE)
+    )
     private val attrRegex = Regex("(\\w+)\\s*=\\s*\"([^\"]*)\"")
 
     fun extractAndStrip(rawText: String, maxWidgets: Int = 2): Pair<String, List<InlineWidgetSpec>> {
@@ -74,7 +78,8 @@ object InlineWidgetEngine {
                 parseSingle(type, title, body, "w_${idx++}")?.let { widgets += it }
             }
             ""
-        }.replace(Regex("\n{3,}"), "\n\n").trim()
+        }.let { unclosedWidgetTailRegex.replace(it, "") }
+            .replace(Regex("\n{3,}"), "\n\n").trim()
         return cleaned to widgets
     }
 

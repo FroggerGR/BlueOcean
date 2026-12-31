@@ -21,6 +21,7 @@ object KokoroTextNormalizer {
         if (raw.isBlank()) return ""
         var s = raw
             .replace(zeroWidthRegex, "")
+            .replace(Regex("\\[([^\\]]+)]\\(https?://[^\\s)]+\\)"), "$1")
             .replace('\u2018', '\'')
             .replace('\u2019', '\'')
             .replace('\u201C', '"')
@@ -28,8 +29,17 @@ object KokoroTextNormalizer {
             .replace("\u2026", "...")
             .replace("\u2014", ", ")
             .replace("\u2013", ", ")
-            .replace(" & ", " and ")
+            .replace("→", " to ")
+            .replace("•", " ")
+            .replace(Regex("\\$(\\d+(?:\\.\\d+)?)"), "$1 dollars")
+            .replace(Regex("(\\d)\\s*°\\s*F\\b"), "$1 degrees Fahrenheit")
+            .replace(Regex("(\\d)\\s*°\\s*C\\b"), "$1 degrees Celsius")
+            .replace("°", " degrees ")
             .replace(Regex("(\\d)%"), "$1 percent")
+            .replace(" & ", " and ")
+            .replace(Regex("(?<=\\w)&(?=\\w)"), " and ")
+            .replace(" = ", " equals ")
+            .replace(" + ", " plus ")
             .replace(Regex("[*_`~#]"), "")
             .replace(whitespaceRegex, " ")
             .replace(Regex(" ([.,?!;:])"), "$1")
@@ -102,11 +112,13 @@ class VoiceSpeechSegmenter {
     private val emitted = mutableListOf<String>()
     private val emittedRawSlices = mutableListOf<String>()
     private var rawConsumedIndex = 0
+    private var lastSliceStartIndex = 0
 
     fun reset() {
         emitted.clear()
         emittedRawSlices.clear()
         rawConsumedIndex = 0
+        lastSliceStartIndex = 0
     }
 
     fun drainReady(sanitizedVisibleWithParagraphs: String): List<SpeechSegment> {
@@ -120,8 +132,10 @@ class VoiceSpeechSegmenter {
             val rawCandidate = tail.substring(0, split.endExclusive)
                 .replace(Regex("\\s+"), " ")
                 .trim()
+            val sliceStart = rawConsumedIndex
             rawConsumedIndex += split.consumeLength
             if (rawCandidate.isNotBlank()) {
+                lastSliceStartIndex = sliceStart
                 emittedRawSlices += rawCandidate
                 val chunks = KokoroTextNormalizer.splitLongUtterance(rawCandidate)
                 chunks.forEachIndexed { idx, chunk ->
@@ -182,8 +196,13 @@ class VoiceSpeechSegmenter {
     }
 
     private fun findEndAfterEmitted(current: String, lastEmitted: String): Int? {
-        val idx = current.lastIndexOf(lastEmitted)
+        // Search forward near the previous slice start so repeated short phrases ("Yes.", "Got it.")
+        // NEVER jump ahead to a later occurrence and skip intervening sentences.
+        val searchStart = (lastSliceStartIndex - 48).coerceAtLeast(0).coerceAtMost(current.length)
+        val idx = current.indexOf(lastEmitted, startIndex = searchStart)
         if (idx < 0) return null
+        // Guard against jumping far ahead if the original occurrence was edited away
+        if (idx > rawConsumedIndex + 64) return null
         var pos = idx + lastEmitted.length
         while (pos < current.length && current[pos].isWhitespace()) pos++
         return pos.coerceAtMost(current.length)
@@ -193,10 +212,13 @@ class VoiceSpeechSegmenter {
         val needleWords = WORD_TOKEN_REGEX.findAll(lastEmitted.lowercase()).map { it.value }.toList()
         if (needleWords.isEmpty()) return null
         val tailNeedles = needleWords.takeLast(minOf(3, needleWords.size))
-        val hayMatches = WORD_TOKEN_REGEX.findAll(current.lowercase()).toList()
+        val windowStart = (lastSliceStartIndex - 48).coerceAtLeast(0).coerceAtMost(current.length)
+        val windowEnd = (rawConsumedIndex + 64).coerceAtMost(current.length)
+        if (windowEnd <= windowStart) return null
+        val hayMatches = WORD_TOKEN_REGEX.findAll(current.substring(windowStart, windowEnd).lowercase()).toList()
         if (hayMatches.size < tailNeedles.size) return null
 
-        for (i in (hayMatches.size - tailNeedles.size) downTo 0) {
+        for (i in 0..(hayMatches.size - tailNeedles.size)) {
             var matched = true
             for (k in tailNeedles.indices) {
                 if (hayMatches[i + k].value != tailNeedles[k]) {
@@ -205,8 +227,7 @@ class VoiceSpeechSegmenter {
                 }
             }
             if (matched) {
-                var pos = hayMatches[i + tailNeedles.size - 1].range.last + 1
-                // Skip trailing punctuation + whitespace right after the matched word
+                var pos = windowStart + hayMatches[i + tailNeedles.size - 1].range.last + 1
                 while (pos < current.length && (current[pos] in setOf('.', '?', '!', ',', ';', ':', '"', '\'', ')', ']'))) {
                     pos++
                 }
@@ -234,10 +255,14 @@ class VoiceSpeechSegmenter {
                     if (text[j] == '\n') sawSecondNewline = true
                     j++
                 }
-                if (sawSecondNewline && i > 0) {
+                val nextIsListItem = j < text.length && (
+                    text[j] == '-' || text[j] == '*' || text[j] == '•' ||
+                        (text[j].isDigit() && j + 1 < text.length && (text[j + 1] == '.' || text[j + 1] == ')'))
+                )
+                if ((sawSecondNewline || nextIsListItem) && i > 0) {
                     val seg = text.substring(0, i)
                     if (seg.any { it.isLetterOrDigit() }) {
-                        return Boundary(endExclusive = i, consumeLength = j, isParagraphBreak = true)
+                        return Boundary(endExclusive = i, consumeLength = j, isParagraphBreak = sawSecondNewline)
                     }
                 }
                 continue

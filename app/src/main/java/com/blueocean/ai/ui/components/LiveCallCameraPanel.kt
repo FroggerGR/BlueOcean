@@ -6,6 +6,8 @@ import android.graphics.Matrix
 import android.util.Log
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.UseCase
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
@@ -14,6 +16,7 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -99,13 +102,37 @@ fun LiveCallCameraPanel(
     val lastAnalyzeMs = remember { AtomicLong(0L) }
     val forceNextFrame = remember { AtomicBoolean(true) }
     val isAnalyzing = remember { AtomicBoolean(false) }
+    val isDisposed = remember { AtomicBoolean(false) }
+    var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var boundUseCases by remember { mutableStateOf<List<UseCase>>(emptyList()) }
 
     DisposableEffect(Unit) {
         onDispose {
-            runCatching {
-                ProcessCameraProvider.getInstance(context).get().unbindAll()
+            isDisposed.set(true)
+            val provider = cameraProviderRef
+            val cases = boundUseCases
+            if (provider != null && cases.isNotEmpty()) {
+                runCatching { provider.unbind(*cases.toTypedArray()) }
             }
+            boundUseCases = emptyList()
+            boundCamera = null
             analysisExecutor.shutdown()
+        }
+    }
+
+    DisposableEffect(boundCamera) {
+        val cam = boundCamera
+        if (cam == null) {
+            onDispose { }
+        } else {
+            val observer = androidx.lifecycle.Observer<androidx.camera.core.ZoomState> { zs ->
+                if (zs != null) {
+                    minZoomRatio = zs.minZoomRatio.coerceAtLeast(0.5f)
+                    maxZoomRatio = zs.maxZoomRatio.coerceAtLeast(1f)
+                }
+            }
+            cam.cameraInfo.zoomState.observe(lifecycleOwner, observer)
+            onDispose { cam.cameraInfo.zoomState.removeObserver(observer) }
         }
     }
 
@@ -114,8 +141,10 @@ fun LiveCallCameraPanel(
         zoomRatio = 1f
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
+            if (isDisposed.get() || analysisExecutor.isShutdown) return@addListener
             runCatching {
                 val provider = providerFuture.get()
+                cameraProviderRef = provider
                 val selector = if (useFrontCamera) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
                 } else {
@@ -158,8 +187,11 @@ fun LiveCallCameraPanel(
                         }
                     }
                 }
-                provider.unbindAll()
+                if (boundUseCases.isNotEmpty()) {
+                    runCatching { provider.unbind(*boundUseCases.toTypedArray()) }
+                }
                 val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                boundUseCases = listOf(preview, analysis)
                 boundCamera = cam
                 cam.cameraInfo.zoomState.value?.let { zs ->
                     minZoomRatio = zs.minZoomRatio.coerceAtLeast(0.5f)
@@ -193,6 +225,16 @@ fun LiveCallCameraPanel(
                         val next = (zoomRatio * zoomChange).coerceIn(minZoomRatio, maxZoomRatio)
                         zoomRatio = next
                         boundCamera?.cameraControl?.setZoomRatio(next)
+                    }
+                }
+            }
+            .pointerInput(boundCamera) {
+                detectTapGestures { offset ->
+                    val cam = boundCamera ?: return@detectTapGestures
+                    runCatching {
+                        val pt = previewView.meteringPointFactory.createPoint(offset.x, offset.y)
+                        val action = FocusMeteringAction.Builder(pt).build()
+                        cam.cameraControl.startFocusAndMetering(action)
                     }
                 }
             }

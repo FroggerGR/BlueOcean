@@ -1,7 +1,10 @@
 package com.blueocean.ai.ui.components
 
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.LruCache
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -24,10 +27,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -66,27 +71,72 @@ private sealed class PhotoLoadState {
     data object Failed : PhotoLoadState()
 }
 
-private object WebPhotoLoader {
-    private val memoryCache = LruCache<String, ImageBitmap>(24)
+/**
+ * Shared, strict on-device web image loader with MIME + magic-byte + dimension/aspect-ratio
+ * filtering and bounded disk cache. Rejects broken links, SVGs, tracking pixels, and tiny icons
+ * so callers can cleanly omit failed photos instead of rendering placeholder text boxes.
+ */
+internal object WebPhotoLoader {
+    private val memoryCache = LruCache<String, ImageBitmap>(32)
     private val client = OkHttpClient.Builder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .callTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
     private const val BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 15; SM-S928U) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
-    private const val WIKI_UA = "BlueOcean-Android/1.6.0 (local research client)"
+    private const val WIKI_UA = "BlueOcean-Android/2.3.0 (local research client)"
+    private const val MAX_DISK_CACHE_FILES = 60
 
-    suspend fun load(
+    /** Pure validation helper (also unit-testable on JVM). */
+    internal fun isValidImageDimensions(width: Int, height: Int): Boolean {
+        if (width < 200 || height < 120) return false
+        val aspect = width.toFloat() / height.toFloat()
+        return aspect in 0.35f..4.0f
+    }
+
+    /** Pure magic-byte check for JPEG, PNG, or WebP (rejects HTML/SVG/GIF/tracking stubs). */
+    internal fun hasSupportedRasterMagicBytes(header: ByteArray, length: Int): Boolean {
+        if (length < 12) return false
+        val b0 = header[0].toInt() and 0xFF
+        val b1 = header[1].toInt() and 0xFF
+        val b2 = header[2].toInt() and 0xFF
+        val b3 = header[3].toInt() and 0xFF
+        // JPEG: FF D8 FF
+        if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return true
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return true
+        // WebP: RIFF....WEBP
+        if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+            header[8].toInt() == 'W'.code && header[9].toInt() == 'E'.code &&
+            header[10].toInt() == 'B'.code && header[11].toInt() == 'P'.code
+        ) return true
+        return false
+    }
+
+    internal fun isAllowedContentType(contentType: String): Boolean {
+        val ct = contentType.trim().lowercase()
+        if (ct.contains("svg") || ct.contains("xml") || ct.contains("html") || ct.contains("gif") || ct.startsWith("text/")) {
+            return false
+        }
+        return ct.isBlank() ||
+            ct.startsWith("image/jpeg") ||
+            ct.startsWith("image/jpg") ||
+            ct.startsWith("image/png") ||
+            ct.startsWith("image/webp") ||
+            ct.startsWith("image/avif") ||
+            ct.contains("octet-stream")
+    }
+
+    suspend fun loadBitmap(
         context: Context,
         url: String,
         sourceDomain: String = "",
         maxWidthPx: Int = 1080
-    ): ImageBitmap? = withContext(Dispatchers.IO) {
+    ): Bitmap? = withContext(Dispatchers.IO) {
         if (!url.startsWith("https://")) return@withContext null
-        memoryCache.get(url)?.let { return@withContext it }
 
         val cacheDir = File(context.cacheDir, "web_photos").apply { mkdirs() }
         val diskFile = File(cacheDir, "${sha256Hex(url)}.img")
@@ -97,14 +147,29 @@ private object WebPhotoLoader {
                 diskFile.delete()
                 return@withContext null
             }
+            pruneDiskCacheIfNeeded(cacheDir)
         }
 
         val decoded = decodeSampledBitmap(diskFile, maxWidthPx) ?: run {
             diskFile.delete()
             return@withContext null
         }
+        decoded
+    }
+
+    suspend fun load(
+        context: Context,
+        url: String,
+        sourceDomain: String = "",
+        maxWidthPx: Int = 1080
+    ): ImageBitmap? = withContext(Dispatchers.IO) {
+        if (!url.startsWith("https://")) return@withContext null
+        val cacheKey = "$url@$maxWidthPx"
+        memoryCache.get(cacheKey)?.let { return@withContext it }
+
+        val decoded = loadBitmap(context, url, sourceDomain, maxWidthPx) ?: return@withContext null
         val imageBitmap = decoded.asImageBitmap()
-        memoryCache.put(url, imageBitmap)
+        memoryCache.put(cacheKey, imageBitmap)
         imageBitmap
     }
 
@@ -117,7 +182,7 @@ private object WebPhotoLoader {
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", ua)
-            .header("Accept", "image/webp,image/jpeg,image/png,image/*;q=0.8")
+            .header("Accept", "image/webp,image/jpeg,image/png,*/*;q=0.5")
         if (sourceDomain.contains('.') && !sourceDomain.contains(' ')) {
             reqBuilder.header("Referer", "https://$sourceDomain/")
         }
@@ -126,16 +191,15 @@ private object WebPhotoLoader {
                 android.util.Log.w("WebPhotoLoader", "HTTP ${resp.code} for $url")
                 return false
             }
-            val contentType = resp.header("Content-Type").orEmpty().lowercase()
-            val allowedType = contentType.isBlank() ||
-                contentType.startsWith("image/") ||
-                contentType.contains("octet-stream")
-            if (!allowedType) {
+            val contentType = resp.header("Content-Type").orEmpty()
+            if (!isAllowedContentType(contentType)) {
                 android.util.Log.w("WebPhotoLoader", "Rejected Content-Type '$contentType' for $url")
                 return false
             }
             val body = resp.body ?: return false
             val tmp = File(dest.parentFile, "${dest.name}.tmp")
+            val headerBytes = ByteArray(16)
+            var headerFilled = 0
             body.byteStream().use { input ->
                 tmp.outputStream().use { out ->
                     val buf = ByteArray(16 * 1024)
@@ -143,6 +207,11 @@ private object WebPhotoLoader {
                     while (true) {
                         val read = input.read(buf)
                         if (read <= 0) break
+                        if (headerFilled < headerBytes.size) {
+                            val toCopy = minOf(read, headerBytes.size - headerFilled)
+                            System.arraycopy(buf, 0, headerBytes, headerFilled, toCopy)
+                            headerFilled += toCopy
+                        }
                         total += read
                         if (total > 6L * 1024L * 1024L) {
                             tmp.delete()
@@ -152,7 +221,12 @@ private object WebPhotoLoader {
                     }
                 }
             }
-            if (tmp.length() < 512L) {
+            if (tmp.length() < 1024L) {
+                tmp.delete()
+                return false
+            }
+            val needsMagicCheck = contentType.isBlank() || contentType.lowercase().contains("octet-stream")
+            if (needsMagicCheck && !hasSupportedRasterMagicBytes(headerBytes, headerFilled)) {
                 tmp.delete()
                 return false
             }
@@ -163,10 +237,10 @@ private object WebPhotoLoader {
         android.util.Log.w("WebPhotoLoader", "Download failed for $url: ${err.message}")
     }.getOrDefault(false)
 
-    private fun decodeSampledBitmap(file: File, maxWidthPx: Int): android.graphics.Bitmap? = runCatching {
+    private fun decodeSampledBitmap(file: File, maxWidthPx: Int): Bitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        if (!isValidImageDimensions(bounds.outWidth, bounds.outHeight)) return null
 
         var sample = 1
         while (bounds.outWidth / (sample * 2) >= maxWidthPx) {
@@ -178,6 +252,14 @@ private object WebPhotoLoader {
         android.util.Log.w("WebPhotoLoader", "Decode failed for ${file.name}: ${err.message}")
     }.getOrNull()
 
+    private fun pruneDiskCacheIfNeeded(cacheDir: File) = runCatching {
+        val files = cacheDir.listFiles()?.filter { it.isFile && it.name.endsWith(".img") } ?: return@runCatching
+        if (files.size <= MAX_DISK_CACHE_FILES) return@runCatching
+        files.sortedBy { it.lastModified() }
+            .take(files.size - MAX_DISK_CACHE_FILES)
+            .forEach { it.delete() }
+    }
+
     private fun sha256Hex(text: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
         return digest.joinToString("") { "%02x".format(it) }.take(24)
@@ -185,7 +267,9 @@ private object WebPhotoLoader {
 }
 
 /**
- * Displays 1 live photo full-width or a smooth horizontal gallery of 2–3 live event photos.
+ * Displays 1 live photo full-width or a smooth horizontal gallery of live web photos.
+ * Any photo that fails to load, is blocked, or fails dimension checks is completely removed
+ * from the gallery so zero broken placeholders or error text boxes ever appear.
  */
 @Composable
 fun OnlinePhotoGallery(
@@ -195,11 +279,19 @@ fun OnlinePhotoGallery(
     modifier: Modifier = Modifier
 ) {
     if (photos.isEmpty()) return
-    if (photos.size == 1) {
+    var failedUrls by remember(photos) { mutableStateOf(setOf<String>()) }
+    val visible = remember(photos, failedUrls) {
+        photos.filter { it.imageUrl !in failedUrls }.take(3)
+    }
+    if (visible.isEmpty()) return
+
+    if (visible.size == 1) {
+        val photo = visible.first()
         OnlinePhotoCard(
-            photo = photos.first(),
+            photo = photo,
             gyro = gyro,
             onTapPhoto = onTapPhoto,
+            onLoadFailed = { failedUrls = failedUrls + photo.imageUrl },
             modifier = modifier
         )
     } else {
@@ -208,11 +300,12 @@ fun OnlinePhotoGallery(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(end = 4.dp)
         ) {
-            items(photos, key = { it.imageUrl }) { photo ->
+            items(visible, key = { it.imageUrl }) { photo ->
                 OnlinePhotoCard(
                     photo = photo,
                     gyro = gyro,
                     onTapPhoto = onTapPhoto,
+                    onLoadFailed = { failedUrls = failedUrls + photo.imageUrl },
                     modifier = Modifier.width(248.dp)
                 )
             }
@@ -222,15 +315,16 @@ fun OnlinePhotoGallery(
 
 /**
  * Inline obsidian-glass photo card displaying a real-time web image fetched alongside the response.
- * Shows a sleek pelagic loading shimmer while fetching and a clean domain badge on network block
- * so the UI never looks frozen or invisible.
+ * Shows a subtle pelagic shimmer while loading and completely removes itself if the image fails
+ * to load or cannot be used on the web (never renders a broken-image text placeholder).
  */
 @Composable
 fun OnlinePhotoCard(
     photo: WebPhoto,
     gyro: GyroParallax,
     onTapPhoto: (WebPhoto) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onLoadFailed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var loadState by remember(photo.imageUrl) { mutableStateOf<PhotoLoadState>(PhotoLoadState.Loading) }
@@ -261,37 +355,11 @@ fun OnlinePhotoCard(
                     .clip(shape)
                     .background(Color(0xCC0A1830))
                     .border(1.dp, BlueOceanColors.CeruleanGlow.copy(alpha = pulse), shape)
-                    .padding(12.dp),
-                contentAlignment = Alignment.BottomStart
-            ) {
-                Text(
-                    text = "Loading photo · ${photo.sourceDomain}…",
-                    color = BlueOceanColors.StarlightCyan.copy(alpha = 0.85f),
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            )
         }
         is PhotoLoadState.Failed -> {
-            // Compact non-blocking fallback badge instead of silent disappearance
-            Row(
-                modifier = modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0x990A1830))
-                    .border(1.dp, BlueOceanColors.SpecularCyanRim.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Photo blocked or unavailable · ${photo.sourceDomain}",
-                    color = BlueOceanColors.TextMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            LaunchedEffect(photo.imageUrl) { onLoadFailed() }
+            return
         }
         is PhotoLoadState.Loaded -> {
             Box(
@@ -327,21 +395,25 @@ fun OnlinePhotoCard(
                         .padding(horizontal = 12.dp, vertical = 9.dp)
                 ) {
                     Column {
-                        Text(
-                            text = photo.caption,
-                            color = BlueOceanColors.TextPrimary,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "Photo · ${photo.sourceDomain}",
-                            color = BlueOceanColors.StarlightCyan.copy(alpha = 0.88f),
-                            fontSize = 10.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        if (photo.caption.isNotBlank()) {
+                            Text(
+                                text = photo.caption,
+                                color = BlueOceanColors.TextPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (photo.sourceDomain.isNotBlank()) {
+                            Text(
+                                text = photo.sourceDomain,
+                                color = BlueOceanColors.StarlightCyan.copy(alpha = 0.88f),
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -351,6 +423,7 @@ fun OnlinePhotoCard(
 
 /**
  * Floating 3D glass photo lightbox when tapping an inline web photo.
+ * Includes high-res loading state, Open Source action, and auto-dismiss on load failure.
  */
 @Composable
 fun OnlinePhotoLightbox(
@@ -360,10 +433,17 @@ fun OnlinePhotoLightbox(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var bitmap by remember(photo.imageUrl) { mutableStateOf<ImageBitmap?>(null) }
+    var loadState by remember(photo.imageUrl) { mutableStateOf<PhotoLoadState>(PhotoLoadState.Loading) }
 
     LaunchedEffect(photo.imageUrl) {
-        bitmap = WebPhotoLoader.load(context, photo.imageUrl, photo.sourceDomain, maxWidthPx = 1440)
+        loadState = PhotoLoadState.Loading
+        val bmp = WebPhotoLoader.load(context, photo.imageUrl, photo.sourceDomain, maxWidthPx = 1440)
+        loadState = if (bmp != null) PhotoLoadState.Loaded(bmp) else PhotoLoadState.Failed
+    }
+
+    if (loadState is PhotoLoadState.Failed) {
+        LaunchedEffect(photo.imageUrl) { onDismiss() }
+        return
     }
 
     val shape = RoundedCornerShape(18.dp)
@@ -383,39 +463,82 @@ fun OnlinePhotoLightbox(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = photo.sourceDomain,
+                text = photo.sourceDomain.ifBlank { "Image" },
                 color = BlueOceanColors.StarlightCyan,
                 fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
-            Text(
-                text = "Tap to close",
-                color = BlueOceanColors.TextMuted,
-                fontSize = 11.sp,
-                modifier = Modifier.clickable { onDismiss() }
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                val openUrl = photo.sourceUrl.ifBlank { photo.imageUrl }
+                if (openUrl.startsWith("https://")) {
+                    Text(
+                        text = "Open Source",
+                        color = BlueOceanColors.CeruleanGlow,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(openUrl))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        }
+                    )
+                }
+                Text(
+                    text = "Close",
+                    color = BlueOceanColors.TextMuted,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.clickable { onDismiss() }
+                )
+            }
         }
         Spacer(Modifier.height(10.dp))
-        bitmap?.let { img ->
-            Image(
-                bitmap = img,
-                contentDescription = photo.caption,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 10f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF040A14))
-            )
-            Spacer(Modifier.height(10.dp))
+        when (val s = loadState) {
+            is PhotoLoadState.Loading -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 10f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF040A14)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = BlueOceanColors.CeruleanGlow,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
+            is PhotoLoadState.Loaded -> {
+                Image(
+                    bitmap = s.bitmap,
+                    contentDescription = photo.caption,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 10f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF040A14))
+                )
+            }
+            is PhotoLoadState.Failed -> Unit
         }
-        Text(
-            text = photo.caption,
-            color = BlueOceanColors.TextPrimary,
-            fontSize = 13.5.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis
-        )
+        if (photo.caption.isNotBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = photo.caption,
+                color = BlueOceanColors.TextPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }

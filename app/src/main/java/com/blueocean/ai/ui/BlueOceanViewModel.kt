@@ -761,7 +761,14 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         stopInteractiveGeneration()
         voiceEngine.setVoiceCallActive(false)
         BlueOceanVoiceCallService.stop(appContext)
-        _uiState.update { it.copy(showVoiceWorkspacePreview = false, isVoiceCallMinimized = false) }
+        _uiState.update {
+            it.copy(
+                showVoiceWorkspacePreview = false,
+                isVoiceCallMinimized = false,
+                isVoiceCallCameraEnabled = false,
+                liveCallVisionSummary = ""
+            )
+        }
     }
 
     fun minimizeVoiceCall() {
@@ -955,6 +962,32 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         interactiveGenJob = viewModelScope.launch(Dispatchers.IO) {
             val threadId = _uiState.value.activeThreadId ?: db.createThread(spokenQuery, currentMode).also { newId ->
                 _uiState.update { it.copy(activeThreadId = newId) }
+            }
+            // Zero-latency deterministic fast-path for unambiguous phone commands in Voice Call
+            val fastVoiceTool = ToolCallEngine.tryFastPathDeviceCommand(spokenQuery)
+            if (fastVoiceTool != null) {
+                val exec = ToolCallEngine.execute(
+                    context = appContext,
+                    db = db,
+                    call = fastVoiceTool,
+                    searchConfig = SearchConfig(braveApiKey = _uiState.value.braveApiKey)
+                )
+                exec.missingPermission?.let { perm -> requestMissingToolPermission(perm) }
+                val reply = exec.output.ifBlank { "Done." }
+                finishAndPersist(
+                    threadId = threadId,
+                    entryId = entryId,
+                    question = spokenQuery,
+                    answer = reply,
+                    sources = emptyList(),
+                    artifacts = emptyList(),
+                    heroPhoto = null,
+                    status = "Phone action · instant",
+                    tps = 0.0
+                )
+                voiceEngine.speakStreamChunk(reply)
+                voiceEngine.markStreamComplete()
+                return@launch
             }
             val state = _uiState.value
             val historyTurns = state.entries
@@ -2507,6 +2540,32 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         val state = _uiState.value
         val isTaskMode = state.sessionMode == SessionMode.TASK
+
+        // Zero-latency deterministic fast-path for unambiguous Android phone commands
+        val fastTool = ToolCallEngine.tryFastPathDeviceCommand(displayQuestion)
+        if (fastTool != null && !multiHopSwarm) {
+            val exec = ToolCallEngine.execute(
+                context = appContext,
+                db = db,
+                call = fastTool,
+                searchConfig = SearchConfig(braveApiKey = state.braveApiKey)
+            )
+            exec.missingPermission?.let { perm -> requestMissingToolPermission(perm) }
+            finishAndPersist(
+                threadId = threadId,
+                entryId = entryId,
+                question = displayQuestion,
+                answer = exec.output.ifBlank { "Done." },
+                sources = emptyList(),
+                artifacts = emptyList(),
+                heroPhoto = null,
+                status = "Phone action · instant",
+                tps = 0.0
+            )
+            return
+        }
+
+        val canvasIntent = CanvasPreviewEngine.detectCanvasIntent(displayQuestion)
         val historyTurns = state.entries
             .filter { it.id != entryId && !it.isStreaming && it.answer.isNotBlank() }
             .map { ThreadTurn(user = it.question, assistant = it.answer) }
@@ -2544,8 +2603,17 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val chatTemplate = PromptBuilder.chatTemplateForModel(state.activeModelId)
         val allowChatTools = true
         val memoriesBlock = buildCurrentMemoriesBlock(query)
+        val effectiveQuery = if (canvasIntent.isCanvasRequest) {
+            query + "\n\n" + CanvasPreviewEngine.buildCanvasBuilderPrompt(
+                userPrompt = displayQuestion,
+                kind = canvasIntent.kind,
+                researchContext = webCtx.sourcesBlock
+            )
+        } else {
+            query
+        }
         val prompt = PromptBuilder.buildChatPrompt(
-            userQuery = query,
+            userQuery = effectiveQuery,
             thinkingLevel = state.thinkingLevel,
             sessionMode = state.sessionMode,
             sourcesBlock = webCtx.sourcesBlock,
@@ -2689,10 +2757,32 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             if (forcedPass.lastTps > 0.1) lastTps = forcedPass.lastTps
         }
 
+        if (interactiveCancelled) return
+
+        // Promote any requested or emitted SVG/HTML/Canvas visual into a live CanvasPreviewCard
+        val looksLikeVisualMarkup = frontendAnswer.contains("<blueocean_canvas", ignoreCase = true) ||
+            frontendAnswer.contains("<svg", ignoreCase = true) ||
+            frontendAnswer.contains("```svg", ignoreCase = true) ||
+            frontendAnswer.contains("```html", ignoreCase = true)
+        val chatCanvasPayload = if (canvasIntent.isCanvasRequest || looksLikeVisualMarkup) {
+            CanvasPreviewEngine.buildFromScratchCanvas(
+                rawModelOutput = frontendAnswer,
+                userPrompt = displayQuestion,
+                sources = webCtx.sources
+            ).takeIf { it.hasRenderableMarkup }
+        } else {
+            null
+        }
+        val proseWithoutCanvas = if (chatCanvasPayload != null) {
+            CanvasPreviewEngine.stripCanvasTagsForChatText(frontendAnswer)
+        } else {
+            frontendAnswer
+        }
+
         val toolTagText = toolCreatedFiles.joinToString("\n\n") { f ->
             "<blueocean_file name=\"${f.fileName}\">\n${f.content}\n</blueocean_file>"
         }
-        val combinedForArtifacts = if (toolTagText.isNotBlank()) "$frontendAnswer\n\n$toolTagText" else frontendAnswer
+        val combinedForArtifacts = if (toolTagText.isNotBlank()) "$proseWithoutCanvas\n\n$toolTagText" else proseWithoutCanvas
         val extracted = FileArtifactEngine.extractAndMaterialize(
             context = appContext,
             rawText = combinedForArtifacts,
@@ -2707,11 +2797,24 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val finalAnswer = appendSearchFailureNoticeIfNeeded(
-            answer = verifiedProse.ifBlank { "No output generated." },
+            answer = verifiedProse.ifBlank {
+                if (chatCanvasPayload != null) "Built interactive visual preview below." else "No output generated."
+            },
             searchFailed = webCtx.searchFailed,
             hasOfflineCache = webCtx.sources.isNotEmpty(),
             isVoiceCall = false
         )
+
+        // Deterministic explicit-save memory fallback so "remember that..." never drops silently
+        runCatching {
+            AgentTurnPipeline.ensureExplicitMemorySavedIfMissed(
+                db = db,
+                userMessage = displayQuestion,
+                toolMemoryEventsAlreadyRecorded = false,
+                memoryEnabled = state.memoryEnabled,
+                sourceChatId = threadId
+            )
+        }
 
         swarmTaskIds.forEach { id -> db.updateTask(id, AgentTaskStatus.VERIFIED, 1.0f, "Verified") }
         refreshStateFromDb()
@@ -2729,6 +2832,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             sources = webCtx.sources,
             artifacts = extracted.artifacts,
             heroPhoto = webCtx.heroPhoto,
+            canvasPayload = chatCanvasPayload,
             status = statusDone,
             tps = lastTps
         )

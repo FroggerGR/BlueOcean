@@ -675,7 +675,7 @@ class VoiceEngine(private val context: Context) {
                             runCatching { aec?.release() }
                             runCatching { ns?.release() }
                             runCatching { activeRec.release() }
-                            activeAudioRecord = null
+                            synchronized(audioRecordLock) { activeAudioRecord = null }
                             record = null; aec = null; ns = null
                             bargeInReleasedAtMs.set(SystemClock.elapsedRealtime())
 
@@ -709,7 +709,7 @@ class VoiceEngine(private val context: Context) {
                 runCatching { aec?.release() }
                 runCatching { ns?.release() }
                 val rec = record
-                if (activeAudioRecord === rec) activeAudioRecord = null
+                if (activeAudioRecord === rec) synchronized(audioRecordLock) { activeAudioRecord = null }
                 runCatching {
                     if (rec?.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
                     rec?.release()

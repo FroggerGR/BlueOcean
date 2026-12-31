@@ -279,12 +279,14 @@ class KokoroOfflineTtsClient(private val context: Context) {
     /** Waits until the AudioTrack hardware playback head drains queued frames so the last word is never clipped. */
     fun awaitDrain(
         myPlaybackEpoch: Int,
-        maxWaitMs: Long = 900L,
+        maxWaitMs: Long = 1600L,
         externalCancelled: () -> Boolean = { false }
     ) {
-        val track = synchronized(trackLock) { activeTrack } ?: return
-        val sampleRate = activeTrackSampleRate.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
-        val targetFrames = totalFramesSubmitted
+        val (track, sampleRate, targetFrames) = synchronized(trackLock) {
+            val t = activeTrack ?: return
+            val sr = activeTrackSampleRate.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
+            Triple(t, sr, totalFramesSubmitted)
+        }
         if (targetFrames <= 0L) return
         val deadline = System.currentTimeMillis() + maxWaitMs
         while (System.currentTimeMillis() < deadline) {
@@ -324,8 +326,14 @@ class KokoroOfflineTtsClient(private val context: Context) {
 
     private fun floatToPcm16(samples: FloatArray): ShortArray {
         val out = ShortArray(samples.size)
+        val fadeSamples = minOf(96, samples.size / 4) // ~4 ms ramp at 24 kHz to prevent clicks/pops
         for (i in samples.indices) {
-            val clamped = samples[i].coerceIn(-1.0f, 1.0f)
+            var gain = 1.0f
+            if (fadeSamples > 0) {
+                if (i < fadeSamples) gain = i.toFloat() / fadeSamples.toFloat()
+                else if (i >= samples.size - fadeSamples) gain = (samples.size - 1 - i).toFloat() / fadeSamples.toFloat()
+            }
+            val clamped = (samples[i] * gain).coerceIn(-1.0f, 1.0f)
             out[i] = (clamped * 32767.0f).toInt().toShort()
         }
         return out

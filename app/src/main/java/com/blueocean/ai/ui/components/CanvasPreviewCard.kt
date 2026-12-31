@@ -27,7 +27,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -206,21 +209,37 @@ fun CanvasPreviewCard(
         }
 
         if (showCode || !payload.hasRenderableMarkup) {
+            val clipboard = LocalClipboardManager.current
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(previewHeight)
                     .background(Color(0xFF030812))
-                    .verticalScroll(rememberScrollState())
-                    .padding(12.dp)
             ) {
-                Text(
-                    text = payload.html.take(8000),
-                    color = Color(0xFFBAE6FD),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.5.sp,
-                    lineHeight = 14.sp
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .horizontalScroll(rememberScrollState())
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        text = payload.html,
+                        color = Color(0xFFBAE6FD),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        lineHeight = 14.sp
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                ) {
+                    CanvasActionChip("Copy Code") {
+                        clipboard.setText(AnnotatedString(payload.html))
+                    }
+                }
             }
         } else {
             SandboxedCanvasWebView(
@@ -261,7 +280,16 @@ fun CanvasPreviewCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val clipboard = LocalClipboardManager.current
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        CanvasActionChip(if (showCode) "Preview" else "Code") { showCode = !showCode }
+                        CanvasActionChip("Copy") { clipboard.setText(AnnotatedString(payload.html)) }
+                        if (onRetryCanvas != null && activeError != null) {
+                            CanvasActionChip("Retry") {
+                                runtimeError = null
+                                onRetryCanvas()
+                            }
+                        }
                         CanvasActionChip("Reload") {
                             runtimeError = null
                             reloadNonce++
@@ -270,12 +298,48 @@ fun CanvasPreviewCard(
                         CanvasActionChip("Close") { showFullscreen = false }
                     }
                 }
-                SandboxedCanvasWebView(
-                    html = payload.html,
-                    reloadNonce = reloadNonce,
-                    onJsError = { msg -> runtimeError = msg },
-                    modifier = Modifier.fillMaxSize()
-                )
+                if (activeError != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xCC450A0A))
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = activeError,
+                            color = Color(0xFFFECACA),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.5.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (showCode) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF030812))
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            text = payload.html,
+                            color = Color(0xFFBAE6FD),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                } else {
+                    SandboxedCanvasWebView(
+                        html = payload.html,
+                        reloadNonce = reloadNonce,
+                        onJsError = { msg -> runtimeError = msg },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }

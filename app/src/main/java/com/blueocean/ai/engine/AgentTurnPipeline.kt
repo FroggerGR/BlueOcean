@@ -20,6 +20,8 @@ object AgentTurnPipeline {
         var cleaned = rawRound
             .replace("<|im_end|>", "")
             .replace("<|eot_id|>", "")
+            .replace("<end_of_turn>", "")
+            .replace("<turn|>", "")
             .trimEnd()
         val openCount = Regex("<think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
         val closeCount = Regex("</think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()

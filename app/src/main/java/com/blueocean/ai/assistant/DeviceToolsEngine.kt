@@ -61,6 +61,12 @@ data class ResolvedContact(
  * - device_action: AlarmClock alarms/timers & PackageManager launcher app opening
  */
 object DeviceToolsEngine {
+    private val sharedTextRecognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+    private val sharedImageLabeler by lazy {
+        ImageLabeling.getClient(ImageLabelerOptions.Builder().setConfidenceThreshold(0.55f).build())
+    }
 
     fun getDeviceInfo(context: Context): DeviceToolResult {
         val now = ZonedDateTime.now()
@@ -594,10 +600,21 @@ object DeviceToolsEngine {
                 val pm = context.packageManager
                 val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                 val apps = runCatching { pm.queryIntentActivities(launcherIntent, 0) }.getOrDefault(emptyList())
-                val matched = apps.firstOrNull { ri ->
-                    val appName = ri.loadLabel(pm).toString().lowercase(Locale.US)
-                    appName == appQuery || appName.contains(appQuery) || ri.activityInfo.packageName.lowercase(Locale.US).contains(appQuery)
-                }
+                val matched = apps
+                    .mapNotNull { ri ->
+                        val appName = ri.loadLabel(pm).toString().lowercase(Locale.US)
+                        val pkgName = ri.activityInfo.packageName.lowercase(Locale.US)
+                        val score = when {
+                            appName == appQuery -> 100
+                            appName.startsWith(appQuery) -> 80
+                            appName.contains(appQuery) -> 50
+                            pkgName.contains(appQuery) -> 30
+                            else -> 0
+                        }
+                        if (score > 0) ri to score else null
+                    }
+                    .maxByOrNull { it.second }
+                    ?.first
                 if (matched == null) {
                     DeviceToolResult("Could not find installed app matching \"$target\".")
                 } else {
@@ -633,8 +650,22 @@ object DeviceToolsEngine {
             android.Manifest.permission.WRITE_CALENDAR
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         if (!hasWrite) {
+            val insertIntent = Intent(Intent.ACTION_INSERT).apply {
+                data = android.provider.CalendarContract.Events.CONTENT_URI
+                putExtra(android.provider.CalendarContract.Events.TITLE, cleanTitle)
+                putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, startEpochMs)
+                putExtra(android.provider.CalendarContract.EXTRA_EVENT_END_TIME, safeEnd)
+                if (location.isNotBlank()) putExtra(android.provider.CalendarContract.Events.EVENT_LOCATION, location.trim())
+                if (description.isNotBlank()) putExtra(android.provider.CalendarContract.Events.DESCRIPTION, description.trim())
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val opened = runCatching { context.startActivity(insertIntent); true }.getOrDefault(false)
             return DeviceToolResult(
-                summary = "Calendar write permission is needed to add '$cleanTitle'.",
+                summary = if (opened) {
+                    "Opened Calendar to add '$cleanTitle'. Grant Calendar permission for direct background saves."
+                } else {
+                    "Calendar write permission is needed to add '$cleanTitle'."
+                },
                 missingPermission = android.Manifest.permission.WRITE_CALENDAR
             )
         }
@@ -849,6 +880,8 @@ object DeviceToolsEngine {
             if (contact != null && !contact.phoneNumber.isNullOrBlank()) {
                 number = contact.phoneNumber
                 label = "${contact.displayName} ($number)"
+            } else {
+                return DeviceToolResult("Couldn't find a phone number for '$number' in your contacts.")
             }
         }
         val intent = Intent(
@@ -881,6 +914,8 @@ object DeviceToolsEngine {
             if (contact != null && !contact.email.isNullOrBlank()) {
                 emailAddr = contact.email
                 label = "${contact.displayName} ($emailAddr)"
+            } else {
+                return DeviceToolResult("Couldn't find an email address for '$emailAddr' in your contacts.")
             }
         }
         val intent = Intent(
@@ -952,7 +987,9 @@ object DeviceToolsEngine {
     fun controlMedia(context: Context, command: String): DeviceToolResult {
         val cmd = command.trim().lowercase(Locale.US)
         val keyCode = when (cmd) {
-            "play", "pause", "play_pause", "toggle" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            "play", "resume" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "play_pause", "toggle" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
             "next", "skip", "forward" -> KeyEvent.KEYCODE_MEDIA_NEXT
             "previous", "prev", "back", "rewind" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
             "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
@@ -988,7 +1025,7 @@ object DeviceToolsEngine {
             when {
                 percent != null -> {
                     val clamped = percent.coerceIn(0, 100)
-                    val targetIdx = ((clamped / 100.0) * maxVol).toInt().coerceIn(0, maxVol)
+                    val targetIdx = kotlin.math.round((clamped / 100.0) * maxVol).toInt().coerceIn(0, maxVol)
                     am.setStreamVolume(streamType, targetIdx, AudioManager.FLAG_SHOW_UI)
                     DeviceToolResult("Set $stream volume to $clamped%.")
                 }
@@ -1024,7 +1061,8 @@ object DeviceToolsEngine {
             "display", "brightness", "screen" -> Settings.ACTION_DISPLAY_SETTINGS
             "sound", "volume", "audio" -> Settings.ACTION_SOUND_SETTINGS
             "battery", "power" -> Settings.ACTION_BATTERY_SAVER_SETTINGS
-            "notifications", "notification" -> Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
+            "notification_access", "notification_listener" -> Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
+            "notifications", "notification" -> Settings.ACTION_SETTINGS
             "location", "gps" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
             "airplane", "flight" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
             "apps", "applications" -> Settings.ACTION_APPLICATION_SETTINGS

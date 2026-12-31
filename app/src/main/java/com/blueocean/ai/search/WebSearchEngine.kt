@@ -76,7 +76,7 @@ class WebSearchEngine(
     companion object {
         private const val BROWSER_UA =
             "Mozilla/5.0 (Linux; Android 15; SM-S928U) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-        private const val WIKI_UA = "BlueOcean-Android/1.6.0 (local research client)"
+        private const val WIKI_UA = "BlueOcean-Android/2.3.0 (local research client)"
 
         private val conversationalPrefixes = listOf(
             Regex("^(ok|okay|alright|sure|got it|thanks|thank you|hey|hi|hello|yo|please|can you|could you|would you|will you|blueocean)[.,!?:;\\s]+", RegexOption.IGNORE_CASE),

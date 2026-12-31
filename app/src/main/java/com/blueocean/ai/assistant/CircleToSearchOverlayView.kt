@@ -64,6 +64,7 @@ class CircleToSearchOverlayView(
     private val strokePath = Path()
     private val boundsRect = RectF()
     private var hasStroke = false
+    private val cancelPillRect = RectF()
     private var startX = 0f
     private var startY = 0f
 
@@ -172,6 +173,7 @@ class CircleToSearchOverlayView(
         val left = (width - pillW) * 0.5f
         val top = dp(48f)
         val pillRect = RectF(left, top, left + pillW, top + pillH)
+        cancelPillRect.set(pillRect)
         canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, hintBgPaint)
         canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, hintBorderPaint)
         val textY = top + pillH * 0.5f - (hintTextPaint.descent() + hintTextPaint.ascent()) * 0.5f
@@ -188,7 +190,7 @@ class CircleToSearchOverlayView(
         val y = event.y
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (y < dp(105f)) {
+                if (cancelPillRect.contains(x, y)) {
                     resetSelection()
                     onCancel()
                     return true
@@ -224,8 +226,13 @@ class CircleToSearchOverlayView(
                 }
                 val selected = RectF(boundsRect)
                 val cropped = cropSelectedRegion(selected)
+                val loc = IntArray(2)
+                getLocationOnScreen(loc)
+                val screenRegion = RectF(selected).apply {
+                    offset(loc[0].toFloat(), loc[1].toFloat())
+                }
                 resetSelection()
-                onRegionSelected(selected, cropped)
+                onRegionSelected(screenRegion, cropped)
                 return true
             }
         }

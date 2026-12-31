@@ -70,7 +70,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -94,6 +96,7 @@ import com.blueocean.ai.ui.components.CitationPrismPeek
 import com.blueocean.ai.ui.components.MiniVoiceCallBar
 import com.blueocean.ai.ui.components.CanvasPreviewCard
 import com.blueocean.ai.ui.components.OnlinePhotoGallery
+import com.blueocean.ai.ui.components.RichMarkdownAnswer
 import com.blueocean.ai.ui.components.SwarmWorkerStrip
 import com.blueocean.ai.ui.components.OnlinePhotoLightbox
 import com.blueocean.ai.ui.components.SourceCardStrip
@@ -292,9 +295,15 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
         }
     }
 
-    LaunchedEffect(state.entries.size) {
+    val lastAnswerLen = state.entries.lastOrNull()?.answer?.length ?: 0
+    val isLastStreaming = state.entries.lastOrNull()?.isStreaming == true
+    LaunchedEffect(state.entries.size, lastAnswerLen) {
         if (state.entries.isNotEmpty()) {
-            listState.animateScrollToItem(state.entries.lastIndex)
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val nearBottom = lastVisible >= (state.entries.lastIndex - 1).coerceAtLeast(0)
+            if (nearBottom || !isLastStreaming) {
+                listState.scrollToItem(state.entries.lastIndex, scrollOffset = 99_999)
+            }
         }
     }
 
@@ -547,10 +556,12 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                             val (cleanedAnswerText, inlineWidgets) = remember(entry.answer) {
                                 InlineWidgetEngine.extractAndStrip(entry.answer)
                             }
-                            CitedAnswerText(
-                                answer = cleanedAnswerText.ifBlank { if (entry.isStreaming) "…" else "" },
+                            RichMarkdownAnswer(
+                                text = cleanedAnswerText.ifBlank { if (entry.isStreaming) "…" else "" },
                                 sources = entry.sources,
-                                onCitationTap = { viewModel.peekSource(it) }
+                                gyro = gyro,
+                                onSelectSource = { viewModel.peekSource(it) },
+                                onTapPhoto = { viewModel.peekPhoto(it) }
                             )
                             if (inlineWidgets.isNotEmpty()) {
                                 Spacer(Modifier.height(10.dp))
@@ -564,8 +575,36 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                 Spacer(Modifier.height(12.dp))
                                 CanvasPreviewCard(
                                     payload = canvas,
-                                    onExportHtml = { viewModel.exportCanvasHtml(it) }
+                                    onExportHtml = { viewModel.exportCanvasHtml(it) },
+                                    onRetryCanvas = { viewModel.submitQuery(entry.question) }
                                 )
+                            }
+                            if (!entry.isStreaming && cleanedAnswerText.isNotBlank()) {
+                                val clipboard = LocalClipboardManager.current
+                                Spacer(Modifier.height(10.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    MessageActionChip("Copy") {
+                                        clipboard.setText(AnnotatedString(cleanedAnswerText))
+                                    }
+                                    MessageActionChip("Regenerate") {
+                                        viewModel.submitQuery(entry.question)
+                                    }
+                                    MessageActionChip("Share") {
+                                        runCatching {
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_TEXT, cleanedAnswerText)
+                                            }
+                                            context.startActivity(
+                                                Intent.createChooser(shareIntent, "Share response")
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                             if (entry.artifacts.isNotEmpty()) {
                                 Spacer(Modifier.height(12.dp))
@@ -1197,5 +1236,22 @@ private fun CitedAnswerText(
     Text(
         text = annotated,
         style = MaterialTheme.typography.bodyLarge
+    )
+}
+
+
+@Composable
+private fun MessageActionChip(label: String, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = BlueOceanColors.TextSecondary,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0x550C1D36))
+            .border(1.dp, Color(0x3338BDF8), RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 4.dp)
     )
 }

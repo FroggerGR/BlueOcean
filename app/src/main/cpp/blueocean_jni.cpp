@@ -147,7 +147,7 @@ void pin_to_performance_cores(int desiredThreads) {
         CPU_SET(cores[i].cpu, &mask);
     }
     sched_setaffinity(0, sizeof(mask), &mask);
-    setpriority(PRIO_PROCESS, 0, -8);
+    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -8);
 }
 
 

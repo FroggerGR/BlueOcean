@@ -23,6 +23,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -74,6 +76,9 @@ fun InlineWidgetCard(
                                     Text(m.delta, color = accentCol, fontSize = 11.sp)
                                 }
                             }
+                        }
+                        if (pair.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -164,14 +169,34 @@ fun InlineWidgetCard(
                 }
             }
             is InlineWidgetSpec.MiniCalc -> {
-                Text(widget.expression, color = Color(0xFF94A3B8), fontSize = 12.sp)
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = widget.result,
-                    color = Color.White,
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold
-                )
+                val clipboard = LocalClipboardManager.current
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(widget.expression, color = Color(0xFF94A3B8), fontSize = 12.sp)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = widget.result,
+                            color = Color.White,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Text(
+                        text = "Copy",
+                        color = accentCol,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0x280EA5E9))
+                            .clickable { clipboard.setText(AnnotatedString(widget.result)) }
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    )
+                }
                 if (widget.formulaNote.isNotBlank()) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(widget.formulaNote, color = accentCol, fontSize = 11.sp)

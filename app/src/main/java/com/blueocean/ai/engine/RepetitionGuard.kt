@@ -66,7 +66,7 @@ object RepetitionGuard {
 
             val count = (seenCounts[norm] ?: 0) + 1
             seenCounts[norm] = count
-            if (count >= 2) {
+            if (count >= 3) {
                 val truncated = rawLines.take(idx).joinToString("\n").trimEnd()
                 return RepetitionCheckResult(true, truncated, "duplicate_paragraph")
             }

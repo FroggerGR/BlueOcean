@@ -52,6 +52,8 @@ import com.blueocean.ai.engine.SessionMode
 import com.blueocean.ai.engine.ThinkingLevel
 import com.blueocean.ai.engine.ToolCallEngine
 import com.blueocean.ai.search.SearchConfig
+import com.blueocean.ai.search.WebPhoto
+import com.blueocean.ai.ui.components.WebPhotoLoader
 import com.blueocean.ai.search.SearchDecision
 import com.blueocean.ai.search.WebSearchEngine
 import com.blueocean.ai.search.WebSource
@@ -164,6 +166,8 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     private var visualMatchBtn: Button? = null
     private var sourcesStripRow: LinearLayout? = null
     private var sourcesScroll: HorizontalScrollView? = null
+    private var visualGalleryScroll: HorizontalScrollView? = null
+    private var visualGalleryRow: LinearLayout? = null
     private var copyBtn: Button? = null
     private var inputField: EditText? = null
     private var actionConfirmRow: LinearLayout? = null
@@ -339,6 +343,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         lastFinalAnswer = ""
         actionConfirmRow?.visibility = View.GONE
         sourcesScroll?.visibility = View.GONE
+        visualGalleryScroll?.visibility = View.GONE
         copyBtn?.visibility = View.GONE
         circlePreviewCard?.visibility = View.GONE
         responseScrollBox?.visibility = View.GONE
@@ -647,6 +652,24 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         responseScrollBox = scrollBox
         contentCol.addView(scrollBox)
 
+        // Inline visual match photo gallery strip (failed/blocked images omitted completely)
+        val visualHScroll = HorizontalScrollView(context).apply {
+            visibility = View.GONE
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val visRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        visualGalleryRow = visRow
+        visualHScroll.addView(visRow)
+        visualGalleryScroll = visualHScroll
+        contentCol.addView(visualHScroll)
+
         // Inline clickable Web Sources strip
         val sourcesHScroll = HorizontalScrollView(context).apply {
             visibility = View.GONE
@@ -826,6 +849,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             circleExtractedTv?.text = extracted
             screenBadgeView?.text = "“${extracted.take(24)}”"
             sourcesScroll?.visibility = View.GONE
+        visualGalleryScroll?.visibility = View.GONE
             responseScrollBox?.visibility = View.VISIBLE
             responseView?.text = "Searching live web for “${extracted.take(40)}”…"
             genJob?.cancel()
@@ -844,6 +868,9 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                     responseView?.text = "Unable to reach live web search right now. Tap Explain for offline analysis."
                     return@launch
                 }
+                if (outcome.photos.isNotEmpty()) {
+                    renderInlinePhotos(outcome.photos)
+                }
                 if (outcome.sources.isNotEmpty()) {
                     renderInlineSources(outcome.sources)
                     responseView?.text = outcome.sources.take(3).joinToString("\n\n") { s ->
@@ -853,12 +880,26 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                     responseView?.text = "No web matches found for “${extracted.take(40)}”. Tap Explain or Visual Match."
                 }
             }
-        } else {
-            circleExtractedTv?.text = if (cropped != null) {
-                "Visual region selected — tap Visual Match or Explain."
-            } else {
-                "No text detected in selection. Tap Visual Match or type a query below."
+        } else if (cropped != null) {
+            circleExtractedTv?.text = "Scanning selected region with on-device vision…"
+            responseScrollBox?.visibility = View.GONE
+            genJob?.cancel()
+            genJob = scope.launch {
+                val (ocrText, labels) = DeviceToolsEngine.extractVisualSearchSignals(cropped)
+                val cleanOcr = ocrText.replace("\n", " ").trim()
+                if (cleanOcr.isNotBlank()) {
+                    lastCircledText = cleanOcr
+                    circleExtractedTv?.text = cleanOcr.take(120)
+                    screenBadgeView?.text = "“${cleanOcr.take(24)}”"
+                } else if (labels.isNotEmpty()) {
+                    lastCircledText = labels.take(4).joinToString(", ")
+                    circleExtractedTv?.text = "Detected: ${labels.take(4).joinToString(", ")}"
+                } else {
+                    circleExtractedTv?.text = "Visual region selected — tap Visual Match or Explain."
+                }
             }
+        } else {
+            circleExtractedTv?.text = "No text detected in selection. Tap Visual Match or type a query below."
             responseScrollBox?.visibility = View.GONE
         }
     }
@@ -869,6 +910,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             return
         }
         sourcesScroll?.visibility = View.GONE
+        visualGalleryScroll?.visibility = View.GONE
         responseScrollBox?.visibility = View.VISIBLE
         responseView?.text = "Analyzing visual region on-device (OCR + Object Vision)…"
         genJob?.cancel()
@@ -923,6 +965,9 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                 return@launch
             }
 
+            if (outcome.photos.isNotEmpty()) {
+                renderInlinePhotos(outcome.photos)
+            }
             if (outcome.sources.isNotEmpty()) {
                 renderInlineSources(outcome.sources)
                 val matchedSummary = buildString {
@@ -932,9 +977,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                     outcome.sources.take(4).forEachIndexed { idx, src ->
                         append("${idx + 1}. ${src.title}\n${src.domain} · ${src.snippet.take(150)}\n\n")
                     }
-                    if (outcome.photos.isNotEmpty()) {
-                        append("Matched ${outcome.photos.size} similar visual image(s) online.")
-                    }
+                    // Matched visual images are rendered directly in visualGalleryScroll above (broken URLs omitted).
                 }.trim()
                 lastFinalAnswer = matchedSummary
                 responseView?.text = matchedSummary
@@ -974,11 +1017,54 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
     }
 
+    private fun renderInlinePhotos(photos: List<WebPhoto>) {
+        val row = visualGalleryRow ?: return
+        val scroll = visualGalleryScroll ?: return
+        row.removeAllViews()
+        scroll.visibility = View.GONE
+        if (photos.isEmpty()) return
+
+        photos.take(6).forEach { photo ->
+            scope.launch {
+                val bmp = WebPhotoLoader.loadBitmap(context, photo.imageUrl, photo.sourceDomain, maxWidthPx = 640)
+                // If an image fails to load or is blocked on the web, omit it completely — never show a text fallback.
+                if (bmp == null) return@launch
+                val card = ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageBitmap(bmp)
+                    clipToOutline = true
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: android.graphics.Outline) {
+                            outline.setRoundRect(0, 0, view.width, view.height, dp(12).toFloat())
+                        }
+                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(140), dp(96)).apply {
+                        marginEnd = dp(8)
+                    }
+                    setOnClickListener {
+                        val targetUrl = photo.sourceUrl.ifBlank { photo.imageUrl }
+                        if (targetUrl.startsWith("https://")) {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        }
+                    }
+                }
+                row.addView(card)
+                scroll.visibility = View.VISIBLE
+            }
+        }
+    }
+
     private fun renderInlineSources(sources: List<WebSource>) {
         val row = sourcesStripRow ?: return
         row.removeAllViews()
         if (sources.isEmpty()) {
             sourcesScroll?.visibility = View.GONE
+        visualGalleryScroll?.visibility = View.GONE
             return
         }
         sourcesScroll?.visibility = View.VISIBLE
@@ -1073,6 +1159,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         genJob?.cancel()
         actionConfirmRow?.visibility = View.GONE
         sourcesScroll?.visibility = View.GONE
+        visualGalleryScroll?.visibility = View.GONE
         copyBtn?.visibility = View.GONE
         lastFinalAnswer = ""
         responseScrollBox?.visibility = View.VISIBLE

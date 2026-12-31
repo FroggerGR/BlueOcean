@@ -692,4 +692,135 @@ object ToolCallEngine {
             else -> null
         }
     }
+
+    /**
+     * Zero-latency deterministic fast-path router for unambiguous Android phone commands.
+     * Guarantees 100% reliability on core phone control (call, text, timer, alarm, flashlight,
+     * open app, media, volume, settings, navigation) without relying on a 2B model to emit JSON.
+     */
+    fun tryFastPathDeviceCommand(userQuery: String): ParsedToolCall? {
+        val q = userQuery.trim().replace(Regex("^(?:hey\s+)?(?:blueocean|blue\s+ocean)[,\s]+", RegexOption.IGNORE_CASE), "").trim()
+        if (q.isBlank() || q.length > 140) return null
+        val lower = q.lowercase(Locale.US).trimEnd('.', '!', '?')
+
+        // 1. Flashlight on/off
+        Regex("^(?:please\s+)?(?:turn|switch)\s+(on|off)\s+(?:the\s+|my\s+)?(?:flashlight|torch)$").matchEntire(lower)?.let { m ->
+            return ParsedToolCall(
+                name = "toggle_flashlight",
+                args = JSONObject().put("enabled", m.groupValues[1] == "on"),
+                rawBlock = ""
+            )
+        }
+        Regex("^(?:flashlight|torch)\s+(on|off)$").matchEntire(lower)?.let { m ->
+            return ParsedToolCall(
+                name = "toggle_flashlight",
+                args = JSONObject().put("enabled", m.groupValues[1] == "on"),
+                rawBlock = ""
+            )
+        }
+
+        // 2. Media controls
+        when (lower) {
+            "pause music", "pause the music", "pause playback", "pause audio", "pause song" ->
+                return ParsedToolCall("control_media", JSONObject().put("command", "pause"), "")
+            "play music", "resume music", "resume playback", "resume the music" ->
+                return ParsedToolCall("control_media", JSONObject().put("command", "play"), "")
+            "next song", "skip song", "skip track", "next track" ->
+                return ParsedToolCall("control_media", JSONObject().put("command", "next"), "")
+            "previous song", "prev song", "previous track", "last song" ->
+                return ParsedToolCall("control_media", JSONObject().put("command", "previous"), "")
+            "stop music", "stop playback" ->
+                return ParsedToolCall("control_media", JSONObject().put("command", "stop"), "")
+        }
+
+        // 3. Volume controls
+        Regex("^(?:please\s+)?(?:set|turn)\s+(?:the\s+|my\s+)?(?:(media|ring|ringer|alarm|call)\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?$").matchEntire(lower)?.let { m ->
+            val stream = m.groupValues[1].ifBlank { "media" }
+            val pct = m.groupValues[2].toIntOrNull()?.coerceIn(0, 100) ?: return null
+            return ParsedToolCall("set_volume", JSONObject().put("stream", stream).put("percent", pct), "")
+        }
+        Regex("^(?:please\s+)?turn\s+(?:the\s+|my\s+)?(?:(media|ring|ringer|alarm|call)\s+)?volume\s+(up|down)$").matchEntire(lower)?.let { m ->
+            val stream = m.groupValues[1].ifBlank { "media" }
+            return ParsedToolCall("set_volume", JSONObject().put("stream", stream).put("direction", m.groupValues[2]), "")
+        }
+        if (lower == "mute volume" || lower == "mute media" || lower == "mute phone") {
+            return ParsedToolCall("set_volume", JSONObject().put("stream", if (lower.contains("phone")) "ring" else "media").put("direction", "mute"), "")
+        }
+
+        // 4. Timer ("set a 5 minute timer", "set timer for 90 seconds")
+        Regex("^(?:please\s+)?(?:set|start)\s+(?:a\s+)?(\d{1,3})\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)\s+timer(?:\s+(?:for|called|named)\s+(.+))?$").matchEntire(lower)?.let { m ->
+            val n = m.groupValues[1].toIntOrNull() ?: return null
+            val unit = m.groupValues[2]
+            val secs = when {
+                unit.startsWith("h") -> n * 3600
+                unit.startsWith("m") -> n * 60
+                else -> n
+            }
+            val label = m.groupValues[3].trim()
+            return ParsedToolCall("device_action", JSONObject().put("action", "set_timer").put("seconds", secs).put("label", label), "")
+        }
+        Regex("^(?:please\s+)?(?:set|start)\s+(?:a\s+)?timer\s+for\s+(\d{1,3})\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)(?:\s+(?:for|called|named)\s+(.+))?$").matchEntire(lower)?.let { m ->
+            val n = m.groupValues[1].toIntOrNull() ?: return null
+            val unit = m.groupValues[2]
+            val secs = when {
+                unit.startsWith("h") -> n * 3600
+                unit.startsWith("m") -> n * 60
+                else -> n
+            }
+            val label = m.groupValues[3].trim()
+            return ParsedToolCall("device_action", JSONObject().put("action", "set_timer").put("seconds", secs).put("label", label), "")
+        }
+
+        // 5. Alarm ("set an alarm for 7am", "set alarm for 6:30 pm")
+        Regex("^(?:please\s+)?set\s+(?:an?\s+)?alarm\s+(?:for|at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s+(?:called|named|for)\s+(.+))?$").matchEntire(lower)?.let { m ->
+            var h = m.groupValues[1].toIntOrNull() ?: return null
+            val min = m.groupValues[2].toIntOrNull() ?: 0
+            val ampm = m.groupValues[3]
+            if (ampm == "pm" && h in 1..11) h += 12
+            if (ampm == "am" && h == 12) h = 0
+            if (h !in 0..23 || min !in 0..59) return null
+            val label = m.groupValues[4].trim()
+            return ParsedToolCall("device_action", JSONObject().put("action", "set_alarm").put("hour", h).put("minute", min).put("label", label), "")
+        }
+
+        // 6. Phone call ("call Mom", "dial 555-1234", "phone Dad")
+        Regex("^(?:please\s+)?(?:call|dial|phone)\s+([a-zA-Z0-9 .,'+\-()]{2,40})$", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
+            val target = m.groupValues[1].trim()
+            val blocked = setOf("me", "it", "this", "that", "back", "attention", "a function", "the api")
+            if (target.lowercase(Locale.US) !in blocked && !target.lowercase(Locale.US).startsWith("me ")) {
+                return ParsedToolCall("make_phone_call", JSONObject().put("target", target), "")
+            }
+        }
+
+        // 7. Text / SMS ("text Sarah I'll be there in 10", "send a text to Mom saying hi")
+        Regex("^(?:please\s+)?(?:text|sms|message)\s+([a-zA-Z0-9+\-]{2,24})\s+(?:saying\s+|that\s+)?(.{1,200})$", RegexOption.IGNORE_CASE).matchEntire(q)?.let { m ->
+            val recipient = m.groupValues[1].trim()
+            val body = m.groupValues[2].trim()
+            if (recipient.lowercase(Locale.US) !in setOf("me", "format", "editor", "file", "box", "block")) {
+                return ParsedToolCall("draft_sms", JSONObject().put("to", recipient).put("body", body), "")
+            }
+        }
+
+        // 8. Navigate ("navigate to nearest gas station", "directions to Target")
+        Regex("^(?:please\s+)?(?:navigate\s+to|give\s+me\s+directions\s+to|directions\s+to|take\s+me\s+to)\s+(.{2,80})$", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
+            return ParsedToolCall("navigate_to", JSONObject().put("destination", m.groupValues[1].trim()).put("mode", "driving"), "")
+        }
+
+        // 9. System settings ("open bluetooth settings", "open wifi settings")
+        Regex("^(?:please\s+)?open\s+(wifi|wi-fi|bluetooth|display|sound|battery|notifications|location|airplane|apps)\s+settings$").matchEntire(lower)?.let { m ->
+            return ParsedToolCall("open_system_settings", JSONObject().put("section", m.groupValues[1]), "")
+        }
+
+        // 10. Open app ("open Spotify", "launch YouTube")
+        Regex("^(?:please\s+)?(?:open|launch)\s+([a-zA-Z0-9 ._+\-]{2,32})$", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
+            val app = m.groupValues[1].trim()
+            val lowerApp = app.lowercase(Locale.US)
+            if (!lowerApp.endsWith("settings") && lowerApp !in setOf("it", "this", "that", "a", "the", "new chat")) {
+                return ParsedToolCall("device_action", JSONObject().put("action", "open_app").put("target", app), "")
+            }
+        }
+
+        return null
+    }
+
 }

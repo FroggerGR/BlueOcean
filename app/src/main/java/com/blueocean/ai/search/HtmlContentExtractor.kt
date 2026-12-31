@@ -27,8 +27,9 @@ object HtmlContentExtractor {
     private val DEC_ENTITY_REGEX = Regex("&#(\\d+);")
 
     private val BAD_IMAGE_HINTS = listOf(
-        ".svg", ".ico", "favicon", "sprite", "1x1", "pixel", "spacer", "blank.gif",
-        "doubleclick", "logo", "avatar", "badge", "default-share", "placeholder", "icon-"
+        ".svg", ".ico", ".gif", "favicon", "sprite", "1x1", "pixel", "spacer", "blank.gif",
+        "doubleclick", "logo", "avatar", "badge", "default-share", "placeholder", "icon-",
+        "gravatar", "beacon", "tracking", "/ads/", "ads.", "banner", "button", "emoji", "thumb_sm"
     )
 
     fun extractDomain(url: String): String {
@@ -69,6 +70,9 @@ object HtmlContentExtractor {
     /** Extracts a high-resolution OpenGraph / Twitter Card hero image URL if present. */
     fun extractMetaImage(rawHtml: String, pageUrl: String): String? {
         val headChunk = rawHtml.take(64_000).replace(Regex("<!--[\\s\\S]*?-->"), "")
+        var ogImage: String? = null
+        var ogWidth: Int? = null
+        var ogHeight: Int? = null
         var fallbackTwitter: String? = null
 
         for (m in META_TAG_REGEX.findAll(headChunk)) {
@@ -81,13 +85,26 @@ object HtmlContentExtractor {
             val content = attrs["content"].orEmpty().trim()
             if (content.isBlank()) continue
 
-            val resolved = resolveImageUrl(content, pageUrl) ?: continue
-            if (key == "og:image" || key == "og:image:secure_url") {
-                return resolved
+            when (key) {
+                "og:image", "og:image:secure_url" -> {
+                    if (ogImage == null) {
+                        ogImage = resolveImageUrl(content, pageUrl)
+                    }
+                }
+                "og:image:width" -> if (ogWidth == null) ogWidth = content.toIntOrNull()
+                "og:image:height" -> if (ogHeight == null) ogHeight = content.toIntOrNull()
+                "twitter:image", "twitter:image:src", "image" -> {
+                    if (fallbackTwitter == null) {
+                        fallbackTwitter = resolveImageUrl(content, pageUrl)
+                    }
+                }
             }
-            if ((key == "twitter:image" || key == "twitter:image:src" || key == "image") && fallbackTwitter == null) {
-                fallbackTwitter = resolved
-            }
+        }
+
+        if (ogImage != null) {
+            val wOk = ogWidth == null || ogWidth >= 200
+            val hOk = ogHeight == null || ogHeight >= 120
+            if (wOk && hOk) return ogImage
         }
         return fallbackTwitter
     }

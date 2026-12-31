@@ -912,7 +912,8 @@ $html
             .replace(canvasTagRegex, "")
             .replace(openCanvasTagRegex, "")
             .replace(fileHtmlTagRegex, "")
-            .replace(Regex("```(?:html|htm)\\s*\\n[\\s\\S]*?```", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<blueocean_canvas\\b[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("```(?:html|htm|svg)\\s*\\n[\\s\\S]*?```", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\n{3,}"), "\n\n")
             .trim()
     }
