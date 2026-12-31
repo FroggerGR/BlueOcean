@@ -19,11 +19,11 @@ class V206RegressionTestSuite {
     @Test
     fun qwen35TwoBModelIsConfiguredFastAndUsesChatMl() {
         val spec = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID)
-        assertEquals("hauhau-qwen3.5-2b-uncensored-q4_k_m", spec.id)
+        assertEquals("hauhau-gemma4-e2b-uncensored-q4_k_p", spec.id)
         assertTrue(spec.displayName.contains("Qwen3.5-2B", ignoreCase = true))
         assertTrue(spec.displayName.contains("Uncensored", ignoreCase = true))
         assertTrue("2B Q4_K_M must be compact (~1212 MB)", spec.sizeMb in 1000..1350)
-        assertEquals(ChatTemplate.CHATML, PromptBuilder.chatTemplateForModel(spec.id))
+        assertEquals(ChatTemplate.GEMMA4, PromptBuilder.chatTemplateForModel(spec.id))
 
         val gb12 = 12L * 1024L * 1024L * 1024L
         val profile = SnapdragonProfileDetector.buildProfile("SM8650", gb12)

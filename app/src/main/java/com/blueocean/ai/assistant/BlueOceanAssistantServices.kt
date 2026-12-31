@@ -598,13 +598,19 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             runAssistantQuery(q, forceWebSearch = lastCircledText.isNotBlank(), explicitSearchQuery = lastCircledText.ifBlank { null })
         })
 
-        val visualBtn = makeGlassChip("Visual Match", "#261E3A8A", "#BAE6FD") {
-            shareCropForVisualMatch()
+        val visualBtn = makeGlassChip("Exact Match", "#261E3A8A", "#BAE6FD") {
+            runInOverlayExactVisualMatch()
         }.apply {
             (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
         }
         visualMatchBtn = visualBtn
         circleActions.addView(visualBtn)
+
+        circleActions.addView(makeGlassChip("Share", "#1A1E293B", "#94A3B8") {
+            shareCropForVisualMatch()
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6)
+        })
 
         circleActions.addView(makeGlassChip("Copy", "#1FFFFFFF", "#E2E8F0") {
             if (lastCircledText.isNotBlank()) {
@@ -857,6 +863,93 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
     }
 
+    private fun runInOverlayExactVisualMatch() {
+        val bmp = lastCroppedBitmap ?: run {
+            Toast.makeText(context, "No cropped image available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        sourcesScroll?.visibility = View.GONE
+        responseScrollBox?.visibility = View.VISIBLE
+        responseView?.text = "Analyzing visual region on-device (OCR + Object Vision)…"
+        genJob?.cancel()
+        genJob = scope.launch {
+            val (ocrText, labels) = DeviceToolsEngine.extractVisualSearchSignals(bmp)
+            val combinedText = listOf(lastCircledText.trim(), ocrText.replace("\n", " ").trim())
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(" ")
+                .take(120)
+            val visualLabels = labels.take(3).joinToString(" ")
+            val searchQuery = when {
+                combinedText.isNotBlank() && visualLabels.isNotBlank() -> "$combinedText $visualLabels".take(140)
+                combinedText.isNotBlank() -> combinedText
+                visualLabels.isNotBlank() -> visualLabels
+                else -> ""
+            }.trim()
+
+            if (searchQuery.isBlank()) {
+                responseView?.text = "Couldn't detect text or recognizable objects in this crop. Try circling a slightly wider area or tap Share."
+                return@launch
+            }
+
+            circleExtractedTv?.text = buildString {
+                if (combinedText.isNotBlank()) append(combinedText.take(90))
+                if (labels.isNotEmpty()) {
+                    if (isNotEmpty()) append(" · ")
+                    append("Detected: ${labels.take(4).joinToString(", ")}")
+                }
+            }
+            screenBadgeView?.text = "Match: ${searchQuery.take(22)}"
+            responseView?.text = "Searching exact visual matches for “${searchQuery.take(50)}”…"
+
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    BlueOceanCoreRuntime.searchEngine.searchAndFetch(
+                        query = searchQuery,
+                        config = SearchConfig(maxResults = 6),
+                        prePlanned = true,
+                        isPhotoOverride = true
+                    )
+                }.getOrNull()
+            }
+
+            if (outcome == null) {
+                responseView?.text = buildString {
+                    append("On-Device Visual Analysis (Offline):\n")
+                    if (labels.isNotEmpty()) append("Objects: ${labels.joinToString(", ")}\n")
+                    if (combinedText.isNotBlank()) append("Text: $combinedText\n")
+                    append("\nLive web search is offline right now. Tap Explain for offline AI analysis.")
+                }
+                return@launch
+            }
+
+            if (outcome.sources.isNotEmpty()) {
+                renderInlineSources(outcome.sources)
+                val matchedSummary = buildString {
+                    if (labels.isNotEmpty()) {
+                        append("Detected: ${labels.take(4).joinToString(", ")}\n\n")
+                    }
+                    outcome.sources.take(4).forEachIndexed { idx, src ->
+                        append("${idx + 1}. ${src.title}\n${src.domain} · ${src.snippet.take(150)}\n\n")
+                    }
+                    if (outcome.photos.isNotEmpty()) {
+                        append("Matched ${outcome.photos.size} similar visual image(s) online.")
+                    }
+                }.trim()
+                lastFinalAnswer = matchedSummary
+                responseView?.text = matchedSummary
+                copyBtn?.visibility = View.VISIBLE
+            } else {
+                responseView?.text = buildString {
+                    append("Visual analysis complete:\n")
+                    if (labels.isNotEmpty()) append("Objects: ${labels.joinToString(", ")}\n")
+                    if (combinedText.isNotBlank()) append("Text: $combinedText\n")
+                    append("\nNo exact web results matched. Tap Explain for AI help or Share to send to another app.")
+                }
+            }
+        }
+    }
+
     private fun shareCropForVisualMatch() {
         val bmp = lastCroppedBitmap ?: run {
             Toast.makeText(context, "No cropped image available", Toast.LENGTH_SHORT).show()
@@ -1103,8 +1196,8 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                                 proposeScreenAction(proposedAct, describeScreenAction(proposedAct))
                             }
                         }
-                        val turnEnd = if (overlayTemplate == ChatTemplate.LLAMA3) "<|eot_id|>" else "<|im_end|>\n"
-                        val nextStart = if (overlayTemplate == ChatTemplate.LLAMA3) "<|start_header_id|>assistant<|end_header_id|>\n\n" else "<|im_start|>assistant\n<think>\n</think>\n"
+                        val turnEnd = PromptBuilder.assistantTurnEndToken(overlayTemplate)
+                        val nextStart = PromptBuilder.assistantTurnStartToken(overlayTemplate, preOpenThink = false)
                         currentPrompt = currentPrompt + com.blueocean.ai.engine.AgentTurnPipeline.sanitizeRawTurnForToolContinuation(rawRound) + turnEnd +
                             ToolCallEngine.formatToolResponsesTurn(results, overlayTemplate) + nextStart
                     }

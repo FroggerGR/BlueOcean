@@ -73,11 +73,23 @@ object ToolCallEngine {
         append("- `calculate(expression)`: Evaluate exact math expressions.\n")
         if (enableDeviceTools) {
             append("- `device_info()`: Get the phone's exact local time, date, timezone, battery, and network status.\n")
+            append("- `make_phone_call(target)`: Call a contact by name (e.g. \"Mom\") or phone number directly.\n")
+            append("- `draft_sms(to, body)`: Open a pre-filled text message to a contact name or phone number.\n")
+            append("- `draft_email(to, subject, body)`: Open a pre-filled email to a contact name or email address.\n")
+            append("- `navigate_to(destination, mode)`: Start turn-by-turn navigation (`mode`: `driving`, `walking`, `bicycling`, `transit`).\n")
+            append("- `open_app(app_name)`: Open any installed app by name (e.g. Spotify, YouTube, Maps, Settings).\n")
+            append("- `toggle_flashlight(enabled)`: Turn the phone flashlight on (`true`) or off (`false`).\n")
+            append("- `control_media(command)`: Control media playback (`play_pause`, `next`, `previous`, `stop`).\n")
+            append("- `set_volume(stream, percent, direction)`: Adjust `media`, `ring`, `alarm`, or `call` volume (`0-100` or `up`/`down`/`mute`).\n")
+            append("- `open_system_settings(section)`: Open Android settings (`wifi`, `bluetooth`, `display`, `sound`, `battery`, `notifications`, `location`, `airplane`, `main`).\n")
+            append("- `calendar_events(days, query)`: Read upcoming events from the user's phone calendar.\n")
+            append("- `create_calendar_event(title, start_epoch_ms, end_epoch_ms, location, description)`: Create a calendar event.\n")
+            append("- `create_reminder(title, minutes)`: Schedule an on-device reminder notification in N minutes.\n")
+            append("- `read_notifications(query)`: Read recent on-device notifications.\n")
+            append("- `contacts_lookup(query)`: Look up a contact's phone number or email on the phone.\n")
             append("- `search_photos(query)`: Search the user's phone gallery by date, album, or filename.\n")
             append("- `inspect_photo(uri, query)`: Inspect a phone photo on-device (EXIF date/camera/GPS, OCR text, and detected objects).\n")
-            append("- `calendar_events(days, query)`: Read upcoming events from the user's phone calendar.\n")
-            append("- `contacts_lookup(query)`: Look up a contact's phone number or email on the phone.\n")
-            append("- `device_action(action, target, hour, minute, seconds, label)`: Run a phone action (`set_alarm`, `set_timer`, `open_app`).\n")
+            append("- `device_action(action, target, hour, minute, seconds, label)`: Set alarms or timers (`set_alarm`, `set_timer`, `open_app`).\n")
         }
         if (enableMemoryTools) {
             append("- `save_memory(content, category)`: Save a durable fact/preference about the user (`category`: `profile`, `preferences`, `instructions`, `projects`, `people`, `facts`). Also accepts `items` JSON array for multiple facts.\n")
@@ -178,14 +190,22 @@ object ToolCallEngine {
             }
             "<tool_response>\n$payload\n</tool_response>"
         }
-        if (template == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>ipython<|end_header_id|>\n\n")
-            sb.append(body)
-            sb.append("<|eot_id|>")
-        } else {
-            sb.append("<|im_start|>user\n")
-            sb.append(body)
-            sb.append("<|im_end|>\n")
+        when (template) {
+            ChatTemplate.LLAMA3 -> {
+                sb.append("<|start_header_id|>ipython<|end_header_id|>\n\n")
+                sb.append(body)
+                sb.append("<|eot_id|>")
+            }
+            ChatTemplate.GEMMA4 -> {
+                sb.append("<start_of_turn>user\n")
+                sb.append(body)
+                sb.append("<end_of_turn>\n")
+            }
+            ChatTemplate.CHATML -> {
+                sb.append("<|im_start|>user\n")
+                sb.append(body)
+                sb.append("<|im_end|>\n")
+            }
         }
         return sb.toString()
     }
@@ -500,19 +520,65 @@ object ToolCallEngine {
                 val res = com.blueocean.ai.assistant.DeviceToolsEngine.createCalendarEvent(context, title, startMs, endMs, loc, desc)
                 ToolExecutionResult(normalizedName, res.summary, missingPermission = res.missingPermission)
             }
-            "draft_sms", "compose_sms" -> {
+            "make_phone_call", "call_contact", "call_phone", "dial_phone", "call" -> {
                 if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
-                val to = call.arguments["to"] ?: call.arguments["recipient"] ?: call.arguments["phone"] ?: ""
+                val target = call.arguments["target"] ?: call.arguments["contact"] ?: call.arguments["name"] ?: call.arguments["number"] ?: call.arguments["phone"] ?: ""
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.makePhoneCall(context, target)
+                ToolExecutionResult(normalizedName, res.summary, missingPermission = res.missingPermission)
+            }
+            "draft_sms", "compose_sms", "send_sms", "text_contact" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val to = call.arguments["to"] ?: call.arguments["recipient"] ?: call.arguments["contact"] ?: call.arguments["phone"] ?: ""
                 val body = call.arguments["body"] ?: call.arguments["message"] ?: ""
                 val res = com.blueocean.ai.assistant.DeviceToolsEngine.draftSmsIntent(context, to, body)
-                ToolExecutionResult(normalizedName, res.summary)
+                ToolExecutionResult(normalizedName, res.summary, missingPermission = res.missingPermission)
             }
-            "draft_email", "compose_email" -> {
+            "draft_email", "compose_email", "send_email" -> {
                 if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
-                val to = call.arguments["to"] ?: call.arguments["recipient"] ?: ""
+                val to = call.arguments["to"] ?: call.arguments["recipient"] ?: call.arguments["contact"] ?: ""
                 val subj = call.arguments["subject"] ?: ""
                 val body = call.arguments["body"] ?: ""
                 val res = com.blueocean.ai.assistant.DeviceToolsEngine.draftEmailIntent(context, to, subj, body)
+                ToolExecutionResult(normalizedName, res.summary, missingPermission = res.missingPermission)
+            }
+            "navigate_to", "directions", "maps_navigate" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val dest = call.arguments["destination"] ?: call.arguments["address"] ?: call.arguments["place"] ?: call.arguments["query"] ?: ""
+                val mode = call.arguments["mode"] ?: "driving"
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.navigateTo(context, dest, mode)
+                ToolExecutionResult(normalizedName, res.summary)
+            }
+            "open_app", "launch_app" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val appName = call.arguments["app_name"] ?: call.arguments["app"] ?: call.arguments["target"] ?: call.arguments["name"] ?: ""
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.performDeviceAction(context, "open_app", target = appName)
+                ToolExecutionResult(normalizedName, res.summary)
+            }
+            "toggle_flashlight", "flashlight", "torch" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val rawEnabled = (call.arguments["enabled"] ?: call.arguments["state"] ?: "true").trim().lowercase(Locale.US)
+                val on = rawEnabled !in setOf("false", "off", "0", "disable")
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.toggleFlashlight(context, on)
+                ToolExecutionResult(normalizedName, res.summary)
+            }
+            "control_media", "media_control" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val cmd = call.arguments["command"] ?: call.arguments["action"] ?: "play_pause"
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.controlMedia(context, cmd)
+                ToolExecutionResult(normalizedName, res.summary)
+            }
+            "set_volume", "adjust_volume", "volume" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val stream = call.arguments["stream"] ?: "media"
+                val pct = call.arguments["percent"]?.toIntOrNull() ?: call.arguments["level"]?.toIntOrNull()
+                val dir = call.arguments["direction"] ?: call.arguments["action"] ?: ""
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.setVolume(context, stream, pct, dir)
+                ToolExecutionResult(normalizedName, res.summary)
+            }
+            "open_system_settings", "open_settings", "settings" -> {
+                if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
+                val sec = call.arguments["section"] ?: call.arguments["target"] ?: "main"
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.openSystemSettings(context, sec)
                 ToolExecutionResult(normalizedName, res.summary)
             }
             "create_reminder", "set_reminder" -> {

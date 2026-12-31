@@ -166,7 +166,7 @@ class V210DeepUpgradeTestSuite {
         assertEquals("canvas", plan.specialistLoraTag)
         assertTrue(plan.steps.isNotEmpty())
 
-        assertEquals(ModelFamily.QWEN3_5, CognitiveOverlayEngine.detectModelFamily(ModelCatalog.BUNDLED_MODEL_ID))
+        assertEquals(ModelFamily.GEMMA, CognitiveOverlayEngine.detectModelFamily(ModelCatalog.BUNDLED_MODEL_ID))
         assertEquals(ModelFamily.LFM3, CognitiveOverlayEngine.detectModelFamily(ModelCatalog.LFM3_FAST_MODEL_ID))
 
         val grammar = GbnfGrammarLibrary.buildToolCallGrammar(listOf("web_search", "save_memory"))

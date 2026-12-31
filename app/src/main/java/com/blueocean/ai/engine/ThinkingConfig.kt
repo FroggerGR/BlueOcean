@@ -165,7 +165,7 @@ object ResponseCleaner {
     private val anyThinkTagRegex = Regex("</?(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
 
     private val specialTokenRegex = Regex(
-        "<\\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|assistant|user|system|thought|/thought|begin_of_text|end_of_text)[^|]*\\|>",
+        "(?:<\\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|assistant|user|system|thought|/thought|begin_of_text|end_of_text|turn)[^|]*\\|>|<(?:start_of_turn|end_of_turn)(?:\\s*(?:user|model|system))?>|<turn\\|>)",
         RegexOption.IGNORE_CASE
     )
 
@@ -449,11 +449,26 @@ object VoiceResponseSanitizer {
  * - Anti-slop ban list & cliché suppression
  * - 3 short few-shot calibration turns on fresh threads to lock in human cadence immediately
  */
-enum class ChatTemplate { CHATML, LLAMA3 }
+enum class ChatTemplate { CHATML, LLAMA3, GEMMA4 }
 
 object PromptBuilder {
-    fun chatTemplateForModel(modelId: String?): ChatTemplate =
-        if (modelId?.contains("llama", ignoreCase = true) == true) ChatTemplate.LLAMA3 else ChatTemplate.CHATML
+    fun chatTemplateForModel(modelId: String?): ChatTemplate = when {
+        modelId?.contains("gemma", ignoreCase = true) == true -> ChatTemplate.GEMMA4
+        modelId?.contains("llama", ignoreCase = true) == true -> ChatTemplate.LLAMA3
+        else -> ChatTemplate.CHATML
+    }
+
+    fun assistantTurnEndToken(template: ChatTemplate): String = when (template) {
+        ChatTemplate.LLAMA3 -> "<|eot_id|>"
+        ChatTemplate.GEMMA4 -> "<end_of_turn>\n"
+        ChatTemplate.CHATML -> "<|im_end|>\n"
+    }
+
+    fun assistantTurnStartToken(template: ChatTemplate, preOpenThink: Boolean = false): String = when (template) {
+        ChatTemplate.LLAMA3 -> "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        ChatTemplate.GEMMA4 -> "<start_of_turn>model\n"
+        ChatTemplate.CHATML -> if (preOpenThink) "<|im_start|>assistant\n<think>\n" else "<|im_start|>assistant\n<think>\n</think>\n"
+    }
 
     const val DEFAULT_WORLDVIEW_CLAUSE =
         "You are truth-seeking, independent-minded, and grounded in primary evidence rather than blind consensus. You hold a Christian worldview (Christ is King). "
@@ -473,14 +488,14 @@ object PromptBuilder {
     private const val VOICE_SYSTEM_PREFIX =
         "You are BlueOcean speaking out loud in a live phone call. " +
             DEFAULT_WORLDVIEW_CLAUSE +
-            "Talk like a warm, quick friend on a real call: use casual contractions, get straight to the point in 1 to 3 short sentences, and skip filler openers. " +
+            "Talk like a warm, sharp, engaging friend on a real phone call: use natural contractions, match the depth of the question with genuine human-sized conversational answers (2 to 3 sentences for quick checks, or 4 to 8 flowing sentences with real detail and personality when explaining, chatting, or giving advice), and skip robotic filler openers. " +
             "Output zero markdown, zero bullets, zero URLs, zero bracket citations, and zero stage directions."
 
     private const val TASK_MODE_DIRECTIVE =
         "\n\nActive Mode: TASK. Answer directly in clean text whenever text suffices. Only use `create_file`, `web_search`, or `validate_code` when the task genuinely needs a file, live external research, or code verification."
 
     private const val VOICE_MODE_DIRECTIVE =
-        "\n\nActive Mode: VOICE CALL. Speak naturally in 1 to 3 short spoken sentences. Output zero markdown, bullets, URLs, or citation brackets."
+        "\n\nActive Mode: VOICE CALL. Speak in natural, conversational human-length turns (4 to 8 sentences when explaining or chatting, shorter only for quick yes/no checks). Output zero markdown, bullets, URLs, or citation brackets."
 
     private val VOICE_FEW_SHOT_CALIBRATION = listOf(
         ThreadTurn(
@@ -503,15 +518,24 @@ object PromptBuilder {
         content: String,
         assistantThinkPrefix: String = ""
     ) {
-        if (template == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>").append(role).append("<|end_header_id|>\n\n")
-            sb.append(content)
-            sb.append("<|eot_id|>")
-        } else {
-            sb.append("<|im_start|>").append(role).append("\n")
-            if (assistantThinkPrefix.isNotEmpty()) sb.append(assistantThinkPrefix)
-            sb.append(content)
-            sb.append("<|im_end|>\n")
+        when (template) {
+            ChatTemplate.LLAMA3 -> {
+                sb.append("<|start_header_id|>").append(role).append("<|end_header_id|>\n\n")
+                sb.append(content)
+                sb.append("<|eot_id|>")
+            }
+            ChatTemplate.GEMMA4 -> {
+                val gemmaRole = if (role == "assistant") "model" else role
+                sb.append("<start_of_turn>").append(gemmaRole).append("\n")
+                sb.append(content)
+                sb.append("<end_of_turn>\n")
+            }
+            ChatTemplate.CHATML -> {
+                sb.append("<|im_start|>").append(role).append("\n")
+                if (assistantThinkPrefix.isNotEmpty()) sb.append(assistantThinkPrefix)
+                sb.append(content)
+                sb.append("<|im_end|>\n")
+            }
         }
     }
 
@@ -616,17 +640,8 @@ object PromptBuilder {
         userMsg.append(userQuery.trim())
         appendMessage(sb, chatTemplate, "user", userMsg.toString())
 
-        if (chatTemplate == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
-        } else {
-            sb.append("<|im_start|>assistant\n")
-            val preOpenThink = thinkingLevel.allowsThinking && !isVoiceCall
-            if (!preOpenThink) {
-                sb.append("<think>\n</think>\n")
-            } else {
-                sb.append("<think>\n")
-            }
-        }
+        val preOpenThink = thinkingLevel.allowsThinking && !isVoiceCall
+        sb.append(assistantTurnStartToken(chatTemplate, preOpenThink))
         return sb.toString()
     }
 
@@ -654,12 +669,14 @@ object PromptBuilder {
             append(userQuery.trim())
         }
         appendMessage(sb, chatTemplate, "user", userMsg)
-        if (chatTemplate == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
-        } else {
-            sb.append("<|im_start|>assistant\n<think>\n")
-            sb.append(thinkingNotes.take(1800))
-            sb.append("\n</think>\n")
+        when (chatTemplate) {
+            ChatTemplate.LLAMA3 -> sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+            ChatTemplate.GEMMA4 -> sb.append("<start_of_turn>model\n")
+            ChatTemplate.CHATML -> {
+                sb.append("<|im_start|>assistant\n<think>\n")
+                sb.append(thinkingNotes.take(1800))
+                sb.append("\n</think>\n")
+            }
         }
         return sb.toString()
     }
@@ -674,11 +691,7 @@ object PromptBuilder {
         val sys = "Continue seamlessly from the exact point where the previous output stopped. Do not repeat anything already written and do not introduce yourself."
         appendMessage(sb, chatTemplate, "system", sys)
         appendMessage(sb, chatTemplate, "user", userQuery.take(600))
-        if (chatTemplate == ChatTemplate.LLAMA3) {
-            sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n").append(tailAnchor)
-        } else {
-            sb.append("<|im_start|>assistant\n<think>\n</think>\n").append(tailAnchor)
-        }
+        sb.append(assistantTurnStartToken(chatTemplate, preOpenThink = false)).append(tailAnchor)
         return sb.toString()
     }
 

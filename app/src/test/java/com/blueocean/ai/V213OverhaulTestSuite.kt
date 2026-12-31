@@ -19,7 +19,7 @@ class V213OverhaulTestSuite {
     @Test
     fun curatedFourModelCatalogHasHauhau2BDefaultAndExactAllowedFiles() {
         assertEquals(4, ModelCatalog.allModels.size)
-        assertEquals("hauhau-qwen3.5-2b-uncensored-q4_k_m", ModelCatalog.BUNDLED_MODEL_ID)
+        assertEquals("hauhau-gemma4-e2b-uncensored-q4_k_p", ModelCatalog.BUNDLED_MODEL_ID)
         assertTrue(ModelCatalog.isKnownModelId(ModelCatalog.BUNDLED_MODEL_ID))
         assertTrue(ModelCatalog.isKnownModelId(ModelCatalog.LFM3_FAST_MODEL_ID))
         assertTrue(ModelCatalog.isKnownModelId(ModelCatalog.FLAGSHIP_4B_MODEL_ID))

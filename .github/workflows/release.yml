@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.0.1)"
+        description: "Release tag (e.g. v2.2.0)"
         required: true
         type: string
       version_code:
@@ -63,6 +63,74 @@ jobs:
           fi
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
           echo "keystore_path=$RUNNER_TEMP/release.keystore" >> "$GITHUB_OUTPUT"
+
+      - name: Build native libblueocean_llama.so (Gemma 4 + Qwen3.5 + ARMv8.2 dotprod/fp16/i8mm + Vulkan)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake >/dev/null
+
+          # Locate Android NDK on GitHub runner
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
+            NDK_DIR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
+            echo "ERROR: Android NDK not found on runner" >&2
+            exit 1
+          fi
+          echo "Using Android NDK: $NDK_DIR"
+
+          # Clone latest upstream llama.cpp (supports Gemma 4 gemma4 arch + Qwen3.5 + Vulkan)
+          rm -rf app/src/main/cpp/llama.cpp
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+
+          TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
+          GLSLC_BIN=$(find "$NDK_DIR/shader-tools" -name glslc -type f 2>/dev/null | head -n 1 || which glslc 2>/dev/null || true)
+
+          BUILD_OK=0
+          if [[ -n "$GLSLC_BIN" ]]; then
+            echo "Attempting Vulkan + ARMv8.2 max-perf build (glslc=$GLSLC_BIN)..."
+            rm -rf /tmp/bo_native_build
+            if cmake -S app/src/main/cpp -B /tmp/bo_native_build -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+              -DANDROID_ABI=arm64-v8a \
+              -DANDROID_PLATFORM=android-34 \
+              -DANDROID_STL=c++_shared \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBLUEOCEAN_ENABLE_VULKAN=ON \
+              -DVulkan_GLSLC_EXECUTABLE="$GLSLC_BIN" \
+              && cmake --build /tmp/bo_native_build --target blueocean_llama -j"$(nproc)"; then
+              BUILD_OK=1
+              echo "Vulkan + ARMv8.2 native build SUCCEEDED!"
+            else
+              echo "Vulkan native build failed; falling back to CPU ARMv8.2 dotprod+fp16+i8mm build..."
+            fi
+          fi
+
+          if [[ "$BUILD_OK" -eq 0 ]]; then
+            rm -rf /tmp/bo_native_build
+            cmake -S app/src/main/cpp -B /tmp/bo_native_build -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+              -DANDROID_ABI=arm64-v8a \
+              -DANDROID_PLATFORM=android-34 \
+              -DANDROID_STL=c++_shared \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBLUEOCEAN_ENABLE_VULKAN=OFF
+            cmake --build /tmp/bo_native_build --target blueocean_llama -j"$(nproc)"
+            echo "CPU ARMv8.2 dotprod+fp16+i8mm native build SUCCEEDED!"
+          fi
+
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp /tmp/bo_native_build/libblueocean_llama.so app/src/main/jniLibs/arm64-v8a/libblueocean_llama.so
+          CPP_SHARED=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*aarch64-linux-android*/libc++_shared.so" | head -n 1 || true)
+          if [[ -n "$CPP_SHARED" && -f "$CPP_SHARED" ]]; then
+            cp "$CPP_SHARED" app/src/main/jniLibs/arm64-v8a/libc++_shared.so
+          fi
+
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+          readelf -l app/src/main/jniLibs/arm64-v8a/libblueocean_llama.so | grep LOAD || true
+          rm -rf app/src/main/cpp/llama.cpp /tmp/bo_native_build
 
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --no-daemon

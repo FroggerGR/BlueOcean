@@ -6,9 +6,84 @@ data class SpeechSegment(
 )
 
 /**
+ * Normalizes typography and symbols into clean ASCII-friendly spoken text for Kokoro-82M so
+ * unknown Unicode glyphs (curly quotes, em-dashes, ellipses, zero-width chars, percent/ampersands)
+ * never trigger silent word drops in the phonemizer, and splits overly long sentences (>180 chars)
+ * at natural clause boundaries so Kokoro never hits its 510-phoneme silent truncation ceiling.
+ */
+object KokoroTextNormalizer {
+    const val MAX_KOKORO_CHARS = 180
+
+    private val zeroWidthRegex = Regex("[\\u200B-\\u200D\\uFEFF\\u00AD]")
+    private val whitespaceRegex = Regex("\\s+")
+
+    fun normalizeForTts(raw: String): String {
+        if (raw.isBlank()) return ""
+        var s = raw
+            .replace(zeroWidthRegex, "")
+            .replace('\u2018', '\'')
+            .replace('\u2019', '\'')
+            .replace('\u201C', '"')
+            .replace('\u201D', '"')
+            .replace("\u2026", "...")
+            .replace("\u2014", ", ")
+            .replace("\u2013", ", ")
+            .replace(" & ", " and ")
+            .replace(Regex("(\\d)%"), "$1 percent")
+            .replace(Regex("[*_`~#]"), "")
+            .replace(whitespaceRegex, " ")
+            .trim()
+        // Strip leading stray punctuation left by removed markdown
+        s = s.trimStart(',', ';', ':', '-')
+            .trim()
+        return s
+    }
+
+    /**
+     * Splits any single sentence exceeding [maxChars] at natural clause boundaries (semicolon,
+     * colon, comma, or conjunction) and falls back to word boundaries so zero words are ever
+     * dropped or truncated by Kokoro-82M.
+     */
+    fun splitLongUtterance(text: String, maxChars: Int = MAX_KOKORO_CHARS): List<String> {
+        val clean = normalizeForTts(text)
+        if (clean.isEmpty()) return emptyList()
+        if (clean.length <= maxChars) return listOf(clean)
+
+        val chunks = mutableListOf<String>()
+        var remaining = clean
+        while (remaining.length > maxChars) {
+            val window = remaining.substring(0, maxChars)
+            val minSplit = (maxChars * 0.45).toInt()
+            // Prefer clause boundary (; : ,) in the latter half of the window
+            var splitIdx = -1
+            for (punct in listOf("; ", ": ", ", ", " - ")) {
+                val idx = window.lastIndexOf(punct)
+                if (idx >= minSplit) {
+                    splitIdx = idx + punct.length
+                    break
+                }
+            }
+            if (splitIdx < 0) {
+                val spaceIdx = window.lastIndexOf(' ')
+                splitIdx = if (spaceIdx >= minSplit) spaceIdx + 1 else maxChars
+            }
+            val head = remaining.substring(0, splitIdx).trim()
+            if (head.isNotEmpty()) chunks += head
+            remaining = remaining.substring(splitIdx).trim()
+        }
+        if (remaining.isNotEmpty()) chunks += remaining
+        return chunks
+    }
+}
+
+/**
  * Stateful, zero-drop incremental sentence segmenter for streaming LLM tokens.
- * Re-anchors safely if upstream sanitization shortens earlier text (e.g., stripping a markdown URL
- * or citation bracket) and guarantees flushFinal() never drops trailing words.
+ *
+ * v2.2.0 Hardening:
+ * - Re-anchors by exact substring AND normalized word-sequence matching if upstream sanitization
+ *   mutates earlier punctuation/markdown mid-stream, guaranteeing zero skipped words.
+ * - Automatically splits segments >180 chars at clause boundaries via [KokoroTextNormalizer]
+ *   so Kokoro-82M never hits its 510-phoneme silent truncation limit.
  */
 class VoiceSpeechSegmenter {
     companion object {
@@ -20,40 +95,42 @@ class VoiceSpeechSegmenter {
             "ph.d.", "m.d.", "b.a.", "b.s.", "m.s."
         )
         private val TRAILING_CLOSERS = setOf('"', '\'', ')', ']')
+        private val WORD_TOKEN_REGEX = Regex("[\\p{L}\\p{N}]+")
     }
 
     private val emitted = mutableListOf<String>()
+    private val emittedRawSlices = mutableListOf<String>()
     private var rawConsumedIndex = 0
 
     fun reset() {
         emitted.clear()
+        emittedRawSlices.clear()
         rawConsumedIndex = 0
     }
 
     fun drainReady(sanitizedVisibleWithParagraphs: String): List<SpeechSegment> {
         if (sanitizedVisibleWithParagraphs.isEmpty()) return emptyList()
-        if (rawConsumedIndex > sanitizedVisibleWithParagraphs.length) {
-            rawConsumedIndex = reanchorIndex(sanitizedVisibleWithParagraphs)
-        } else if (emitted.isNotEmpty() && rawConsumedIndex > 0) {
-            // Also guard against earlier prefix shrinking while total length still exceeds rawConsumedIndex
-            val last = emitted.last()
-            val expectedEnd = findEndAfterEmitted(sanitizedVisibleWithParagraphs, last)
-            if (expectedEnd != null && expectedEnd < rawConsumedIndex) {
-                rawConsumedIndex = expectedEnd
-            }
-        }
+        reanchorIfShifted(sanitizedVisibleWithParagraphs)
 
         val out = mutableListOf<SpeechSegment>()
         while (rawConsumedIndex < sanitizedVisibleWithParagraphs.length) {
             val tail = sanitizedVisibleWithParagraphs.substring(rawConsumedIndex)
             val split = findNextBoundary(tail) ?: break
-            val candidate = tail.substring(0, split.endExclusive)
+            val rawCandidate = tail.substring(0, split.endExclusive)
                 .replace(Regex("\\s+"), " ")
                 .trim()
             rawConsumedIndex += split.consumeLength
-            if (candidate.isNotBlank()) {
-                emitted += candidate
-                out += SpeechSegment(candidate, isParagraphBreakAfter = split.isParagraphBreak)
+            if (rawCandidate.isNotBlank()) {
+                emittedRawSlices += rawCandidate
+                val chunks = KokoroTextNormalizer.splitLongUtterance(rawCandidate)
+                chunks.forEachIndexed { idx, chunk ->
+                    emitted += chunk
+                    val isLastChunk = idx == chunks.lastIndex
+                    out += SpeechSegment(
+                        text = chunk,
+                        isParagraphBreakAfter = isLastChunk && split.isParagraphBreak
+                    )
+                }
             }
         }
         return out
@@ -68,17 +145,39 @@ class VoiceSpeechSegmenter {
             .trim()
         rawConsumedIndex = sanitizedFinalWithParagraphs.length
         if (remainder.isNotBlank()) {
-            emitted += remainder
-            ready += SpeechSegment(remainder, isParagraphBreakAfter = false)
+            emittedRawSlices += remainder
+            val chunks = KokoroTextNormalizer.splitLongUtterance(remainder)
+            for (chunk in chunks) {
+                emitted += chunk
+                ready += SpeechSegment(chunk, isParagraphBreakAfter = false)
+            }
         }
         return ready
     }
 
     fun emittedSentences(): List<String> = emitted.toList()
 
-    private fun reanchorIndex(current: String): Int {
-        val last = emitted.lastOrNull() ?: return 0
-        return findEndAfterEmitted(current, last) ?: current.length
+    private fun reanchorIfShifted(current: String) {
+        if (emittedRawSlices.isEmpty()) {
+            if (rawConsumedIndex > current.length) rawConsumedIndex = 0
+            return
+        }
+        val lastRaw = emittedRawSlices.last()
+        val exactEnd = findEndAfterEmitted(current, lastRaw)
+        if (exactEnd != null) {
+            if (exactEnd != rawConsumedIndex) {
+                rawConsumedIndex = exactEnd
+            }
+            return
+        }
+        // Fallback: anchor by matching the last 3 normalized words of the last emitted slice
+        // so punctuation/markdown shifts never overshoot and skip words.
+        val wordAnchored = findEndByTrailingWords(current, lastRaw)
+        if (wordAnchored != null) {
+            rawConsumedIndex = wordAnchored
+        } else if (rawConsumedIndex > current.length) {
+            rawConsumedIndex = current.length
+        }
     }
 
     private fun findEndAfterEmitted(current: String, lastEmitted: String): Int? {
@@ -87,6 +186,34 @@ class VoiceSpeechSegmenter {
         var pos = idx + lastEmitted.length
         while (pos < current.length && current[pos].isWhitespace()) pos++
         return pos.coerceAtMost(current.length)
+    }
+
+    private fun findEndByTrailingWords(current: String, lastEmitted: String): Int? {
+        val needleWords = WORD_TOKEN_REGEX.findAll(lastEmitted.lowercase()).map { it.value }.toList()
+        if (needleWords.isEmpty()) return null
+        val tailNeedles = needleWords.takeLast(minOf(3, needleWords.size))
+        val hayMatches = WORD_TOKEN_REGEX.findAll(current.lowercase()).toList()
+        if (hayMatches.size < tailNeedles.size) return null
+
+        for (i in (hayMatches.size - tailNeedles.size) downTo 0) {
+            var matched = true
+            for (k in tailNeedles.indices) {
+                if (hayMatches[i + k].value != tailNeedles[k]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) {
+                var pos = hayMatches[i + tailNeedles.size - 1].range.last + 1
+                // Skip trailing punctuation + whitespace right after the matched word
+                while (pos < current.length && (current[pos] in setOf('.', '?', '!', ',', ';', ':', '"', '\'', ')', ']'))) {
+                    pos++
+                }
+                while (pos < current.length && current[pos].isWhitespace()) pos++
+                return pos.coerceAtMost(current.length)
+            }
+        }
+        return null
     }
 
     private data class Boundary(

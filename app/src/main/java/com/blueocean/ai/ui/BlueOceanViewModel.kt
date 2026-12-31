@@ -171,7 +171,10 @@ data class BlueOceanUiState(
     val attachedImageUri: String? = null,
     val attachedImageLabel: String? = null,
     val attachedImageAnalysis: String? = null,
-    val isAnalyzingImage: Boolean = false
+    val isAnalyzingImage: Boolean = false,
+    val isVoiceCallCameraEnabled: Boolean = false,
+    val liveCallVisionSummary: String = "",
+    val bubbleBurstKey: Int = 1
 )
 
 private data class PassResult(
@@ -780,6 +783,22 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun setVoiceCallCameraEnabled(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                isVoiceCallCameraEnabled = enabled,
+                liveCallVisionSummary = if (enabled) it.liveCallVisionSummary else ""
+            )
+        }
+    }
+
+    fun updateLiveCallVisionSummary(summary: String) {
+        val clean = summary.trim().take(600)
+        if (clean.isNotBlank()) {
+            _uiState.update { it.copy(liveCallVisionSummary = clean) }
+        }
+    }
+
     /**
      * OpenAI-style barge-in handler:
      * 1. Cancels ONLY interactive generation (leaving background agentic projects untouched).
@@ -974,6 +993,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val voiceTemplate = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
             val allowVoiceTools = true
             val voiceMemoriesBlock = buildCurrentMemoriesBlock(spokenQuery)
+            val liveCamCtx = if (_uiState.value.isVoiceCallCameraEnabled && _uiState.value.liveCallVisionSummary.isNotBlank()) {
+                "Live Phone Camera Feed (what the user is pointing their camera at right now):\n" + _uiState.value.liveCallVisionSummary
+            } else ""
             val prompt = PromptBuilder.buildChatPrompt(
                 userQuery = spokenQuery,
                 thinkingLevel = ThinkingLevel.LOW,
@@ -982,6 +1004,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 learnedSkillsBlock = learnedSkills,
                 historyTurns = historyTurns,
                 isVoiceCall = true,
+                screenContext = liveCamCtx,
                 searchFailed = webCtx.searchFailed,
                 activeProjectSummary = projSummary,
                 chatTemplate = voiceTemplate,
@@ -1012,7 +1035,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             var currentPrompt = prompt
             var pass = streamSinglePass(
                 prompt = currentPrompt,
-                maxTokens = 240,
+                maxTokens = 420,
                 temperature = voiceTemp,
                 topP = voiceTopP,
                 topK = voiceTopK,
@@ -1069,14 +1092,14 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 val cleanedRawRound = sanitizeRawTurnForToolContinuation(pass.rawText)
-                val assistantTurnEnd = if (voiceTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|eot_id|>" else "<|im_end|>\n"
-                val nextAssistantStart = if (voiceTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|start_header_id|>assistant<|end_header_id|>\n\n" else "<|im_start|>assistant\n<think>\n</think>\n"
+                val assistantTurnEnd = PromptBuilder.assistantTurnEndToken(voiceTemplate)
+                val nextAssistantStart = PromptBuilder.assistantTurnStartToken(voiceTemplate, preOpenThink = false)
                 currentPrompt = currentPrompt + cleanedRawRound + assistantTurnEnd +
                     ToolCallEngine.formatToolResponsesTurn(results, voiceTemplate) + nextAssistantStart
                 segmenter.reset()
                 pass = streamSinglePass(
                     prompt = currentPrompt,
-                    maxTokens = 220,
+                    maxTokens = 380,
                     temperature = voiceTemp,
                     topP = voiceTopP,
                     topK = voiceTopK,
@@ -1109,7 +1132,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 segmenter.reset()
                 pass = streamSinglePass(
                     prompt = forcedPrompt,
-                    maxTokens = 220,
+                    maxTokens = 380,
                     temperature = voiceTemp,
                     topP = voiceTopP,
                     topK = voiceTopK,
@@ -1152,7 +1175,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 )
                 pass = streamSinglePass(
                     prompt = rePrompt,
-                    maxTokens = 220,
+                    maxTokens = 380,
                     temperature = voiceTemp,
                     topP = voiceTopP,
                     topK = voiceTopK,
@@ -1179,7 +1202,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 segmenter.reset()
                 pass = streamSinglePass(
                     prompt = synthPrompt,
-                    maxTokens = 220,
+                    maxTokens = 380,
                     temperature = voiceTemp,
                     topP = voiceTopP,
                     topK = voiceTopK,
@@ -1374,7 +1397,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 sessionMode = SessionMode.CHAT,
                 showControlPanel = false,
                 peekedSource = null,
-                peekedPhoto = null
+                peekedPhoto = null,
+                bubbleBurstKey = it.bubbleBurstKey + 1
             )
         }
     }
@@ -2611,8 +2635,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 updateEntry(entryId) { it.copy(sources = mergedSources, photos = mergedPhotos, heroPhoto = webCtx.heroPhoto) }
             }
             val cleanedRawRound = sanitizeRawTurnForToolContinuation(lastRawForTools)
-            val assistantTurnEnd = if (chatTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|eot_id|>" else "<|im_end|>\n"
-            val nextAssistantStart = if (chatTemplate == com.blueocean.ai.engine.ChatTemplate.LLAMA3) "<|start_header_id|>assistant<|end_header_id|>\n\n" else "<|im_start|>assistant\n<think>\n</think>\n"
+            val assistantTurnEnd = PromptBuilder.assistantTurnEndToken(chatTemplate)
+            val nextAssistantStart = PromptBuilder.assistantTurnStartToken(chatTemplate, preOpenThink = false)
             toolPrompt = toolPrompt + cleanedRawRound + assistantTurnEnd +
                 ToolCallEngine.formatToolResponsesTurn(results, chatTemplate) + nextAssistantStart
             val nextPass = streamSinglePass(

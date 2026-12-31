@@ -71,12 +71,12 @@ object BargeInConfig {
     const val SAMPLE_RATE_HZ = 16_000
     const val FRAME_SAMPLES = 320                 // 20 ms @ 16 kHz
     const val ROUTE_SETTLE_DELAY_MS = 150L        // setCommunicationDevice -> first SpeechRecognizer
-    const val STARTUP_BLANKING_MS = 350L          // Ignore initial TTS onset while AEC converges
+    const val STARTUP_BLANKING_MS = 450L          // Ignore initial TTS onset while AEC converges
     const val NOISE_FLOOR_EMA_ALPHA = 0.08f
-    const val MIN_RMS_THRESHOLD_AEC = 0.050f      // Hardware AEC active
+    const val MIN_RMS_THRESHOLD_AEC = 0.062f      // Hardware AEC active
     const val MIN_RMS_THRESHOLD_NO_AEC = 0.115f   // Higher safety gate if AEC unavailable
     const val NOISE_FLOOR_MULTIPLIER = 3.2f
-    const val MIN_SPEECH_FRAMES = 10              // 200 ms sustained speech rejects coughs/clicks
+    const val MIN_SPEECH_FRAMES = 12              // 200 ms sustained speech rejects coughs/clicks
     const val MAX_FRAME_DROPS = 2                 // Tolerate 40 ms brief syllable dip
     const val HANDOFF_DELAY_MS = 120L             // AudioRecord.release() -> SpeechRecognizer.startListening()
     const val NO_MATCH_REARM_MS = 450L
@@ -829,6 +829,7 @@ class VoiceEngine(private val context: Context) {
         val nextMuted = !_state.value.isMuted
         cancelPendingRearm()
         if (nextMuted) {
+            // Mic-only mute: stop user mic/barge-in capture, NEVER interrupt AI TTS playback
             stopBargeInMonitorAsync()
             stopListeningInternal(destroyRecognizer = false)
             _state.update {
@@ -837,8 +838,8 @@ class VoiceEngine(private val context: Context) {
                     isListening = false,
                     bargeInArmed = false,
                     rmsNormalized = 0f,
-                    phase = VoiceCallPhase.MUTED,
-                    statusText = "Muted"
+                    phase = if (it.isSpeaking) VoiceCallPhase.SPEAKING else VoiceCallPhase.MUTED,
+                    statusText = if (it.isSpeaking) "Speaking · Mic muted" else "Mic muted"
                 )
             }
         } else {
@@ -1128,14 +1129,18 @@ class VoiceEngine(private val context: Context) {
      * Tier 2: Offline local Google TTS female voice (only while Kokoro downloads on first boot)
      */
     fun enqueueSentence(sentence: String, isParagraphBreakAfter: Boolean = false) {
-        val clean = VoiceResponseSanitizer.sanitizeForSpeech(
-            text = sentence,
-            preserveParagraphBreaks = false,
-            alreadyCleaned = true
-        )
-            .replace("—", ", ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        val chunks = KokoroTextNormalizer.splitLongUtterance(sentence)
+        if (chunks.isEmpty()) return
+        if (chunks.size > 1) {
+            chunks.forEachIndexed { idx, chunk ->
+                enqueueNormalizedChunk(chunk, isParagraphBreakAfter = isParagraphBreakAfter && idx == chunks.lastIndex)
+            }
+            return
+        }
+        enqueueNormalizedChunk(chunks.first(), isParagraphBreakAfter)
+    }
+
+    private fun enqueueNormalizedChunk(clean: String, isParagraphBreakAfter: Boolean) {
         if (clean.isBlank()) return
 
         val preset = activePreset
@@ -1190,8 +1195,10 @@ class VoiceEngine(private val context: Context) {
                                             isSpeaking = true,
                                             isOfflineNeuralVoiceReady = true,
                                             selectedVoiceName = preset.displayName,
-                                            phase = if (it.isVoiceCallActive && !it.isMuted) VoiceCallPhase.SPEAKING else it.phase,
-                                            statusText = if (it.isVoiceCallActive) "Speaking…" else it.statusText
+                                            phase = if (it.isVoiceCallActive) VoiceCallPhase.SPEAKING else it.phase,
+                                            statusText = if (it.isVoiceCallActive) {
+                                                if (it.isMuted) "Speaking · Mic muted" else "Speaking…"
+                                            } else it.statusText
                                         )
                                     }
                                     if (_state.value.isVoiceCallActive && !_state.value.isMuted) {

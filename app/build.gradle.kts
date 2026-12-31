@@ -14,10 +14,10 @@ android {
         targetSdk = 35
         versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
             ?: System.getenv("BLUEOCEAN_VERSION_CODE")?.toIntOrNull()
-            ?: 15
+            ?: 16
         versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() }
             ?: System.getenv("BLUEOCEAN_VERSION_NAME")?.takeIf { it.isNotBlank() }
-            ?: "2.1.0-internal"
+            ?: "2.2.0-internal"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -108,6 +108,7 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.compose.ui:ui")
@@ -117,6 +118,13 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Live CameraX preview (front/back flip, pinch + 1x/2x/3x zoom, torch, live frame capture) for Voice Call Vision
+    val cameraxVersion = "1.4.1"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
 
     // On-device offline ML Kit OCR + Image Labeling & EXIF metadata for Apple-Intelligence-style photo tools
     implementation("com.google.mlkit:text-recognition:16.0.1")

@@ -17,7 +17,13 @@ import android.os.Build
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.provider.Settings
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.common.InputImage
@@ -38,6 +44,12 @@ import kotlin.coroutines.resume
 data class DeviceToolResult(
     val summary: String,
     val missingPermission: String? = null
+)
+
+data class ResolvedContact(
+    val displayName: String,
+    val phoneNumber: String? = null,
+    val email: String? = null
 )
 
 /**
@@ -664,40 +676,366 @@ object DeviceToolsEngine {
         }
     }
 
-    /** Opens the default SMS app pre-populated with recipient and message (draft-only, zero silent send risk). */
+    /**
+     * Runs fast 100% on-device ML Kit OCR + Image Labeling on a live bitmap (used by Voice Call
+     * Live Camera and Circle-to-Search Exact Visual Match).
+     */
+    suspend fun analyzeBitmapLive(bitmap: Bitmap): String = withContext(Dispatchers.IO) {
+        val input = InputImage.fromBitmap(bitmap, 0)
+        val ocr = runMlKitOcr(input)
+        val labels = runMlKitLabels(input)
+        buildString {
+            if (labels.isNotEmpty()) append("Objects: ${labels.take(5).joinToString(", ")}")
+            if (ocr.isNotBlank()) {
+                if (isNotEmpty()) append("
+")
+                append("Text: ${ocr.replace("\n", " ").take(400)}")
+            }
+        }.trim()
+    }
+
+    /**
+     * Extracts raw OCR text and top visual labels from a bitmap for Circle-to-Search Exact Match.
+     */
+    suspend fun extractVisualSearchSignals(bitmap: Bitmap): Pair<String, List<String>> = withContext(Dispatchers.IO) {
+        val input = InputImage.fromBitmap(bitmap, 0)
+        val ocr = runMlKitOcr(input)
+        val labels = runMlKitLabels(input).map { it.substringBefore(" (").trim() }.filter { it.isNotBlank() }
+        ocr to labels
+    }
+
+    /**
+     * Resolves a spoken or typed contact name (e.g. "Mom", "John Smith") to a phone number & email
+     * via ContactsContract using exact -> startsWith -> contains ranking.
+     */
+    fun resolveContact(context: Context, query: String): Pair<ResolvedContact?, String?> {
+        val q = query.trim()
+        if (q.isBlank()) return null to null
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return null to Manifest.permission.READ_CONTACTS
+        }
+        val qLower = q.lowercase(Locale.US)
+        data class Candidate(val name: String, val phone: String?, val email: String?, val score: Int)
+        val candidates = mutableListOf<Candidate>()
+
+        fun rankMatch(displayName: String): Int {
+            val low = displayName.lowercase(Locale.US).trim()
+            return when {
+                low == qLower -> 100
+                low.startsWith(qLower) -> 80
+                low.split(" ").any { it == qLower } -> 75
+                low.contains(qLower) -> 60
+                else -> 0
+            }
+        }
+
+        runCatching {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                null, null, null
+            )?.use { c ->
+                val nameCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (c.moveToNext()) {
+                    val name = c.getString(nameCol).orEmpty()
+                    val num = c.getString(numCol).orEmpty().trim()
+                    val sc = rankMatch(name)
+                    if (sc > 0 && num.isNotBlank()) {
+                        candidates += Candidate(name, num, null, sc)
+                    }
+                }
+            }
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Email.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Email.ADDRESS
+                ),
+                null, null, null
+            )?.use { c ->
+                val nameCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Email.DISPLAY_NAME)
+                val mailCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Email.ADDRESS)
+                while (c.moveToNext()) {
+                    val name = c.getString(nameCol).orEmpty()
+                    val mail = c.getString(mailCol).orEmpty().trim()
+                    val sc = rankMatch(name)
+                    if (sc > 0 && mail.isNotBlank()) {
+                        val existingIdx = candidates.indexOfFirst { it.name.equals(name, ignoreCase = true) }
+                        if (existingIdx >= 0) {
+                            val ex = candidates[existingIdx]
+                            candidates[existingIdx] = ex.copy(email = ex.email ?: mail)
+                        } else {
+                            candidates += Candidate(name, null, mail, sc)
+                        }
+                    }
+                }
+            }
+        }
+        val best = candidates.maxByOrNull { it.score } ?: return null to null
+        return ResolvedContact(best.name, best.phone, best.email) to null
+    }
+
+    private fun looksLikePhoneNumber(raw: String): Boolean {
+        val digits = raw.filter { it.isDigit() }
+        return digits.length >= 3 && raw.all { it.isDigit() || it in setOf('+', '-', ' ', '(', ')', '.') }
+    }
+
+    /**
+     * Places a real phone call by contact name (e.g. "Mom") or direct phone number.
+     * Uses ACTION_CALL when CALL_PHONE is granted, or opens pre-filled ACTION_DIAL and requests CALL_PHONE.
+     */
+    fun makePhoneCall(context: Context, target: String): DeviceToolResult {
+        val cleanTarget = target.trim()
+        if (cleanTarget.isBlank()) {
+            return DeviceToolResult("Please specify a contact name or phone number to call.")
+        }
+
+        var dialNumber = cleanTarget
+        var resolvedLabel = cleanTarget
+        if (!looksLikePhoneNumber(cleanTarget)) {
+            val (contact, missingPerm) = resolveContact(context, cleanTarget)
+            if (missingPerm != null) {
+                return DeviceToolResult(
+                    summary = "Contacts permission is required to look up '$cleanTarget' before calling. Permission prompt requested.",
+                    missingPermission = missingPerm
+                )
+            }
+            if (contact == null || contact.phoneNumber.isNullOrBlank()) {
+                return DeviceToolResult("Could not find a phone number for contact "$cleanTarget" in your Contacts.")
+            }
+            dialNumber = contact.phoneNumber
+            resolvedLabel = "${contact.displayName} ($dialNumber)"
+        }
+
+        val telUri = Uri.parse("tel:${Uri.encode(dialNumber)}")
+        val hasCallPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        return if (hasCallPerm) {
+            val callIntent = Intent(Intent.ACTION_CALL, telUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching {
+                context.startActivity(callIntent)
+                DeviceToolResult("Calling $resolvedLabel now.")
+            }.getOrElse { err ->
+                DeviceToolResult("Could not place call to $resolvedLabel: ${err.message}")
+            }
+        } else {
+            val dialIntent = Intent(Intent.ACTION_DIAL, telUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(dialIntent) }
+            DeviceToolResult(
+                summary = "Opened dialer for $resolvedLabel. Grant Phone Call permission to place calls directly next time.",
+                missingPermission = Manifest.permission.CALL_PHONE
+            )
+        }
+    }
+
+    /** Opens the default SMS app pre-populated with contact-resolved recipient and message. */
     fun draftSmsIntent(context: Context, recipient: String, body: String): DeviceToolResult {
-        val number = recipient.trim()
-        val intent = android.content.Intent(
-            android.content.Intent.ACTION_SENDTO,
-            android.net.Uri.parse("smsto:${android.net.Uri.encode(number)}")
+        var number = recipient.trim()
+        var label = number
+        if (number.isNotBlank() && !looksLikePhoneNumber(number)) {
+            val (contact, missingPerm) = resolveContact(context, number)
+            if (missingPerm != null) {
+                return DeviceToolResult(
+                    summary = "Contacts permission is required to look up '$number' for SMS. Permission prompt requested.",
+                    missingPermission = missingPerm
+                )
+            }
+            if (contact != null && !contact.phoneNumber.isNullOrBlank()) {
+                number = contact.phoneNumber
+                label = "${contact.displayName} ($number)"
+            }
+        }
+        val intent = Intent(
+            Intent.ACTION_SENDTO,
+            Uri.parse("smsto:${Uri.encode(number)}")
         ).apply {
             putExtra("sms_body", body.trim())
-            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return runCatching {
             context.startActivity(intent)
-            DeviceToolResult("Opened SMS draft${if (number.isNotBlank()) " to $number" else ""}.")
+            DeviceToolResult("Opened SMS draft${if (label.isNotBlank()) " to $label" else ""}.")
         }.getOrElse {
             DeviceToolResult("Could not open SMS app: ${it.message}")
         }
     }
 
-    /** Opens the default email app pre-populated with recipient, subject, and body (draft-only). */
+    /** Opens the default email app pre-populated with contact-resolved recipient, subject, and body. */
     fun draftEmailIntent(context: Context, to: String, subject: String, body: String): DeviceToolResult {
-        val intent = android.content.Intent(
-            android.content.Intent.ACTION_SENDTO,
-            android.net.Uri.parse("mailto:")
+        var emailAddr = to.trim()
+        var label = emailAddr
+        if (emailAddr.isNotBlank() && !emailAddr.contains("@")) {
+            val (contact, missingPerm) = resolveContact(context, emailAddr)
+            if (missingPerm != null) {
+                return DeviceToolResult(
+                    summary = "Contacts permission is required to look up '$emailAddr' for email. Permission prompt requested.",
+                    missingPermission = missingPerm
+                )
+            }
+            if (contact != null && !contact.email.isNullOrBlank()) {
+                emailAddr = contact.email
+                label = "${contact.displayName} ($emailAddr)"
+            }
+        }
+        val intent = Intent(
+            Intent.ACTION_SENDTO,
+            Uri.parse("mailto:")
         ).apply {
-            if (to.isNotBlank()) putExtra(android.content.Intent.EXTRA_EMAIL, arrayOf(to.trim()))
-            if (subject.isNotBlank()) putExtra(android.content.Intent.EXTRA_SUBJECT, subject.trim())
-            if (body.isNotBlank()) putExtra(android.content.Intent.EXTRA_TEXT, body.trim())
-            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (emailAddr.isNotBlank()) putExtra(Intent.EXTRA_EMAIL, arrayOf(emailAddr))
+            if (subject.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, subject.trim())
+            if (body.isNotBlank()) putExtra(Intent.EXTRA_TEXT, body.trim())
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return runCatching {
             context.startActivity(intent)
-            DeviceToolResult("Opened email draft${if (to.isNotBlank()) " to $to" else ""}.")
+            DeviceToolResult("Opened email draft${if (label.isNotBlank()) " to $label" else ""}.")
         }.getOrElse {
             DeviceToolResult("Could not open email app: ${it.message}")
+        }
+    }
+
+    /** Starts turn-by-turn navigation via Google Maps or default geo handler. */
+    fun navigateTo(context: Context, destination: String, mode: String = "driving"): DeviceToolResult {
+        val dest = destination.trim()
+        if (dest.isBlank()) return DeviceToolResult("Destination address or place name is required.")
+        val modeCode = when (mode.lowercase(Locale.US).trim()) {
+            "walk", "walking", "w" -> "w"
+            "bike", "bicycling", "cycling", "b" -> "b"
+            "transit", "bus", "train" -> "r"
+            else -> "d"
+        }
+        val navIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("google.navigation:q=${Uri.encode(dest)}&mode=$modeCode")
+        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        val ok = runCatching { context.startActivity(navIntent); true }.getOrDefault(false)
+        if (ok) return DeviceToolResult("Started navigation to $dest ($mode).")
+
+        val geoIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("geo:0,0?q=${Uri.encode(dest)}")
+        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        return runCatching {
+            context.startActivity(geoIntent)
+            DeviceToolResult("Opened Maps for $dest.")
+        }.getOrElse {
+            DeviceToolResult("No maps app available to navigate to $dest.")
+        }
+    }
+
+    /** Turns the rear camera LED flashlight on or off via CameraManager. */
+    fun toggleFlashlight(context: Context, enabled: Boolean): DeviceToolResult {
+        return runCatching {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = cm.cameraIdList.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val isBack = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                hasFlash && isBack
+            } ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return DeviceToolResult("No flashlight hardware found on this device.")
+            cm.setTorchMode(cameraId, enabled)
+            DeviceToolResult("Flashlight turned ${if (enabled) "ON" else "OFF"}.")
+        }.getOrElse { err ->
+            DeviceToolResult("Could not toggle flashlight: ${err.message}")
+        }
+    }
+
+    /** Dispatches system media playback key events (play_pause, next, previous, stop). */
+    fun controlMedia(context: Context, command: String): DeviceToolResult {
+        val cmd = command.trim().lowercase(Locale.US)
+        val keyCode = when (cmd) {
+            "play", "pause", "play_pause", "toggle" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            "next", "skip", "forward" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "previous", "prev", "back", "rewind" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
+            else -> return DeviceToolResult("Unsupported media command '$command'. Use: play_pause, next, previous, stop.")
+        }
+        return runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val now = SystemClock.uptimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            DeviceToolResult("Sent media command: $cmd.")
+        }.getOrElse { err ->
+            DeviceToolResult("Could not control media playback: ${err.message}")
+        }
+    }
+
+    /** Adjusts Android audio stream volume (media, ring, alarm, call) by percent (0-100) or direction (up/down/mute). */
+    fun setVolume(
+        context: Context,
+        stream: String = "media",
+        percent: Int? = null,
+        direction: String = ""
+    ): DeviceToolResult {
+        val streamType = when (stream.trim().lowercase(Locale.US)) {
+            "ring", "ringer", "notification" -> AudioManager.STREAM_RING
+            "alarm" -> AudioManager.STREAM_ALARM
+            "call", "voice" -> AudioManager.STREAM_VOICE_CALL
+            else -> AudioManager.STREAM_MUSIC
+        }
+        return runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val maxVol = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
+            when {
+                percent != null -> {
+                    val clamped = percent.coerceIn(0, 100)
+                    val targetIdx = ((clamped / 100.0) * maxVol).toInt().coerceIn(0, maxVol)
+                    am.setStreamVolume(streamType, targetIdx, AudioManager.FLAG_SHOW_UI)
+                    DeviceToolResult("Set $stream volume to $clamped%.")
+                }
+                direction.equals("up", ignoreCase = true) || direction.equals("raise", ignoreCase = true) -> {
+                    am.adjustStreamVolume(streamType, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    DeviceToolResult("Turned $stream volume up.")
+                }
+                direction.equals("down", ignoreCase = true) || direction.equals("lower", ignoreCase = true) -> {
+                    am.adjustStreamVolume(streamType, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    DeviceToolResult("Turned $stream volume down.")
+                }
+                direction.equals("mute", ignoreCase = true) -> {
+                    am.adjustStreamVolume(streamType, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                    DeviceToolResult("Muted $stream volume.")
+                }
+                direction.equals("unmute", ignoreCase = true) -> {
+                    am.adjustStreamVolume(streamType, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+                    DeviceToolResult("Unmuted $stream volume.")
+                }
+                else -> DeviceToolResult("Specify percent (0-100) or direction (up/down/mute/unmute).")
+            }
+        }.getOrElse { err ->
+            DeviceToolResult("Could not adjust volume: ${err.message}")
+        }
+    }
+
+    /** Opens a specific Android Settings panel (wifi, bluetooth, display, sound, battery, notifications, location, airplane, main). */
+    fun openSystemSettings(context: Context, section: String = "main"): DeviceToolResult {
+        val sec = section.trim().lowercase(Locale.US)
+        val action = when (sec) {
+            "wifi", "wi-fi", "internet" -> Settings.ACTION_WIFI_SETTINGS
+            "bluetooth", "bt" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "display", "brightness", "screen" -> Settings.ACTION_DISPLAY_SETTINGS
+            "sound", "volume", "audio" -> Settings.ACTION_SOUND_SETTINGS
+            "battery", "power" -> Settings.ACTION_BATTERY_SAVER_SETTINGS
+            "notifications", "notification" -> Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
+            "location", "gps" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            "airplane", "flight" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            "apps", "applications" -> Settings.ACTION_APPLICATION_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+        return runCatching {
+            context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            DeviceToolResult("Opened Android ${sec.ifBlank { "system" }} settings.")
+        }.getOrElse { err ->
+            DeviceToolResult("Could not open settings: ${err.message}")
         }
     }
 

@@ -33,7 +33,7 @@ class ModelInstaller(private val context: Context) {
 
     companion object {
         private const val TAG = "BlueOceanModelInstaller"
-        const val DEFAULT_MODEL_EXACT_BYTES: Long = 1_270_808_032L
+        const val DEFAULT_MODEL_EXACT_BYTES: Long = 3_450_277_824L
         const val MIN_VALID_GGUF_BYTES: Long = 200_000_000L
         private const val FREE_SPACE_SAFETY_MARGIN_BYTES: Long = 512L * 1024L * 1024L
     }

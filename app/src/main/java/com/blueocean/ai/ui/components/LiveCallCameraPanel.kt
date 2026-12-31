@@ -1,0 +1,352 @@
+package com.blueocean.ai.ui.components
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.util.Log
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Cameraswitch
+import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.blueocean.ai.assistant.DeviceToolsEngine
+import com.blueocean.ai.ui.theme.BlueOceanColors
+import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Live CameraX viewfinder embedded inside VoiceCallOverlay so users can show BlueOcean
+ * real-world objects, labels, errors, or scenes during a live phone call.
+ *
+ * Features:
+ * - Front / Back camera switch
+ * - Pinch-to-zoom + 1x / 2x / 3x quick zoom pills
+ * - Rear camera torch / flash toggle
+ * - Throttled 100% on-device ML Kit OCR + Vision Labeling (~1.6s cadence + instant Look trigger)
+ */
+@Composable
+fun LiveCallCameraPanel(
+    liveVisionSummary: String,
+    onVisionContextUpdated: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+
+    var useFrontCamera by remember { mutableStateOf(false) }
+    var torchEnabled by remember { mutableStateOf(false) }
+    var zoomRatio by remember { mutableFloatStateOf(1f) }
+    var maxZoomRatio by remember { mutableFloatStateOf(6f) }
+    var minZoomRatio by remember { mutableFloatStateOf(1f) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+
+    val previewView = remember {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+    }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val lastAnalyzeMs = remember { AtomicLong(0L) }
+    val forceNextFrame = remember { AtomicBoolean(true) }
+    val isAnalyzing = remember { AtomicBoolean(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                ProcessCameraProvider.getInstance(context).get().unbindAll()
+            }
+            analysisExecutor.shutdown()
+        }
+    }
+
+    LaunchedEffect(useFrontCamera) {
+        if (useFrontCamera) torchEnabled = false
+        zoomRatio = 1f
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        providerFuture.addListener({
+            runCatching {
+                val provider = providerFuture.get()
+                val selector = if (useFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .build()
+                analysis.setAnalyzer(analysisExecutor) { proxy ->
+                    val now = System.currentTimeMillis()
+                    val forced = forceNextFrame.getAndSet(false)
+                    if (!forced && (now - lastAnalyzeMs.get() < 1600L || isAnalyzing.get())) {
+                        proxy.close()
+                        return@setAnalyzer
+                    }
+                    if (!isAnalyzing.compareAndSet(false, true)) {
+                        proxy.close()
+                        return@setAnalyzer
+                    }
+                    lastAnalyzeMs.set(now)
+                    val bmp = imageProxyToUprightBitmap(proxy)
+                    proxy.close()
+                    if (bmp == null) {
+                        isAnalyzing.set(false)
+                        return@setAnalyzer
+                    }
+                    scope.launch {
+                        try {
+                            val summary = DeviceToolsEngine.analyzeBitmapLive(bmp)
+                            if (summary.isNotBlank()) {
+                                onVisionContextUpdated(summary)
+                            }
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                            isAnalyzing.set(false)
+                        }
+                    }
+                }
+                provider.unbindAll()
+                val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                boundCamera = cam
+                cam.cameraInfo.zoomState.value?.let { zs ->
+                    minZoomRatio = zs.minZoomRatio.coerceAtLeast(0.5f)
+                    maxZoomRatio = zs.maxZoomRatio.coerceAtLeast(1f)
+                }
+                cam.cameraControl.setZoomRatio(1f.coerceIn(minZoomRatio, maxZoomRatio))
+            }.onFailure { err ->
+                Log.w("LiveCallCameraPanel", "CameraX bind failed: ${err.message}")
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
+
+    LaunchedEffect(torchEnabled, boundCamera) {
+        val cam = boundCamera ?: return@LaunchedEffect
+        if (cam.cameraInfo.hasFlashUnit() && !useFrontCamera) {
+            runCatching { cam.cameraControl.enableTorch(torchEnabled) }
+        }
+    }
+
+    val shape = RoundedCornerShape(24.dp)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(340.dp)
+            .clip(shape)
+            .background(Color(0xFF040A16))
+            .border(1.dp, BlueOceanColors.SpecularCyanRim.copy(alpha = 0.65f), shape)
+            .pointerInput(boundCamera, minZoomRatio, maxZoomRatio) {
+                detectTransformGestures { _, _, zoomChange, _ ->
+                    if (zoomChange != 1f) {
+                        val next = (zoomRatio * zoomChange).coerceIn(minZoomRatio, maxZoomRatio)
+                        zoomRatio = next
+                        boundCamera?.cameraControl?.setZoomRatio(next)
+                    }
+                }
+            }
+    ) {
+        AndroidView(
+            factory = { previewView },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Top-left live vision badge
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(12.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xB8040D1E))
+                .border(1.dp, Color(0x4438BDF8), RoundedCornerShape(14.dp))
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF22D3EE))
+            )
+            Text(
+                text = if (liveVisionSummary.isNotBlank()) "Live Vision Active" else "Scanning scene…",
+                color = BlueOceanColors.TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        // Top-right camera controls: Torch + Flip Front/Back + Instant Look
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (!useFrontCamera) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(if (torchEnabled) Color(0xCC0EA5E9) else Color(0xAA040D1E))
+                        .clickable { torchEnabled = !torchEnabled },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                        contentDescription = if (torchEnabled) "Turn off flashlight" else "Turn on flashlight",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xAA040D1E))
+                    .clickable { forceNextFrame.set(true) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CenterFocusStrong,
+                    contentDescription = "Scan frame now",
+                    tint = BlueOceanColors.StarlightCyan,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xAA040D1E))
+                    .clickable { useFrontCamera = !useFrontCamera },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Cameraswitch,
+                    contentDescription = "Switch front and back camera",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // Bottom zoom pills (1x / 2x / 3x) + live detected summary
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color(0x88020714))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf(1f, 2f, 3f).filter { it <= maxZoomRatio + 0.1f }.forEach { preset ->
+                    val active = kotlin.math.abs(zoomRatio - preset) < 0.35f
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (active) Color(0xCC0EA5E9) else Color(0x880C1E3A))
+                            .clickable {
+                                val target = preset.coerceIn(minZoomRatio, maxZoomRatio)
+                                zoomRatio = target
+                                boundCamera?.cameraControl?.setZoomRatio(target)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "${preset.toInt()}x",
+                            color = Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
+            if (liveVisionSummary.isNotBlank()) {
+                Text(
+                    text = liveVisionSummary.replace("\n", " · "),
+                    color = BlueOceanColors.TextPrimary.copy(alpha = 0.88f),
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+private fun imageProxyToUprightBitmap(proxy: ImageProxy): Bitmap? {
+    return runCatching {
+        val raw = proxy.toBitmap()
+        val rot = proxy.imageInfo.rotationDegrees
+        val maxDim = 768f
+        val scale = minOf(1f, maxDim / maxOf(raw.width, raw.height).coerceAtLeast(1))
+        val m = Matrix().apply {
+            if (rot != 0) postRotate(rot.toFloat())
+            if (scale < 1f) postScale(scale, scale)
+        }
+        val transformed = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+        if (transformed !== raw && !raw.isRecycled) raw.recycle()
+        transformed
+    }.getOrNull()
+}

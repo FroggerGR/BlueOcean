@@ -1,6 +1,8 @@
 package com.blueocean.ai.ui
 
 import android.Manifest
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import android.app.Activity
 import android.app.role.RoleManager
 import android.content.Intent
@@ -97,6 +99,7 @@ import com.blueocean.ai.ui.components.OnlinePhotoLightbox
 import com.blueocean.ai.ui.components.SourceCardStrip
 import com.blueocean.ai.ui.components.ImportMemoriesModal
 import com.blueocean.ai.ui.components.SpatialControlPanel
+import com.blueocean.ai.ui.components.OceanBubbleBurst
 import com.blueocean.ai.ui.components.VoiceCallOverlay
 import com.blueocean.ai.ui.motion.rememberGyroParallax
 import com.blueocean.ai.ui.motion.spatialDepthRecede
@@ -237,6 +240,16 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
         viewModel.clearPendingPermission()
     }
 
+    val callCameraPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.setVoiceCallCameraEnabled(true)
+        } else {
+            viewModel.showTransientNotice("Camera permission is required for live call vision.")
+        }
+    }
+
     LaunchedEffect(state.pendingPermissionRequest) {
         val req = state.pendingPermissionRequest ?: return@LaunchedEffect
         val perms = when (req) {
@@ -255,6 +268,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
             }.toTypedArray()
             "calendar", Manifest.permission.READ_CALENDAR -> arrayOf(Manifest.permission.READ_CALENDAR)
             "contacts", Manifest.permission.READ_CONTACTS -> arrayOf(Manifest.permission.READ_CONTACTS)
+            Manifest.permission.CALL_PHONE -> arrayOf(Manifest.permission.CALL_PHONE)
             else -> emptyArray()
         }
         if (perms.isNotEmpty()) {
@@ -941,6 +955,9 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
             }
         }
 
+        // Subtle pelagic micro-bubble burst ONLY on app open and New Chat (dark theme unchanged)
+        OceanBubbleBurst(burstKey = state.bubbleBurstKey)
+
         // Plane 3: Full-Screen Hands-Free Live Voice Call Overlay (Borderless App-Icon Wave + Shrinkable + Live Preview)
         AnimatedVisibility(
             visible = voiceState.isVoiceCallActive && !state.isVoiceCallMinimized,
@@ -964,6 +981,21 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 previewCanvas = latestEntry?.canvasPayload,
                 gyro = gyro,
                 savedArtifactPaths = state.savedArtifactPaths,
+                isCameraEnabled = state.isVoiceCallCameraEnabled,
+                liveCameraVisionSummary = state.liveCallVisionSummary,
+                onToggleCamera = {
+                    if (state.isVoiceCallCameraEnabled) {
+                        viewModel.setVoiceCallCameraEnabled(false)
+                    } else {
+                        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            viewModel.setVoiceCallCameraEnabled(true)
+                        } else {
+                            callCameraPermLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    }
+                },
+                onCameraVisionUpdated = viewModel::updateLiveCallVisionSummary,
                 onMinimizeCall = viewModel::minimizeVoiceCall,
                 onToggleMute = viewModel::toggleVoiceMute,
                 onEndCall = viewModel::endVoiceCall,

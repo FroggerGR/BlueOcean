@@ -3,9 +3,30 @@ project(blueocean_llama LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_BUILD_TYPE Release)
 
 # Enforce 16 KB ELF page alignment (Android 15/16 & Play 2027 compliance)
 add_link_options("-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
+
+# Max-performance ARM64 Snapdragon flags (8 Gen 3 / 8 Elite: dotprod + fp16 + i8mm)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    add_compile_options(-O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16+i8mm -fomit-frame-pointer)
+    set(GGML_CPU_AARCH64 ON CACHE BOOL "" FORCE)
+endif()
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+
+option(BLUEOCEAN_ENABLE_VULKAN "Enable Vulkan GPU offload for Adreno" OFF)
+if(BLUEOCEAN_ENABLE_VULKAN)
+    set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+    add_compile_definitions(GGML_USE_VULKAN=1)
+endif()
 
 set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp")
 add_subdirectory(${LLAMA_DIR} llama_build EXCLUDE_FROM_ALL)

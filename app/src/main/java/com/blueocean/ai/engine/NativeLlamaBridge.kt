@@ -40,6 +40,7 @@ class NativeLlamaBridge {
         const val CAP_LORA_ADAPTERS = 1 shl 4
         const val CAP_EMBEDDINGS = 1 shl 5
         const val CAP_REPEAT_PENALTY = 1 shl 6
+        const val CAP_BIG_CORE_AFFINITY = 1 shl 7
 
         @Volatile
         private var nativeLoaded = false

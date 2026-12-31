@@ -18,13 +18,13 @@ data class ModelSpec(
 
 /**
  * Curated 4-model Snapdragon flagship catalog (Samsung Galaxy S24/S25/S26 Ultra, 8 Gen 3 / 8 Elite):
- * - Default: HauhauCS Qwen3.5-2B Uncensored (fast uncensored daily driver)
+ * - Default: HauhauCS Gemma-4-E2B Uncensored Q4_K_P (2B active / 5B total PLE — 2B speed, 5B brains)
  * - Ultra-Fast Router/Voice: Liquid LFM3-1.7B
  * - 12 GB Flagship: HauhauCS Qwen3.5-4B Uncensored
  * - 16 GB Heavyweight: HauhauCS Qwen3.5-9B Uncensored
  */
 object ModelCatalog {
-    const val BUNDLED_MODEL_ID = "hauhau-qwen3.5-2b-uncensored-q4_k_m"
+    const val BUNDLED_MODEL_ID = "hauhau-gemma4-e2b-uncensored-q4_k_p"
     const val LFM3_FAST_MODEL_ID = "lfm3-1.7b-q4_k_m"
     const val SWARM_ROUTER_MODEL_ID = BUNDLED_MODEL_ID
     const val FLAGSHIP_4B_MODEL_ID = "hauhau-qwen3.5-4b-uncensored-q4_k_m"
@@ -33,15 +33,15 @@ object ModelCatalog {
     val allModels: List<ModelSpec> = listOf(
         ModelSpec(
             id = BUNDLED_MODEL_ID,
-            displayName = "Qwen3.5-2B Uncensored · Q4_K_M",
-            fileName = "Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
-            role = "Default Fast Core (Uncensored)",
-            sizeMb = 1212,
-            exactBytes = 1_270_808_032L,
-            minRamGb = 6,
+            displayName = "Gemma-4-E2B Uncensored · Q4_K_P",
+            fileName = "Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf",
+            role = "Default Flagship Core (2B Active / 5B Total)",
+            sizeMb = 3290,
+            exactBytes = 3_450_277_824L,
+            minRamGb = 8,
             bundledInApk = false,
-            downloadUrl = "https://huggingface.co/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/resolve/main/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
-            summary = "Default HauhauCS Qwen3.5-2B Uncensored: ultra-fast, zero-refusal everyday chat, voice, and tool calling."
+            downloadUrl = "https://huggingface.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive/resolve/main/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf",
+            summary = "Default HauhauCS Gemma-4-E2B Uncensored (0/465 refusals, 2B active / 5B total PLE): blazing 2B speed with 5B intelligence for chat, voice calls, and phone control."
         ),
         ModelSpec(
             id = LFM3_FAST_MODEL_ID,
@@ -59,13 +59,13 @@ object ModelCatalog {
             id = FLAGSHIP_4B_MODEL_ID,
             displayName = "Qwen3.5-4B Uncensored · Q4_K_M",
             fileName = "Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
-            role = "12 GB Flagship Daily Driver",
+            role = "12 GB Flagship Alternative",
             sizeMb = 2582,
             exactBytes = 2_707_513_696L,
             minRamGb = 12,
             bundledInApk = false,
             downloadUrl = "https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/main/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
-            summary = "HauhauCS Qwen3.5-4B Uncensored (0/465 refusals, GPQA-D 75.8, MMLU-Pro 79.1): ideal balance for 12 GB Snapdragon."
+            summary = "HauhauCS Qwen3.5-4B Uncensored (0/465 refusals, GPQA-D 75.8, MMLU-Pro 79.1): dense 4B reasoning for 12 GB Snapdragon."
         ),
         ModelSpec(
             id = FLAGSHIP_9B_MODEL_ID,
@@ -95,8 +95,8 @@ object ModelCatalog {
     /**
      * Returns the lean ordered list of models to provision automatically on first start
      * for this device's RAM tier:
-     * 1) Default HauhauCS Qwen3.5-2B Uncensored · Q4_K_M
-     * 2) Device's flagship primary model (same 2B on 6–12 GB tiers; 9B on 16 GB Elite tier)
+     * 1) Default HauhauCS Gemma-4-E2B Uncensored · Q4_K_P (2B active / 5B total)
+     * 2) Device's flagship primary model (same Gemma-4-E2B on 6–12 GB tiers; 9B on 16 GB Elite tier)
      */
     fun requiredStartupModels(profile: DeviceHardwareProfile): List<ModelSpec> {
         val ordered = LinkedHashMap<String, ModelSpec>()

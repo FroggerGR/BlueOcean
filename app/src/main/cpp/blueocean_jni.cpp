@@ -10,6 +10,10 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include <fstream>
+#include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include "llama.h"
 
@@ -25,6 +29,7 @@ constexpr jint CAP_GBNF_GRAMMAR       = 1 << 3;
 constexpr jint CAP_LORA_ADAPTERS      = 1 << 4;
 constexpr jint CAP_EMBEDDINGS         = 1 << 5;
 constexpr jint CAP_REPEAT_PENALTY     = 1 << 6;
+constexpr jint CAP_BIG_CORE_AFFINITY  = 1 << 7;
 
 std::mutex g_mutex;
 llama_model * g_model = nullptr;
@@ -115,6 +120,37 @@ bool is_cancelled(uint64_t myGenId) {
     return g_cancel_gen_id.load(std::memory_order_acquire) >= myGenId;
 }
 
+// Pin inference thread to Snapdragon Prime + Performance big cores (never LITTLE efficiency cores)
+// by scanning /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq.
+void pin_to_performance_cores(int desiredThreads) {
+    struct CoreFreq { int cpu; long freq; };
+    std::vector<CoreFreq> cores;
+    long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpus <= 0 || ncpus > 64) ncpus = 8;
+    for (int i = 0; i < static_cast<int>(ncpus); ++i) {
+        std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq";
+        std::ifstream f(path);
+        long freq = 0;
+        if (f.is_open()) {
+            f >> freq;
+        }
+        cores.push_back({i, freq});
+    }
+    std::sort(cores.begin(), cores.end(), [](const CoreFreq & a, const CoreFreq & b) {
+        if (a.freq != b.freq) return a.freq > b.freq;
+        return a.cpu > b.cpu;
+    });
+    int keep = std::max(2, std::min(desiredThreads, static_cast<int>(cores.size())));
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    for (int i = 0; i < keep; ++i) {
+        CPU_SET(cores[i].cpu, &mask);
+    }
+    sched_setaffinity(0, sizeof(mask), &mask);
+    setpriority(PRIO_PROCESS, 0, -8);
+}
+
+
 bool load_model_internal(const std::string & modelPath,
                          int nCtx,
                          int nThreads,
@@ -164,8 +200,11 @@ bool load_model_internal(const std::string & modelPath,
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
     cparams.n_batch = static_cast<uint32_t>(nBatch > 64 ? nBatch : 512);
+    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 256);
     cparams.n_threads = nThreads > 0 ? nThreads : 4;
     cparams.n_threads_batch = cparams.n_threads;
+    cparams.offload_kqv = (mparams.n_gpu_layers > 0);
+    pin_to_performance_cores(cparams.n_threads);
 
     bool enableFa = flashAttn || kvCacheType > 0;
     cparams.flash_attn_type = enableFa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
@@ -216,6 +255,7 @@ int generate_stream_internal(JNIEnv * env,
         return -2;
     }
 
+    pin_to_performance_cores(static_cast<int>(llama_n_threads(g_ctx)));
     const uint64_t myGenId = g_active_gen_id.fetch_add(1, std::memory_order_acq_rel) + 1;
 
     jclass cbClass = env->GetObjectClass(callbackObj);
@@ -405,7 +445,7 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeInitBackend(JNIEnv *, jobje
 JNIEXPORT jint JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetCapabilities(JNIEnv *, jobject) {
     jint caps = CAP_FLASH_ATTN | CAP_KV_Q8_0 | CAP_GBNF_GRAMMAR |
-                CAP_LORA_ADAPTERS | CAP_EMBEDDINGS | CAP_REPEAT_PENALTY;
+                CAP_LORA_ADAPTERS | CAP_EMBEDDINGS | CAP_REPEAT_PENALTY | CAP_BIG_CORE_AFFINITY;
 #if defined(GGML_USE_VULKAN)
     caps |= CAP_VULKAN_GPU;
 #endif

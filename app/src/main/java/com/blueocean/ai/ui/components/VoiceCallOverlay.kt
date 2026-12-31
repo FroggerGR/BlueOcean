@@ -33,6 +33,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -86,6 +88,10 @@ fun VoiceCallOverlay(
     gyro: GyroParallax = GyroParallax(),
     savedArtifactPaths: Set<String> = emptySet(),
     onMinimizeCall: () -> Unit = {},
+    isCameraEnabled: Boolean = false,
+    liveCameraVisionSummary: String = "",
+    onToggleCamera: () -> Unit = {},
+    onCameraVisionUpdated: (String) -> Unit = {},
     onToggleMute: () -> Unit,
     onEndCall: () -> Unit,
     onDismissPreview: () -> Unit = {},
@@ -99,9 +105,11 @@ fun VoiceCallOverlay(
     modifier: Modifier = Modifier
 ) {
     val liveStatus = when {
-        voiceState.isMuted -> "Muted"
+        voiceState.isSpeaking && voiceState.isMuted -> "Speaking · Mic muted"
         voiceState.isSpeaking -> "Speaking"
+        isGenerating && voiceState.isMuted -> "Thinking… · Mic muted"
         isGenerating -> "Thinking…"
+        voiceState.isMuted -> "Mic muted"
         voiceState.isListening -> "Listening…"
         else -> voiceState.statusText.ifBlank { "Listening…" }
     }
@@ -216,13 +224,21 @@ fun VoiceCallOverlay(
                 },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            AppIconVoiceWave(
-                voiceState = voiceState,
-                isGenerating = isGenerating,
-                modifier = Modifier
-                    .size(if (showWorkspacePreview) 136.dp else 184.dp)
-                    .align(Alignment.CenterHorizontally)
-            )
+            if (isCameraEnabled) {
+                LiveCallCameraPanel(
+                    liveVisionSummary = liveCameraVisionSummary,
+                    onVisionContextUpdated = onCameraVisionUpdated,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            } else {
+                AppIconVoiceWave(
+                    voiceState = voiceState,
+                    isGenerating = isGenerating,
+                    modifier = Modifier
+                        .size(if (showWorkspacePreview) 136.dp else 184.dp)
+                        .align(Alignment.CenterHorizontally)
+                )
+            }
 
             if (!showWorkspacePreview) {
                 Spacer(Modifier.height(22.dp))
@@ -279,14 +295,43 @@ fun VoiceCallOverlay(
             )
         }
 
-        // Minimal bottom controls: Mute + End Call ONLY
+        // Bottom controls: Live Camera + Mic-Only Mute + End Call
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(28.dp),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(if (isCameraEnabled) Color(0x550EA5E9) else Color(0x880C1E3A))
+                        .border(
+                            1.dp,
+                            if (isCameraEnabled) Color(0xFF38BDF8) else BlueOceanColors.SpecularCyanRim,
+                            CircleShape
+                        )
+                        .clickable { onToggleCamera() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isCameraEnabled) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
+                        contentDescription = if (isCameraEnabled) "Turn camera off" else "Turn camera on",
+                        tint = if (isCameraEnabled) BlueOceanColors.StarlightCyan else BlueOceanColors.TextPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (isCameraEnabled) "Cam On" else "Camera",
+                    color = BlueOceanColors.TextMuted,
+                    fontSize = 11.5.sp
+                )
+            }
+
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(
                     modifier = Modifier
@@ -358,9 +403,10 @@ fun MiniVoiceCallBar(
 ) {
     val pillShape = RoundedCornerShape(24.dp)
     val statusLabel = when {
-        voiceState.isMuted -> "Muted"
+        voiceState.isSpeaking && voiceState.isMuted -> "Speaking · Mic muted"
         voiceState.isSpeaking -> "Speaking…"
         isGenerating -> "Thinking…"
+        voiceState.isMuted -> "Mic muted"
         voiceState.isListening -> "Listening…"
         else -> "Live Call"
     }
