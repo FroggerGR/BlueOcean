@@ -488,7 +488,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             setPadding(dp(14), dp(10), dp(14), dp(10))
         }
 
-        // Top compact header strip: subtle glowing dot + context pill + minimal action pills
+        // Top compact header strip: glowing dot + active app context + close button
         val topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -507,9 +507,9 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         topRow.addView(statusDot)
 
         val badge = TextView(context).apply {
-            text = "Ready"
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            text = "BlueOcean Assistant"
+            setTextColor(Color.parseColor("#BAE6FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -517,14 +517,31 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         screenBadgeView = badge
         topRow.addView(badge)
 
-        topRow.addView(makeGlassChip("◎ Circle", "#2638BDF8", "#E0F2FE") {
-            startCircleToSearchMode()
-        })
-        topRow.addView(makeGlassChip("Screen", "#1FFFFFFF", "#E2E8F0") {
-            runAssistantQuery("Analyze what is on my screen right now and summarize the key points.")
+        topRow.addView(makeIconCircleButton(android.R.drawable.ic_menu_close_clear_cancel, "#1AFFFFFF", "#94A3B8") {
+            dismissWithAnimation()
         }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
 
-        topRow.addView(makeGlassChip("Live", "#330284C7", "#BAE6FD") {
+        contentCol.addView(topRow)
+
+        // Scrollable action strip: guarantees Circle to Search, Screen, Live Call, Open App never squeeze or clip
+        val actionChipsScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val actionChipsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        actionChipsRow.addView(makeGlassChip("◎ Circle to Search", "#2E38BDF8", "#E0F2FE") {
+            startCircleToSearchMode()
+        })
+        actionChipsRow.addView(makeGlassChip("Analyze Screen", "#1FFFFFFF", "#E2E8F0") {
+            runAssistantQuery("Analyze what is on my screen right now and summarize the key points.")
+        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
+        actionChipsRow.addView(makeGlassChip("Live Voice Call", "#330284C7", "#BAE6FD") {
             val intent = Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(EXTRA_LAUNCH_VOICE_CALL, true)
@@ -532,20 +549,15 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             context.startActivity(intent)
             finish()
         }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
-
-        topRow.addView(makeGlassChip("App", "#1FFFFFFF", "#CBD5E1") {
+        actionChipsRow.addView(makeGlassChip("Open App", "#1FFFFFFF", "#CBD5E1") {
             val intent = Intent(context, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             context.startActivity(intent)
             finish()
         }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
-
-        topRow.addView(makeIconCircleButton(android.R.drawable.ic_menu_close_clear_cancel, "#1AFFFFFF", "#94A3B8") {
-            dismissWithAnimation()
-        }.apply { (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(6) })
-
-        contentCol.addView(topRow)
+        actionChipsScroll.addView(actionChipsRow)
+        contentCol.addView(actionChipsScroll)
 
         // Circle-to-Search preview card (hidden until user circles something)
         val circleCard = LinearLayout(context).apply {
@@ -1287,6 +1299,34 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                         val nextStart = PromptBuilder.assistantTurnStartToken(overlayTemplate, preOpenThink = false)
                         currentPrompt = currentPrompt + com.blueocean.ai.engine.AgentTurnPipeline.sanitizeRawTurnForToolContinuation(rawRound) + turnEnd +
                             ToolCallEngine.formatToolResponsesTurn(results, overlayTemplate) + nextStart
+                    }
+                    if (finalClean.isBlank()) {
+                        val directPrompt = PromptBuilder.buildChatPrompt(
+                            userQuery = query,
+                            thinkingLevel = ThinkingLevel.OFF,
+                            sessionMode = SessionMode.CHAT,
+                            sourcesBlock = sourcesBlock,
+                            screenContext = screenCtx,
+                            chatTemplate = overlayTemplate,
+                            enableTools = false,
+                            customPersona = customPersona,
+                            memoriesBlock = memoriesBlock
+                        )
+                        val recoverAcc = StringBuilder()
+                        BlueOceanCoreRuntime.withInteractivePriority {
+                            BlueOceanCoreRuntime.llamaBridge.generateStream(
+                                prompt = directPrompt,
+                                maxTokens = 480,
+                                temperature = ThinkingLevel.OFF.temperature,
+                                topP = ThinkingLevel.OFF.topP,
+                                topK = ThinkingLevel.OFF.topK
+                            ).collect { ev ->
+                                if (ev.piece.isNotEmpty()) recoverAcc.append(ev.piece)
+                            }
+                        }
+                        val recoverRaw = recoverAcc.toString()
+                        finalClean = ResponseCleaner.cleanForFinal(recoverRaw, thinkingPreOpened = false)
+                            .ifBlank { ResponseCleaner.extractLooseFallback(recoverRaw, thinkingPreOpened = false) }
                     }
                 }.onFailure { err ->
                     withContext(Dispatchers.Main.immediate) {

@@ -13,7 +13,8 @@ enum class SnapdragonGen(
     val supportsInt2Fp8: Boolean,
     val hasBaseSmeOnlyGuard: Boolean,
     val optimalDecodeThreads: Int,
-    val optimalBatchSize: Int
+    val optimalBatchSize: Int,
+    val optimalBatchThreads: Int = 8
 ) {
     SD_8_GEN_3(
         marketingName = "Snapdragon 8 Gen 3",
@@ -23,7 +24,8 @@ enum class SnapdragonGen(
         supportsInt2Fp8 = false,
         hasBaseSmeOnlyGuard = false,
         optimalDecodeThreads = 6,
-        optimalBatchSize = 512
+        optimalBatchSize = 512,
+        optimalBatchThreads = 8
     ),
     SD_8_ELITE(
         marketingName = "Snapdragon 8 Elite",
@@ -33,7 +35,8 @@ enum class SnapdragonGen(
         supportsInt2Fp8 = false,
         hasBaseSmeOnlyGuard = false,
         optimalDecodeThreads = 6,
-        optimalBatchSize = 512
+        optimalBatchSize = 768,
+        optimalBatchThreads = 8
     ),
     SD_8_ELITE_GEN_5(
         marketingName = "Snapdragon 8 Elite Gen 5",
@@ -43,7 +46,8 @@ enum class SnapdragonGen(
         supportsInt2Fp8 = true,
         hasBaseSmeOnlyGuard = true,
         optimalDecodeThreads = 6,
-        optimalBatchSize = 1024
+        optimalBatchSize = 1024,
+        optimalBatchThreads = 8
     ),
     SD_8_ELITE_GEN_6(
         marketingName = "Snapdragon 8 Elite Gen 6",
@@ -53,7 +57,8 @@ enum class SnapdragonGen(
         supportsInt2Fp8 = true,
         hasBaseSmeOnlyGuard = true,
         optimalDecodeThreads = 6,
-        optimalBatchSize = 1024
+        optimalBatchSize = 1024,
+        optimalBatchThreads = 8
     ),
     SD_8_ELITE_EXTREME_GEN_6(
         marketingName = "Snapdragon 8 Elite Extreme Gen 6",
@@ -63,7 +68,8 @@ enum class SnapdragonGen(
         supportsInt2Fp8 = true,
         hasBaseSmeOnlyGuard = true,
         optimalDecodeThreads = 8,
-        optimalBatchSize = 1024
+        optimalBatchSize = 1024,
+        optimalBatchThreads = 8
     ),
     GENERIC_ARM64(
         marketingName = "ARM64 Flagship",
@@ -73,7 +79,8 @@ enum class SnapdragonGen(
         supportsInt2Fp8 = false,
         hasBaseSmeOnlyGuard = false,
         optimalDecodeThreads = 4,
-        optimalBatchSize = 512
+        optimalBatchSize = 512,
+        optimalBatchThreads = 6
     )
 }
 

@@ -26,12 +26,14 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,6 +42,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -316,11 +319,12 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
             paused = state.thermalBand.pauseAmbientShader
         )
 
-        // Plane 1: True Full-Screen Reading Canvas (status bar hidden, no top gap)
+        // Plane 1: True Full-Screen Reading Canvas (cutout-safe, edge-to-edge)
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .spatialDepthRecede(receded = isOverlayOpen, gyro = gyro)
+                .displayCutoutPadding()
                 .navigationBarsPadding()
                 .imePadding()
         ) {
@@ -328,7 +332,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 10.dp),
+                    .padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -507,6 +511,34 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                 color = BlueOceanColors.CeruleanGlow,
                                 trackColor = Color(0x331D4ED8)
                             )
+                        } else if (!state.isInitializingModel) {
+                            Spacer(Modifier.height(22.dp))
+                            val starters = listOf(
+                                "What happened in AI news today?",
+                                "Turn on flashlight",
+                                "Build an interactive solar system",
+                                "Help me brainstorm ideas"
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                starters.forEach { sample ->
+                                    Text(
+                                        text = sample,
+                                        color = BlueOceanColors.TextPrimary.copy(alpha = 0.88f),
+                                        fontSize = 12.sp,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(Color(0x880B1C38))
+                                            .border(1.dp, Color(0x3838BDF8), RoundedCornerShape(16.dp))
+                                            .clickable { viewModel.submitQuery(sample) }
+                                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -536,7 +568,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                 SwarmWorkerStrip(workers = entry.swarmWorkers)
                             }
                             if (entry.sources.isNotEmpty()) {
-                                Spacer(Modifier.height(12.dp))
+                                Spacer(Modifier.height(10.dp))
                                 SourceCardStrip(
                                     sources = entry.sources,
                                     gyro = gyro,
@@ -545,14 +577,18 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                             }
                             val entryPhotos = entry.photos.ifEmpty { listOfNotNull(entry.heroPhoto) }
                             if (entryPhotos.isNotEmpty()) {
-                                Spacer(Modifier.height(12.dp))
+                                Spacer(Modifier.height(10.dp))
                                 OnlinePhotoGallery(
                                     photos = entryPhotos,
                                     gyro = gyro,
                                     onTapPhoto = { viewModel.peekPhoto(it) }
                                 )
                             }
-                            Spacer(Modifier.height(14.dp))
+                            val hasPreAnswerStrip = entry.statusLine.isNotBlank() ||
+                                entry.swarmWorkers.isNotEmpty() ||
+                                entry.sources.isNotEmpty() ||
+                                entryPhotos.isNotEmpty()
+                            Spacer(Modifier.height(if (hasPreAnswerStrip) 12.dp else 6.dp))
                             val (cleanedAnswerText, inlineWidgets) = remember(entry.answer) {
                                 InlineWidgetEngine.extractAndStrip(entry.answer)
                             }
@@ -583,6 +619,9 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                 val clipboard = LocalClipboardManager.current
                                 Spacer(Modifier.height(10.dp))
                                 Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {

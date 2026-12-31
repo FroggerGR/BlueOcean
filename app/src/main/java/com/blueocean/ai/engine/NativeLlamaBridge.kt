@@ -41,6 +41,7 @@ class NativeLlamaBridge {
         const val CAP_EMBEDDINGS = 1 shl 5
         const val CAP_REPEAT_PENALTY = 1 shl 6
         const val CAP_BIG_CORE_AFFINITY = 1 shl 7
+        const val CAP_KLEIDIAI = 1 shl 8
 
         @Volatile
         private var nativeLoaded = false
@@ -64,6 +65,7 @@ class NativeLlamaBridge {
     external fun nativeGetCapabilities(): Int
     external fun nativeGetSystemInfo(): String
     external fun nativeGetLastKvPrefixHits(): Int
+    external fun nativeUpdateThreads(nThreads: Int, nThreadsBatch: Int)
     external fun nativeLoadModel(
         modelPath: String,
         nCtx: Int,
@@ -139,6 +141,14 @@ class NativeLlamaBridge {
             runCatching { nativeGetLastKvPrefixHits() }.getOrDefault(0)
         } else {
             0
+        }
+    }
+
+    fun updateThreads(nThreads: Int, nThreadsBatch: Int) {
+        if (ensureLoaded()) {
+            runCatching {
+                nativeUpdateThreads(nThreads.coerceAtLeast(2), nThreadsBatch.coerceAtLeast(nThreads))
+            }
         }
     }
 

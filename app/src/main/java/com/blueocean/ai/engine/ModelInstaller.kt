@@ -160,14 +160,19 @@ class ModelInstaller(private val context: Context) {
         }
 
         val assetPath = spec.assetPath
-        val hasAsset = assetPath != null && runCatching {
-            context.assets.open(assetPath).use { true }
-        }.getOrDefault(false)
+        val openedAssetPath = if (assetPath != null && runCatching {
+                context.assets.open(assetPath).use { true }
+            }.getOrDefault(false)
+        ) {
+            assetPath
+        } else {
+            null
+        }
 
-        if (hasAsset && assetPath != null) {
+        if (openedAssetPath != null) {
             val tmp = File(modelsDir(), "${spec.fileName}.part")
             val expectedBytes = spec.exactBytes
-            context.assets.open(assetPath).use { input ->
+            context.assets.open(openedAssetPath).use { input ->
                 FileOutputStream(tmp).use { output ->
                     val buf = ByteArray(256 * 1024)
                     var copied = 0L

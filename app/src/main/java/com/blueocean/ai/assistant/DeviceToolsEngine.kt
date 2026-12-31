@@ -385,14 +385,17 @@ object DeviceToolsEngine {
             }
     }
 
-    private suspend fun runMlKitLabels(image: InputImage): List<String> = suspendCancellableCoroutine { cont ->
-        val opts = ImageLabelerOptions.Builder().setConfidenceThreshold(0.55f).build()
+    private suspend fun runMlKitLabels(
+        image: InputImage,
+        includeConfidence: Boolean = true
+    ): List<String> = suspendCancellableCoroutine { cont ->
+        val opts = ImageLabelerOptions.Builder().setConfidenceThreshold(0.58f).build()
         val labeler = ImageLabeling.getClient(opts)
         labeler.process(image)
             .addOnSuccessListener { labels ->
                 runCatching { labeler.close() }
                 val out = labels.sortedByDescending { it.confidence }.take(8).map {
-                    "${it.text} (${(it.confidence * 100).toInt()}%)"
+                    if (includeConfidence) "${it.text} (${(it.confidence * 100).toInt()}%)" else it.text
                 }
                 if (cont.isActive) cont.resume(out)
             }
@@ -714,12 +717,12 @@ object DeviceToolsEngine {
     suspend fun analyzeBitmapLive(bitmap: Bitmap): String = withContext(Dispatchers.IO) {
         val input = InputImage.fromBitmap(bitmap, 0)
         val ocr = runMlKitOcr(input)
-        val labels = runMlKitLabels(input)
+        val labels = runMlKitLabels(input, includeConfidence = false)
         buildString {
-            if (labels.isNotEmpty()) append("Objects: ${labels.take(5).joinToString(", ")}")
+            if (labels.isNotEmpty()) append("Seen in frame: ${labels.take(5).joinToString(", ")}")
             if (ocr.isNotBlank()) {
                 if (isNotEmpty()) append("\n")
-                append("Text: ${ocr.replace("\n", " ").take(400)}")
+                append("Visible text: ${ocr.replace("\n", " ").take(400)}")
             }
         }.trim()
     }
@@ -730,7 +733,7 @@ object DeviceToolsEngine {
     suspend fun extractVisualSearchSignals(bitmap: Bitmap): Pair<String, List<String>> = withContext(Dispatchers.IO) {
         val input = InputImage.fromBitmap(bitmap, 0)
         val ocr = runMlKitOcr(input)
-        val labels = runMlKitLabels(input).map { it.substringBefore(" (").trim() }.filter { it.isNotBlank() }
+        val labels = runMlKitLabels(input, includeConfidence = false).filter { it.isNotBlank() }
         ocr to labels
     }
 

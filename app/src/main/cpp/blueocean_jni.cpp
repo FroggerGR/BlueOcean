@@ -16,6 +16,12 @@
 #include <unistd.h>
 
 #include "llama.h"
+#if defined(__has_include)
+#  if __has_include("ggml-cpu.h")
+#    include "ggml-cpu.h"
+#    define BLUEOCEAN_HAS_GGML_THREADPOOL 1
+#  endif
+#endif
 
 #define LOG_TAG "BlueOceanJNI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -30,10 +36,15 @@ constexpr jint CAP_LORA_ADAPTERS      = 1 << 4;
 constexpr jint CAP_EMBEDDINGS         = 1 << 5;
 constexpr jint CAP_REPEAT_PENALTY     = 1 << 6;
 constexpr jint CAP_BIG_CORE_AFFINITY  = 1 << 7;
+constexpr jint CAP_KLEIDIAI           = 1 << 8;
 
 std::mutex g_mutex;
 llama_model * g_model = nullptr;
 llama_context * g_ctx = nullptr;
+#ifdef BLUEOCEAN_HAS_GGML_THREADPOOL
+ggml_threadpool * g_threadpool_decode = nullptr;
+ggml_threadpool * g_threadpool_batch = nullptr;
+#endif
 std::vector<llama_token> g_kv_tokens;
 std::unordered_set<llama_adapter_lora *> g_loaded_loras;
 std::atomic<uint64_t> g_active_gen_id{0};
@@ -55,9 +66,22 @@ void free_locked() {
     g_last_kv_prefix_hits = 0;
     if (g_ctx != nullptr) {
         llama_set_adapters_lora(g_ctx, nullptr, 0, nullptr);
+#ifdef BLUEOCEAN_HAS_GGML_THREADPOOL
+        llama_detach_threadpool(g_ctx);
+#endif
         llama_free(g_ctx);
         g_ctx = nullptr;
     }
+#ifdef BLUEOCEAN_HAS_GGML_THREADPOOL
+    if (g_threadpool_decode != nullptr) {
+        ggml_threadpool_free(g_threadpool_decode);
+        g_threadpool_decode = nullptr;
+    }
+    if (g_threadpool_batch != nullptr) {
+        ggml_threadpool_free(g_threadpool_batch);
+        g_threadpool_batch = nullptr;
+    }
+#endif
     for (llama_adapter_lora * adapter : g_loaded_loras) {
         if (adapter != nullptr) {
             llama_adapter_lora_free(adapter);
@@ -122,11 +146,18 @@ bool is_cancelled(uint64_t myGenId) {
 
 // Pin inference thread to Snapdragon Prime + Performance big cores (never LITTLE efficiency cores)
 // by scanning /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq.
-void pin_to_performance_cores(int desiredThreads) {
+struct CoreTopology {
+    std::vector<int> rankedCpus;
+    int nonLittleCount = 4;
+    int totalCount = 8;
+};
+
+CoreTopology detect_core_topology() {
     struct CoreFreq { int cpu; long freq; };
     std::vector<CoreFreq> cores;
     long ncpus = sysconf(_SC_NPROCESSORS_CONF);
     if (ncpus <= 0 || ncpus > 64) ncpus = 8;
+    long maxFreq = 0;
     for (int i = 0; i < static_cast<int>(ncpus); ++i) {
         std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq";
         std::ifstream f(path);
@@ -134,17 +165,33 @@ void pin_to_performance_cores(int desiredThreads) {
         if (f.is_open()) {
             f >> freq;
         }
+        if (freq > maxFreq) maxFreq = freq;
         cores.push_back({i, freq});
     }
     std::sort(cores.begin(), cores.end(), [](const CoreFreq & a, const CoreFreq & b) {
         if (a.freq != b.freq) return a.freq > b.freq;
         return a.cpu > b.cpu;
     });
-    int keep = std::max(2, std::min(desiredThreads, static_cast<int>(cores.size())));
+    CoreTopology topo;
+    topo.totalCount = static_cast<int>(cores.size());
+    int nonLittle = 0;
+    for (const auto & c : cores) {
+        topo.rankedCpus.push_back(c.cpu);
+        if (maxFreq <= 0 || c.freq >= (maxFreq * 55) / 100) {
+            nonLittle++;
+        }
+    }
+    topo.nonLittleCount = std::max(2, nonLittle);
+    return topo;
+}
+
+void pin_to_performance_cores(int desiredThreads) {
+    const CoreTopology topo = detect_core_topology();
+    int keep = std::max(2, std::min(desiredThreads, static_cast<int>(topo.rankedCpus.size())));
     cpu_set_t mask;
     CPU_ZERO(&mask);
     for (int i = 0; i < keep; ++i) {
-        CPU_SET(cores[i].cpu, &mask);
+        CPU_SET(topo.rankedCpus[i], &mask);
     }
     sched_setaffinity(0, sizeof(mask), &mask);
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -8);
@@ -196,12 +243,16 @@ bool load_model_internal(const std::string & modelPath,
         return false;
     }
 
+    const CoreTopology topo = detect_core_topology();
+    const int decodeThreads = std::max(2, std::min(nThreads > 0 ? nThreads : 4, topo.nonLittleCount));
+    const int batchThreads = std::max(decodeThreads, std::min(8, topo.totalCount));
+
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
     cparams.n_batch = static_cast<uint32_t>(nBatch > 64 ? nBatch : 512);
-    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 256);
-    cparams.n_threads = nThreads > 0 ? nThreads : 4;
-    cparams.n_threads_batch = cparams.n_threads;
+    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 512);
+    cparams.n_threads = decodeThreads;
+    cparams.n_threads_batch = batchThreads;
     cparams.offload_kqv = (mparams.n_gpu_layers > 0);
     pin_to_performance_cores(cparams.n_threads);
 
@@ -228,7 +279,36 @@ bool load_model_internal(const std::string & modelPath,
         return false;
     }
 
-    LOGI("Model loaded cleanly into native memory");
+#ifdef BLUEOCEAN_HAS_GGML_THREADPOOL
+    ggml_threadpool_params tppDecode = ggml_threadpool_params_default(decodeThreads);
+    std::memset(tppDecode.cpumask, 0, sizeof(tppDecode.cpumask));
+    for (int i = 0; i < decodeThreads && i < static_cast<int>(topo.rankedCpus.size()); ++i) {
+        int cpu = topo.rankedCpus[i];
+        if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppDecode.cpumask[cpu] = true;
+    }
+    tppDecode.strict_cpu = true;
+    tppDecode.poll = 50;
+    tppDecode.prio = GGML_SCHED_PRIO_HIGH;
+    g_threadpool_decode = ggml_threadpool_new(&tppDecode);
+
+    ggml_threadpool_params tppBatch = ggml_threadpool_params_default(batchThreads);
+    std::memset(tppBatch.cpumask, 0, sizeof(tppBatch.cpumask));
+    for (int i = 0; i < batchThreads && i < static_cast<int>(topo.rankedCpus.size()); ++i) {
+        int cpu = topo.rankedCpus[i];
+        if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppBatch.cpumask[cpu] = true;
+    }
+    tppBatch.strict_cpu = false;
+    tppBatch.poll = 50;
+    tppBatch.prio = GGML_SCHED_PRIO_HIGH;
+    g_threadpool_batch = ggml_threadpool_new(&tppBatch);
+
+    if (g_threadpool_decode != nullptr || g_threadpool_batch != nullptr) {
+        llama_attach_threadpool(g_ctx, g_threadpool_decode, g_threadpool_batch);
+    }
+#endif
+
+    LOGI("Model loaded cleanly (decode_threads=%d, batch_threads=%d, n_ubatch=%u)",
+         decodeThreads, batchThreads, cparams.n_ubatch);
     return true;
 }
 
@@ -381,7 +461,38 @@ int generate_stream_internal(JNIEnv * env,
     int generated = 0;
     std::string utf8Buf;
     std::vector<char> pieceBuf(256);
+    static const char * kStopSeqs[] = {
+        "<turn|>", "<|im_end|>", "<|eot_id|>", "<end_of_turn>",
+        "<|end_of_text|>", "<|endoftext|>", "<|turn>user", "<start_of_turn>user"
+    };
 
+    auto find_earliest_stop = [&](const std::string & buf, size_t & outPos) -> bool {
+        outPos = std::string::npos;
+        for (const char * seq : kStopSeqs) {
+            size_t pos = buf.find(seq);
+            if (pos != std::string::npos && (outPos == std::string::npos || pos < outPos)) {
+                outPos = pos;
+            }
+        }
+        return outPos != std::string::npos;
+    };
+
+    auto longest_stop_prefix_suffix = [&](const std::string & buf) -> size_t {
+        size_t best = 0;
+        for (const char * seq : kStopSeqs) {
+            const size_t slen = std::strlen(seq);
+            const size_t maxCheck = std::min(slen - 1, buf.size());
+            for (size_t k = maxCheck; k > best; --k) {
+                if (buf.compare(buf.size() - k, k, seq, k) == 0) {
+                    best = k;
+                    break;
+                }
+            }
+        }
+        return best;
+    };
+
+    bool hitStringStop = false;
     while (generated < maxTokens && !is_cancelled(myGenId)) {
         if (g_kv_tokens.size() >= nCtx - 4) {
             break;
@@ -400,7 +511,21 @@ int generate_stream_internal(JNIEnv * env,
         }
         if (n > 0) {
             utf8Buf.append(pieceBuf.data(), static_cast<size_t>(n));
-            size_t readyLen = complete_utf8_prefix_len(utf8Buf);
+            size_t stopPos = std::string::npos;
+            if (find_earliest_stop(utf8Buf, stopPos)) {
+                if (stopPos > 0) {
+                    size_t readyLen = complete_utf8_prefix_len(utf8Buf.substr(0, stopPos));
+                    if (readyLen > 0) {
+                        emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), readyLen);
+                    }
+                }
+                utf8Buf.clear();
+                hitStringStop = true;
+                break;
+            }
+            const size_t holdback = longest_stop_prefix_suffix(utf8Buf);
+            const size_t avail = utf8Buf.size() > holdback ? (utf8Buf.size() - holdback) : 0;
+            size_t readyLen = avail > 0 ? complete_utf8_prefix_len(utf8Buf.substr(0, avail)) : 0;
             if (readyLen > 0) {
                 if (!emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), readyLen)) {
                     g_cancel_gen_id.store(myGenId, std::memory_order_release);
@@ -420,8 +545,13 @@ int generate_stream_internal(JNIEnv * env,
         generated++;
     }
 
-    if (!utf8Buf.empty()) {
-        emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), utf8Buf.size());
+    if (!hitStringStop && !utf8Buf.empty()) {
+        size_t stopPos = std::string::npos;
+        size_t emitCap = find_earliest_stop(utf8Buf, stopPos) ? stopPos : utf8Buf.size();
+        size_t safeLen = emitCap > 0 ? complete_utf8_prefix_len(utf8Buf.substr(0, emitCap)) : 0;
+        if (safeLen > 0) {
+            emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), safeLen);
+        }
     }
 
     return generated;
@@ -448,7 +578,22 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetCapabilities(JNIEnv *, j
 #if defined(GGML_USE_VULKAN)
     caps |= CAP_VULKAN_GPU;
 #endif
+#if defined(GGML_USE_KLEIDIAI)
+    caps |= CAP_KLEIDIAI;
+#endif
     return caps;
+}
+
+JNIEXPORT void JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeUpdateThreads(
+        JNIEnv *, jobject, jint nThreads, jint nThreadsBatch) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_ctx != nullptr) {
+        const int t = std::max(2, static_cast<int>(nThreads));
+        const int tb = std::max(t, static_cast<int>(nThreadsBatch));
+        llama_set_n_threads(g_ctx, t, tb);
+        pin_to_performance_cores(t);
+    }
 }
 
 JNIEXPORT jstring JNICALL

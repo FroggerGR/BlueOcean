@@ -92,6 +92,21 @@ object BlueOceanCoreRuntime {
         return thermalController?.effectiveThreads(base) ?: base
     }
 
+    private fun computeEffectiveBatchThreads(profile: DeviceHardwareProfile): Int {
+        val base = profile.generation.optimalBatchThreads
+        return thermalController?.effectiveThreads(base) ?: base
+    }
+
+    fun syncThermalThreads(context: Context) {
+        val profile = hardwareProfile(context)
+        if (llamaBridge.isModelLoaded()) {
+            llamaBridge.updateThreads(
+                nThreads = computeEffectiveThreads(profile),
+                nThreadsBatch = computeEffectiveBatchThreads(profile)
+            )
+        }
+    }
+
     /** Atomically cancels active generation only if [expectedOwner] currently owns the engine. */
     fun cancelIfOwner(expectedOwner: InferenceOwner): Boolean {
         if (ownerRef.get() == expectedOwner) {

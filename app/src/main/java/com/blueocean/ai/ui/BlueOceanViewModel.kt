@@ -273,6 +273,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             thermalController.band.collect { band ->
                 _uiState.update { it.copy(thermalBand = band) }
+                BlueOceanCoreRuntime.syncThermalThreads(appContext)
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -993,6 +994,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     status = "Phone action · instant",
                     tps = 0.0
                 )
+                voiceTurnGenerating.set(false)
                 voiceEngine.enqueueSentence(reply, isParagraphBreakAfter = false)
                 voiceEngine.markSpokenTurnComplete()
                 return@launch
@@ -1005,9 +1007,13 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 WebSearchEngine.isPhotoQuery(spokenQuery)
             val isTimeSensitiveOrig = WebSearchEngine.isTimeSensitiveQuery(spokenQuery)
             val searchNeed = WebSearchEngine.classifySearchNeed(spokenQuery)
+            val isCameraVisualQuestion = state.isVoiceCallCameraEnabled &&
+                state.liveCallVisionSummary.isNotBlank() &&
+                !isPhotoLookup &&
+                searchNeed != SearchDecision.AUTO_SEARCH
             // Keep Voice Call ultra-fast (1 LLM pass, warm KV cache): use deterministic AUTO_SEARCH
             // rather than running a separate planner LLM pass that busts the KV cache before speech.
-            val webCtx = if (isPhotoLookup || searchNeed == SearchDecision.AUTO_SEARCH) {
+            val webCtx = if ((isPhotoLookup || searchNeed == SearchDecision.AUTO_SEARCH) && !isCameraVisualQuestion) {
                 val searchQ = WebSearchEngine.extractSearchKeywords(spokenQuery).ifBlank { spokenQuery }
                 updateEntry(entryId) {
                     it.copy(statusLine = if (isPhotoLookup) "Finding live photos…" else "Searching “${searchQ.take(36)}”…")
@@ -1229,37 +1235,65 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
 
-            // Recovery pass if thinking was unclosed or output was filtered as pure monologue
-            if (pass.frontendText.isBlank() && !interactiveCancelled) {
-                val notes = ResponseCleaner.extractBackendThinking(pass.rawText, thinkingPreOpened = voiceThinkPreOpened)
-                val synthPrompt = PromptBuilder.buildThinkingToAnswerPrompt(
-                    userQuery = spokenQuery,
-                    thinkingNotes = notes,
-                    sourcesBlock = activeWebCtx.sourcesBlock,
-                    searchFailed = activeWebCtx.searchFailed,
-                    isVoiceCall = true,
-                    chatTemplate = voiceTemplate
-                )
-                segmenter.reset()
-                pass = streamSinglePass(
-                    prompt = synthPrompt,
-                    maxTokens = 380,
-                    temperature = voiceTemp,
-                    topP = voiceTopP,
-                    topK = voiceTopK,
-                    thinkingPreOpened = false,
-                    entryId = entryId,
-                    statusPrefix = "Voice Call",
-                    isBackgroundProject = false,
-                    onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
-                )
+            // Recovery pass if thinking/tools left blank visible text
+            var recoveredText = pass.frontendText
+            if (recoveredText.isBlank() && !interactiveCancelled) {
+                val loose = ResponseCleaner.extractLooseFallback(pass.rawText, thinkingPreOpened = voiceThinkPreOpened)
+                if (loose.isNotBlank()) {
+                    recoveredText = loose
+                } else {
+                    val notes = ResponseCleaner.extractBackendThinking(pass.rawText, thinkingPreOpened = voiceThinkPreOpened)
+                    val synthPrompt = if (notes.isNotBlank()) {
+                        PromptBuilder.buildThinkingToAnswerPrompt(
+                            userQuery = spokenQuery,
+                            thinkingNotes = notes,
+                            sourcesBlock = activeWebCtx.sourcesBlock,
+                            searchFailed = activeWebCtx.searchFailed,
+                            isVoiceCall = true,
+                            chatTemplate = voiceTemplate
+                        )
+                    } else {
+                        PromptBuilder.buildChatPrompt(
+                            userQuery = spokenQuery,
+                            thinkingLevel = ThinkingLevel.OFF,
+                            sessionMode = SessionMode.CHAT,
+                            sourcesBlock = activeWebCtx.sourcesBlock,
+                            learnedSkillsBlock = learnedSkills,
+                            historyTurns = historyTurns,
+                            isVoiceCall = true,
+                            screenContext = liveCamCtx,
+                            searchFailed = activeWebCtx.searchFailed,
+                            activeProjectSummary = projSummary,
+                            chatTemplate = voiceTemplate,
+                            enableTools = false,
+                            customPersona = state.customPersona,
+                            memoriesBlock = voiceMemoriesBlock
+                        )
+                    }
+                    segmenter.reset()
+                    pass = streamSinglePass(
+                        prompt = synthPrompt,
+                        maxTokens = 380,
+                        temperature = voiceTemp,
+                        topP = voiceTopP,
+                        topK = voiceTopK,
+                        thinkingPreOpened = false,
+                        entryId = entryId,
+                        statusPrefix = "Voice Call",
+                        isBackgroundProject = false,
+                        onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
+                    )
+                    recoveredText = pass.frontendText.ifBlank {
+                        ResponseCleaner.extractLooseFallback(pass.rawText, thinkingPreOpened = false)
+                    }
+                }
             }
 
             val verifiedAnswer = if (activeWebCtx.sources.isNotEmpty()) {
-                CitationVerifier.verify(pass.frontendText, activeWebCtx.sources).sanitizedText
+                CitationVerifier.verify(recoveredText, activeWebCtx.sources).sanitizedText
             } else {
-                pass.frontendText
-            }.ifBlank { "Sorry, I didn't quite catch that. Could you say it again?" }
+                recoveredText
+            }.ifBlank { "I didn't quite catch what you need—try asking that one more time." }
 
             // Guarantee user is informed naturally by voice if live web search failed
             val cleanFinal = appendSearchFailureNoticeIfNeeded(
@@ -2247,7 +2281,15 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 refreshStateFromDb()
 
-                val auditPrompt = PromptBuilder.buildGauntletAuditPrompt(objective, currentWork, cycle, maxCycles, accumulatedSteering)
+                val gauntletTemplate = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
+                val auditPrompt = PromptBuilder.buildGauntletAuditPrompt(
+                    objective = objective,
+                    currentWork = currentWork,
+                    cycle = cycle,
+                    maxCycles = maxCycles,
+                    steeringDirectives = accumulatedSteering,
+                    chatTemplate = gauntletTemplate
+                )
                 val auditPass = streamSinglePass(
                     prompt = auditPrompt,
                     maxTokens = 1024,
@@ -2282,7 +2324,14 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update { st ->
                     st.copy(activeProject = st.activeProject?.copy(currentCycle = cycle + 1, phase = ProjectPhase.REMEDIATING, statusText = "Applying upgrades & edits…"))
                 }
-                val fixPrompt = PromptBuilder.buildGauntletFixPrompt(objective, currentWork, auditText, cycle + 1, accumulatedSteering)
+                val fixPrompt = PromptBuilder.buildGauntletFixPrompt(
+                    objective = objective,
+                    previousWork = currentWork,
+                    auditFeedback = auditText,
+                    cycle = cycle + 1,
+                    steeringDirectives = accumulatedSteering,
+                    chatTemplate = gauntletTemplate
+                )
                 val (upgradedWork, fixTps, _) = runUnlimitedGeneration(
                     initialPrompt = fixPrompt,
                     userQuery = objective,

@@ -159,19 +159,31 @@ object ContextWindowManager {
  * plus Tier 2 autonomous in-thinking [SEARCH: query] trigger extraction and zero-leak monologue filtering.
  */
 object ResponseCleaner {
-    private val closedThinkRegex = Regex("<(?:think|thought|reasoning)>[\\s\\S]*?</(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
-    private val openThinkTagRegex = Regex("<(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
-    private val closeThinkTagRegex = Regex("</(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
-    private val anyThinkTagRegex = Regex("</?(?:think|thought|reasoning)>", RegexOption.IGNORE_CASE)
-
-    private val specialTokenRegex = Regex(
-        "(?:<\\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|assistant|user|system|thought|/thought|begin_of_text|end_of_text|turn)[^|]*\\|>|<(?:start_of_turn|end_of_turn)>(?:\\s*(?:user|model|system)\\b)?|<turn\\|>)",
+    private val closedThinkRegex = Regex(
+        "(?:<(?:think|thought|reasoning)>[\\s\\S]*?</(?:think|thought|reasoning)>|<\\|channel>thought\\b[\\s\\S]*?<channel\\|>)",
+        RegexOption.IGNORE_CASE
+    )
+    private val openThinkTagRegex = Regex(
+        "(?:<(?:think|thought|reasoning)>|<\\|channel>thought\\b)",
+        RegexOption.IGNORE_CASE
+    )
+    private val closeThinkTagRegex = Regex(
+        "(?:</(?:think|thought|reasoning)>|<channel\\|>)",
+        RegexOption.IGNORE_CASE
+    )
+    private val anyThinkTagRegex = Regex(
+        "(?:</?(?:think|thought|reasoning)>|<\\|channel>thought\\b|<channel\\|>|<\\|think\\|>)",
         RegexOption.IGNORE_CASE
     )
 
-    // Strips incomplete streaming tags at the tail so partial "<th", "</think", "<|im_", or "[SEARCH:" never flicker in UI
+    private val specialTokenRegex = Regex(
+        "(?:<\\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|assistant|user|system|thought|/thought|begin_of_text|end_of_text|think)[^|]*\\|>|<\\|turn>(?:user|model|system|assistant)?\\b|<turn\\|>|<\\|\"\\|>|<(?:start_of_turn|end_of_turn)>(?:\\s*(?:user|model|system)\\b)?)",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Strips incomplete streaming tags at the tail so partial "<th", "</think", "<|im_", "<|ch", "<|tu", or "[SEARCH:" never flicker in UI
     private val partialTagTailRegex = Regex(
-        "(?:</?(?:t(?:h(?:i(?:n(?:k)?)?)?)?|thought|reasoning|blueocean_file)?|<\\|[a-z_/]*|\\[S(?:E(?:A(?:R(?:C(?:H(?::[^\\]]*)?)?)?)?)?)?)\\s*$",
+        "(?:</?(?:t(?:h(?:i(?:n(?:k)?)?)?)?|thought|reasoning|blueocean_file)?|<\\|[a-z_/|>]*|<(?:turn|channel)\\|?|<\\|(?:\")?|\\[S(?:E(?:A(?:R(?:C(?:H(?::[^\\]]*)?)?)?)?)?)?)\\s*$",
         RegexOption.IGNORE_CASE
     )
 
@@ -204,14 +216,14 @@ object ResponseCleaner {
     )
     private val openFileRegex = Regex("<blueocean_file\\s+name=\"([^\"]+)\"\\s*>[\\s\\S]*$", RegexOption.IGNORE_CASE)
     private val closedToolCallBlockRegex = Regex(
-        "(?:<tool_call>[\\s\\S]*?</tool_call>|<\\|tool_call_start\\|>[\\s\\S]*?<\\|tool_call_end\\|>)",
+        "(?:<tool_call>[\\s\\S]*?</tool_call>|<\\|tool_call_start\\|>[\\s\\S]*?<\\|tool_call_end\\|>|<\\|tool_call>[\\s\\S]*?<tool_call\\|>|<\\|tool_response>[\\s\\S]*?<tool_response\\|>)",
         RegexOption.IGNORE_CASE
     )
     private val unclosedToolCallTailRegex = Regex(
-        """(?:<tool_call>\s*(?:\{|<function=)|<\|tool_call_start\|>)[\s\S]*$""", 
+        """(?:<tool_call>\s*(?:\{|<function=)|<\|tool_call_start\|>|<\|tool_call>\s*call:)[\s\S]*$""",
         RegexOption.IGNORE_CASE
     )
-    private val partialToolTailRegex = Regex("(?:</?t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?|<\\|tool_call_[a-z_]*)$", RegexOption.IGNORE_CASE)
+    private val partialToolTailRegex = Regex("(?:</?t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?|<\\|tool_call[a-z_|]*|<tool_call\\|?)$", RegexOption.IGNORE_CASE)
     private val searchMarkerRegex = Regex("\\[SEARCH:\\s*([^\\]\\n]+)\\]", RegexOption.IGNORE_CASE)
     private val partialSearchMarkerRegex = Regex("\\[SEARCH:[^\\]]*$", RegexOption.IGNORE_CASE)
 
@@ -351,6 +363,31 @@ object ResponseCleaner {
         return ""
     }
 
+    /**
+     * Last-resort recovery if a turn ended without closing </think>/<channel|> or had stray tags,
+     * salvaging clean answer text so valid voice/chat requests never drop to a blank error stub.
+     */
+    fun extractLooseFallback(raw: String, thinkingPreOpened: Boolean = false): String {
+        val direct = cleanForFinal(raw, thinkingPreOpened)
+        if (direct.isNotBlank()) return direct
+        val notes = extractBackendThinking(raw, thinkingPreOpened)
+            .replace(closedToolCallBlockRegex, "")
+            .replace(unclosedToolCallTailRegex, "")
+            .replace(specialTokenRegex, "")
+            .replace(searchMarkerRegex, "")
+            .trim()
+        if (notes.isBlank()) return ""
+        val split = finalAnswerSplitRegex.findAll(notes).lastOrNull()
+        val candidate = if (split != null) {
+            notes.substring(split.range.last + 1).trim()
+        } else {
+            val sentences = notes.split(Regex("(?<=[.!?])\\s+")).filter { it.length > 8 }
+            sentences.takeLast(2).joinToString(" ").trim()
+        }
+        val cleaned = stripLeadingMonologue(candidate)
+        return if (cleaned.isNotBlank() && !isMeaninglessOutput(cleaned)) RepetitionGuard.sanitize(cleaned) else ""
+    }
+
     private fun extractFrontendOnly(raw: String, thinkingPreOpened: Boolean): String {
         if (thinkingPreOpened) {
             val closeMatch = closeThinkTagRegex.find(raw) ?: return ""
@@ -463,13 +500,13 @@ object PromptBuilder {
 
     fun assistantTurnEndToken(template: ChatTemplate): String = when (template) {
         ChatTemplate.LLAMA3 -> "<|eot_id|>"
-        ChatTemplate.GEMMA4 -> "<end_of_turn>\n"
+        ChatTemplate.GEMMA4 -> "<turn|>\n"
         ChatTemplate.CHATML -> "<|im_end|>\n"
     }
 
     fun assistantTurnStartToken(template: ChatTemplate, preOpenThink: Boolean = false): String = when (template) {
         ChatTemplate.LLAMA3 -> "<|start_header_id|>assistant<|end_header_id|>\n\n"
-        ChatTemplate.GEMMA4 -> "<start_of_turn>model\n"
+        ChatTemplate.GEMMA4 -> "<|turn>model\n"
         ChatTemplate.CHATML -> if (preOpenThink) "<|im_start|>assistant\n<think>\n" else "<|im_start|>assistant\n<think>\n</think>\n"
     }
 
@@ -529,9 +566,9 @@ object PromptBuilder {
             }
             ChatTemplate.GEMMA4 -> {
                 val gemmaRole = if (role == "assistant") "model" else role
-                sb.append("<start_of_turn>").append(gemmaRole).append("\n")
+                sb.append("<|turn>").append(gemmaRole).append("\n")
                 sb.append(content)
-                sb.append("<end_of_turn>\n")
+                sb.append("<turn|>\n")
             }
             ChatTemplate.CHATML -> {
                 sb.append("<|im_start|>").append(role).append("\n")
@@ -564,12 +601,15 @@ object PromptBuilder {
     ): String {
         val sb = StringBuilder()
         val sys = StringBuilder()
+        if (chatTemplate == ChatTemplate.GEMMA4 && thinkingLevel.allowsThinking && !isVoiceCall) {
+            sys.append("<|think|>\n")
+        }
         if (isVoiceCall) {
             sys.append(VOICE_SYSTEM_PREFIX)
             sys.append(VOICE_MODE_DIRECTIVE)
         } else {
             sys.append(STATIC_SYSTEM_PREFIX)
-            if (thinkingLevel.allowsThinking) {
+            if (thinkingLevel.allowsThinking && chatTemplate != ChatTemplate.GEMMA4) {
                 sys.append(THINKING_DIRECTIVE)
             }
             if (sessionMode == SessionMode.TASK) {
@@ -578,10 +618,6 @@ object PromptBuilder {
         }
         if (customPersona.isNotBlank()) {
             sys.append("\n\nUser Custom Instructions:\n").append(customPersona.trim().take(600))
-        }
-        if (memoriesBlock.isNotBlank()) {
-            sys.append("\n\nSaved User Memories (background facts about the user; use naturally when relevant, never invent memories):\n")
-            sys.append(memoriesBlock.trim())
         }
         if (enableTools) {
             sys.append("\n\n").append(
@@ -610,6 +646,10 @@ object PromptBuilder {
         }
 
         val userMsg = StringBuilder()
+        if (memoriesBlock.isNotBlank()) {
+            userMsg.append("Saved User Memories (background facts about the user; use naturally when relevant, never invent memories):\n")
+                .append(memoriesBlock.trim()).append("\n\n")
+        }
         if (learnedSkillsBlock.isNotBlank()) {
             userMsg.append("User Rules:\n").append(learnedSkillsBlock.trim()).append("\n\n")
         }
@@ -621,7 +661,7 @@ object PromptBuilder {
                 .append(weighted.olderDigest).append("\n\n")
         }
         if (screenContext.isNotBlank()) {
-            userMsg.append("Current Phone Screen Context:\n").append(screenContext.take(2200)).append("\n\n")
+            userMsg.append("Current Context:\n").append(screenContext.take(2200)).append("\n\n")
         }
         if (sourcesBlock.isNotBlank()) {
             userMsg.append("Current Date: ").append(currentDateLabel).append("\n")
@@ -674,7 +714,12 @@ object PromptBuilder {
         appendMessage(sb, chatTemplate, "user", userMsg)
         when (chatTemplate) {
             ChatTemplate.LLAMA3 -> sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
-            ChatTemplate.GEMMA4 -> sb.append("<start_of_turn>model\n")
+            ChatTemplate.GEMMA4 -> {
+                sb.append("<|turn>model\n")
+                if (thinkingNotes.isNotBlank()) {
+                    sb.append("<|channel>thought\n").append(thinkingNotes.take(1600)).append("<channel|>\n")
+                }
+            }
             ChatTemplate.CHATML -> {
                 sb.append("<|im_start|>assistant\n<think>\n")
                 sb.append(thinkingNotes.take(1800))
@@ -703,23 +748,28 @@ object PromptBuilder {
         currentWork: String,
         cycle: Int,
         maxCycles: Int,
-        steeringDirectives: List<String> = emptyList()
+        steeringDirectives: List<String> = emptyList(),
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML
     ): String {
         val sb = StringBuilder()
-        sb.append("<|im_start|>system\n")
-        sb.append("You are an Adversarial Project Auditor (Gauntlet Cycle $cycle of $maxCycles). ")
-        sb.append("Rigorously audit the work below against the user's objective for bugs, missing requirements, edge cases, incomplete code, or repetition. ")
-        sb.append("If the work is genuinely complete, accurate, and satisfies all user steering updates, start your response with the exact word VERIFIED followed by a 1-sentence summary. ")
-        sb.append("Otherwise, start with DEFECTS_FOUND and list the exact numbered flaws to fix.<|im_end|>\n")
-        sb.append("<|im_start|>user\n")
-        sb.append("Objective:\n").append(objective.take(900)).append("\n\n")
-        if (steeringDirectives.isNotEmpty()) {
-            sb.append("Live User Steering Updates (MUST be satisfied):\n")
-            steeringDirectives.forEach { sb.append("- ").append(it).append("\n") }
-            sb.append("\n")
+        val sys = buildString {
+            append("You are an Adversarial Project Auditor (Gauntlet Cycle $cycle of $maxCycles). ")
+            append("Rigorously audit the work below against the user's objective for bugs, missing requirements, edge cases, incomplete code, or repetition. ")
+            append("If the work is genuinely complete, accurate, and satisfies all user steering updates, start your response with the exact word VERIFIED followed by a 1-sentence summary. ")
+            append("Otherwise, start with DEFECTS_FOUND and list the exact numbered flaws to fix.")
         }
-        sb.append("Current Work to Audit:\n").append(currentWork.take(3200))
-        sb.append("<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n")
+        appendMessage(sb, chatTemplate, "system", sys)
+        val userMsg = buildString {
+            append("Objective:\n").append(objective.take(900)).append("\n\n")
+            if (steeringDirectives.isNotEmpty()) {
+                append("Live User Steering Updates (MUST be satisfied):\n")
+                steeringDirectives.forEach { append("- ").append(it).append("\n") }
+                append("\n")
+            }
+            append("Current Work to Audit:\n").append(currentWork.take(3200))
+        }
+        appendMessage(sb, chatTemplate, "user", userMsg)
+        sb.append(assistantTurnStartToken(chatTemplate, preOpenThink = false))
         return sb.toString()
     }
 
@@ -728,23 +778,29 @@ object PromptBuilder {
         previousWork: String,
         auditFeedback: String,
         cycle: Int,
-        steeringDirectives: List<String> = emptyList()
+        steeringDirectives: List<String> = emptyList(),
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML
     ): String {
         val sb = StringBuilder()
-        sb.append("<|im_start|>system\n")
-        sb.append(STATIC_SYSTEM_PREFIX)
-        sb.append(TASK_MODE_DIRECTIVE)
-        sb.append("\n\nYou are executing Gauntlet Remediation Cycle $cycle. Fix EVERY defect identified by the auditor and apply all live user steering updates. Output the complete, upgraded solution (including full updated <blueocean_file name=\"...\"> files if applicable).<|im_end|>\n")
-        sb.append("<|im_start|>user\n")
-        sb.append("Objective:\n").append(objective.take(800)).append("\n\n")
-        if (steeringDirectives.isNotEmpty()) {
-            sb.append("Live User Steering Updates to Apply:\n")
-            steeringDirectives.forEach { sb.append("- ").append(it).append("\n") }
-            sb.append("\n")
+        val sys = buildString {
+            if (chatTemplate == ChatTemplate.GEMMA4) append("<|think|>\n")
+            append(STATIC_SYSTEM_PREFIX)
+            append(TASK_MODE_DIRECTIVE)
+            append("\n\nYou are executing Gauntlet Remediation Cycle $cycle. Fix EVERY defect identified by the auditor and apply all live user steering updates. Output the complete, upgraded solution (including full updated <blueocean_file name=\"...\"> files if applicable).")
         }
-        sb.append("Previous Draft:\n").append(previousWork.take(2200)).append("\n\n")
-        sb.append("Auditor Defects to Fix:\n").append(auditFeedback.take(1100))
-        sb.append("<|im_end|>\n<|im_start|>assistant\n<think>\n")
+        appendMessage(sb, chatTemplate, "system", sys)
+        val userMsg = buildString {
+            append("Objective:\n").append(objective.take(800)).append("\n\n")
+            if (steeringDirectives.isNotEmpty()) {
+                append("Live User Steering Updates to Apply:\n")
+                steeringDirectives.forEach { append("- ").append(it).append("\n") }
+                append("\n")
+            }
+            append("Previous Draft:\n").append(previousWork.take(2200)).append("\n\n")
+            append("Auditor Defects to Fix:\n").append(auditFeedback.take(1100))
+        }
+        appendMessage(sb, chatTemplate, "user", userMsg)
+        sb.append(assistantTurnStartToken(chatTemplate, preOpenThink = true))
         return sb.toString()
     }
 }

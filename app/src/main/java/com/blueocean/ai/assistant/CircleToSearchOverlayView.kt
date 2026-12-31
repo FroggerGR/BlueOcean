@@ -171,7 +171,7 @@ class CircleToSearchOverlayView(
         val pillW = min(width * 0.86f, dp(320f))
         val pillH = dp(40f)
         val left = (width - pillW) * 0.5f
-        val top = dp(48f)
+        val top = dp(58f)
         val pillRect = RectF(left, top, left + pillW, top + pillH)
         cancelPillRect.set(pillRect)
         canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, hintBgPaint)

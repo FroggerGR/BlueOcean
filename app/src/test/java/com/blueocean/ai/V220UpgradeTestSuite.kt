@@ -37,19 +37,19 @@ class V220UpgradeTestSuite {
             thinkingLevel = ThinkingLevel.LOW,
             chatTemplate = ChatTemplate.GEMMA4
         )
-        assertTrue(prompt.contains("<start_of_turn>system\n"))
-        assertTrue(prompt.contains("<start_of_turn>user\n"))
-        assertTrue(prompt.contains("<end_of_turn>\n"))
-        assertTrue(prompt.endsWith("<start_of_turn>model\n"))
+        assertTrue(prompt.contains("<|turn>system\n"))
+        assertTrue(prompt.contains("<|turn>user\n"))
+        assertTrue(prompt.contains("<turn|>\n"))
+        assertTrue(prompt.endsWith("<|turn>model\n"))
 
         val toolTurn = ToolCallEngine.formatToolResponsesTurn(
             listOf(ToolExecutionResult("make_phone_call", "Calling Mom now.")),
             ChatTemplate.GEMMA4
         )
-        assertTrue(toolTurn.startsWith("<start_of_turn>user\n"))
-        assertTrue(toolTurn.endsWith("<end_of_turn>\n"))
+        assertTrue(toolTurn.startsWith("<|turn>user\n"))
+        assertTrue(toolTurn.endsWith("<turn|>\n"))
 
-        val leaked = "Here is the answer.<end_of_turn><start_of_turn>model"
+        val leaked = "Here is the answer.<turn|><|turn>model"
         val cleaned = ResponseCleaner.cleanForFinal(leaked, thinkingPreOpened = false)
         assertEquals("Here is the answer.", cleaned)
     }

@@ -97,7 +97,7 @@ class WebSearchEngine(
         )
 
         private val identityOrMetaRegex = Regex(
-            "\\b(who are you|what are you|what'?s your name|your name|what model are you|who made you|who created you|what did you (just )?say|repeat that|say that again|summarize (that|this|above)|explain (that|this) more|tell me about yourself)\\b",
+            "\\b(who are you|what are you|what'?s your name|your name|what model are you|who made you|who created you|what did you (just )?say|repeat that|say that again|summarize (that|this|above)|explain (that|this) more|tell me about yourself|what do you see|what am i (holding|looking at|pointing at)|can you see (this|me)|read this|what'?s in front of me)\\b",
             RegexOption.IGNORE_CASE
         )
 
