@@ -216,14 +216,14 @@ object ResponseCleaner {
     )
     private val openFileRegex = Regex("<blueocean_file\\s+name=\"([^\"]+)\"\\s*>[\\s\\S]*$", RegexOption.IGNORE_CASE)
     private val closedToolCallBlockRegex = Regex(
-        "(?:<tool_call>[\\s\\S]*?</tool_call>|<\\|tool_call_start\\|>[\\s\\S]*?<\\|tool_call_end\\|>|<\\|tool_call>[\\s\\S]*?<tool_call\\|>|<\\|tool_response>[\\s\\S]*?<tool_response\\|>)",
+        "(?:<tool_call>[\\s\\S]*?</tool_call>|<\\|tool_call_start\\|>[\\s\\S]*?<\\|tool_call_end\\|>|<\\|tool_call>[\\s\\S]*?<tool_call\\|>|<\\|tool_response>[\\s\\S]*?<tool_response\\|>|<\\|tool>[\\s\\S]*?<tool\\|>|<tool_response>[\\s\\S]*?</tool_response>)",
         RegexOption.IGNORE_CASE
     )
     private val unclosedToolCallTailRegex = Regex(
-        """(?:<tool_call>\s*(?:\{|<function=)|<\|tool_call_start\|>|<\|tool_call>\s*call:)[\s\S]*$""",
+        """(?:<tool_call>\s*(?:\{|<function=)|<\|tool_call_start\|>|<\|tool_call>\s*call:|<\|?tool_response>)[\s\S]*$""",
         RegexOption.IGNORE_CASE
     )
-    private val partialToolTailRegex = Regex("(?:</?t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?|<\\|tool_call[a-z_|]*|<tool_call\\|?)$", RegexOption.IGNORE_CASE)
+    private val partialToolTailRegex = Regex("(?:</?t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?|<\\|tool_call[a-z_|]*|<tool_call\\|?|<\\|tool_response[a-z_|]*|<tool_response\\|?)$", RegexOption.IGNORE_CASE)
     private val searchMarkerRegex = Regex("\\[SEARCH:\\s*([^\\]\\n]+)\\]", RegexOption.IGNORE_CASE)
     private val partialSearchMarkerRegex = Regex("\\[SEARCH:[^\\]]*$", RegexOption.IGNORE_CASE)
 
@@ -625,7 +625,8 @@ object PromptBuilder {
                     includeScreenTools = includeScreenTools,
                     isVoiceCall = isVoiceCall,
                     enableMemoryTools = enableMemoryTools,
-                    enableDeviceTools = enableDeviceTools
+                    enableDeviceTools = enableDeviceTools,
+                    chatTemplate = chatTemplate
                 )
             )
         }

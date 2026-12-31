@@ -62,54 +62,384 @@ object ToolCallEngine {
         RegexOption.IGNORE_CASE
     )
 
+    private data class ToolParamDef(
+        val name: String,
+        val type: String,
+        val description: String,
+        val required: Boolean = false,
+        val enumValues: List<String> = emptyList()
+    )
+
+    private data class ToolDef(
+        val name: String,
+        val description: String,
+        val params: List<ToolParamDef> = emptyList()
+    )
+
+    private fun buildActiveToolDefs(
+        includeScreenTools: Boolean,
+        isVoiceCall: Boolean,
+        enableMemoryTools: Boolean,
+        enableDeviceTools: Boolean
+    ): List<ToolDef> = buildList {
+        add(
+            ToolDef(
+                name = "web_search",
+                description = "Live internet search for current events, news, weather, prices, scores, or images.",
+                params = listOf(
+                    ToolParamDef("query", "STRING", "Concise search keywords", required = true),
+                    ToolParamDef("type", "STRING", "Search mode", enumValues = listOf("web", "news", "images", "deep"))
+                )
+            )
+        )
+        add(
+            ToolDef(
+                name = "fetch_url",
+                description = "Fetch readable text from an https:// URL.",
+                params = listOf(ToolParamDef("url", "STRING", "Full https:// URL", required = true))
+            )
+        )
+        add(
+            ToolDef(
+                name = "calculate",
+                description = "Evaluate an exact math expression.",
+                params = listOf(ToolParamDef("expression", "STRING", "Math expression e.g. (24*7)/3", required = true))
+            )
+        )
+        if (enableDeviceTools) {
+            add(ToolDef("device_info", "Get phone local time, date, timezone, battery level, RAM, and network status."))
+            add(
+                ToolDef(
+                    name = "toggle_flashlight",
+                    description = "Turn the phone rear camera flashlight/torch on or off.",
+                    params = listOf(ToolParamDef("enabled", "BOOLEAN", "true to turn on, false to turn off", required = true))
+                )
+            )
+            add(
+                ToolDef(
+                    name = "set_timer",
+                    description = "Start a countdown timer on the phone clock.",
+                    params = listOf(
+                        ToolParamDef("seconds", "INTEGER", "Duration in seconds", required = true),
+                        ToolParamDef("label", "STRING", "Optional timer label")
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "set_alarm",
+                    description = "Set a phone alarm for a 24-hour time.",
+                    params = listOf(
+                        ToolParamDef("hour", "INTEGER", "Hour 0-23", required = true),
+                        ToolParamDef("minute", "INTEGER", "Minute 0-59", required = true),
+                        ToolParamDef("label", "STRING", "Optional alarm label")
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "make_phone_call",
+                    description = "Call a contact by name or dial a phone number.",
+                    params = listOf(ToolParamDef("target", "STRING", "Contact name (e.g. Mom) or phone number", required = true))
+                )
+            )
+            add(
+                ToolDef(
+                    name = "draft_sms",
+                    description = "Open a pre-filled text message (SMS) to a contact name or number.",
+                    params = listOf(
+                        ToolParamDef("to", "STRING", "Contact name or phone number", required = true),
+                        ToolParamDef("body", "STRING", "Message text", required = true)
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "draft_email",
+                    description = "Open a pre-filled email draft to a contact or email address.",
+                    params = listOf(
+                        ToolParamDef("to", "STRING", "Contact name or email address", required = true),
+                        ToolParamDef("subject", "STRING", "Email subject"),
+                        ToolParamDef("body", "STRING", "Email body", required = true)
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "navigate_to",
+                    description = "Start turn-by-turn Maps navigation to a place or address.",
+                    params = listOf(
+                        ToolParamDef("destination", "STRING", "Address or place name", required = true),
+                        ToolParamDef("mode", "STRING", "Travel mode", enumValues = listOf("driving", "walking", "bicycling", "transit"))
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "open_app",
+                    description = "Open an installed app by name (e.g. Spotify, YouTube, Maps, Settings).",
+                    params = listOf(ToolParamDef("app_name", "STRING", "App name", required = true))
+                )
+            )
+            add(
+                ToolDef(
+                    name = "control_media",
+                    description = "Control active media/music playback.",
+                    params = listOf(
+                        ToolParamDef("command", "STRING", "Playback action", required = true, enumValues = listOf("play_pause", "play", "pause", "next", "previous", "stop"))
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "set_volume",
+                    description = "Change phone volume by percent (0-100) or direction (up, down, mute, unmute).",
+                    params = listOf(
+                        ToolParamDef("stream", "STRING", "Audio stream", enumValues = listOf("media", "ring", "alarm", "call")),
+                        ToolParamDef("percent", "INTEGER", "Target percentage 0-100"),
+                        ToolParamDef("direction", "STRING", "Relative change", enumValues = listOf("up", "down", "mute", "unmute"))
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "open_system_settings",
+                    description = "Open an Android Settings screen.",
+                    params = listOf(
+                        ToolParamDef("section", "STRING", "Settings panel", required = true, enumValues = listOf("wifi", "bluetooth", "display", "sound", "battery", "notifications", "location", "airplane", "apps", "main"))
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "calendar_events",
+                    description = "Read upcoming events from the user's phone calendar.",
+                    params = listOf(
+                        ToolParamDef("days", "INTEGER", "Days ahead to read (default 7)"),
+                        ToolParamDef("query", "STRING", "Optional keyword filter")
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "create_calendar_event",
+                    description = "Add an event to the user's calendar.",
+                    params = listOf(
+                        ToolParamDef("title", "STRING", "Event title", required = true),
+                        ToolParamDef("start_time", "STRING", "ISO datetime (YYYY-MM-DDTHH:MM), HH:MM, or relative (e.g. tomorrow 15:00)"),
+                        ToolParamDef("location", "STRING", "Optional location"),
+                        ToolParamDef("description", "STRING", "Optional notes")
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "create_reminder",
+                    description = "Schedule an on-device reminder notification in N minutes.",
+                    params = listOf(
+                        ToolParamDef("title", "STRING", "Reminder text", required = true),
+                        ToolParamDef("minutes", "INTEGER", "Minutes from now", required = true)
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "read_notifications",
+                    description = "Read recent on-device notifications.",
+                    params = listOf(ToolParamDef("query", "STRING", "Optional app or keyword filter"))
+                )
+            )
+            add(
+                ToolDef(
+                    name = "contacts_lookup",
+                    description = "Look up a contact's phone number or email on the phone.",
+                    params = listOf(ToolParamDef("query", "STRING", "Contact name", required = true))
+                )
+            )
+            add(
+                ToolDef(
+                    name = "search_photos",
+                    description = "Search photos in the user's phone gallery.",
+                    params = listOf(ToolParamDef("query", "STRING", "Album, filename, or date keyword"))
+                )
+            )
+            add(
+                ToolDef(
+                    name = "inspect_photo",
+                    description = "Inspect a phone photo on-device using EXIF, OCR text, and object recognition.",
+                    params = listOf(
+                        ToolParamDef("uri", "STRING", "content:// URI from search_photos"),
+                        ToolParamDef("query", "STRING", "Fallback search hint if uri omitted")
+                    )
+                )
+            )
+        }
+        if (enableMemoryTools) {
+            add(
+                ToolDef(
+                    name = "save_memory",
+                    description = "Save a durable user fact or preference.",
+                    params = listOf(
+                        ToolParamDef("content", "STRING", "Fact to remember", required = true),
+                        ToolParamDef("category", "STRING", "Memory category", enumValues = listOf("profile", "preferences", "instructions", "projects", "people", "facts"))
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "list_memories",
+                    description = "Search or list saved user memories.",
+                    params = listOf(ToolParamDef("query", "STRING", "Optional keyword"))
+                )
+            )
+            add(
+                ToolDef(
+                    name = "delete_memory",
+                    description = "Forget a saved memory by its numeric id.",
+                    params = listOf(ToolParamDef("id", "INTEGER", "Memory ID", required = true))
+                )
+            )
+        }
+        if (!isVoiceCall) {
+            add(
+                ToolDef(
+                    name = "create_file",
+                    description = "Create a downloadable code, HTML, JSON, CSV, or text file when requested.",
+                    params = listOf(
+                        ToolParamDef("filename", "STRING", "Filename with extension", required = true),
+                        ToolParamDef("content", "STRING", "Full file contents", required = true)
+                    )
+                )
+            )
+            add(
+                ToolDef(
+                    name = "validate_code",
+                    description = "Validate syntax/delimiters of generated code before finalizing.",
+                    params = listOf(
+                        ToolParamDef("language", "STRING", "Language e.g. html, python, json, kotlin", required = true),
+                        ToolParamDef("code", "STRING", "Code snippet", required = true)
+                    )
+                )
+            )
+        }
+        if (includeScreenTools) {
+            add(
+                ToolDef(
+                    name = "screen_action",
+                    description = "Interact with UI elements currently visible on the phone screen.",
+                    params = listOf(
+                        ToolParamDef("action", "STRING", "UI action", required = true, enumValues = listOf("tap", "long_press", "type", "scroll_down", "scroll_up", "swipe_left", "swipe_right", "back", "home", "open_app", "copy")),
+                        ToolParamDef("target", "STRING", "Visible button/label text to target"),
+                        ToolParamDef("text", "STRING", "Text to type or copy")
+                    )
+                )
+            )
+        }
+    }
+
+    private fun formatGemma4Declaration(tool: ToolDef): String = buildString {
+        append("<|tool>declaration:").append(tool.name).append("{description:<|\"|>").append(tool.description).append("<|\"|>")
+        if (tool.params.isNotEmpty()) {
+            append(",parameters:{properties:{")
+            val sorted = tool.params.sortedBy { it.name }
+            sorted.forEachIndexed { idx, p ->
+                if (idx > 0) append(',')
+                append(p.name).append(":{description:<|\"|>").append(p.description).append("<|\"|>")
+                if (p.enumValues.isNotEmpty()) {
+                    append(",enum:[")
+                    p.enumValues.forEachIndexed { ei, ev ->
+                        if (ei > 0) append(',')
+                        append("<|\"|>").append(ev).append("<|\"|>")
+                    }
+                    append(']')
+                }
+                append(",type:<|\"|>").append(p.type.uppercase(Locale.US)).append("<|\"|>}")
+            }
+            append('}')
+            val req = sorted.filter { it.required }
+            if (req.isNotEmpty()) {
+                append(",required:[")
+                req.forEachIndexed { ri, p ->
+                    if (ri > 0) append(',')
+                    append("<|\"|>").append(p.name).append("<|\"|>")
+                }
+                append(']')
+            }
+            append(",type:<|\"|>OBJECT<|\"|>}")
+        }
+        append("}<tool|>")
+    }
+
+    private fun formatChatMlToolJson(tool: ToolDef): String {
+        val props = JSONObject()
+        val req = JSONArray()
+        for (p in tool.params) {
+            val po = JSONObject()
+            po.put("type", p.type.lowercase(Locale.US))
+            po.put("description", p.description)
+            if (p.enumValues.isNotEmpty()) {
+                po.put("enum", JSONArray(p.enumValues))
+            }
+            props.put(p.name, po)
+            if (p.required) req.put(p.name)
+        }
+        val params = JSONObject().apply {
+            put("type", "object")
+            put("properties", props)
+            if (req.length() > 0) put("required", req)
+        }
+        val fn = JSONObject().apply {
+            put("name", tool.name)
+            put("description", tool.description)
+            put("parameters", params)
+        }
+        return JSONObject().apply {
+            put("type", "function")
+            put("function", fn)
+        }.toString()
+    }
+
     fun buildToolsPromptBlock(
         includeScreenTools: Boolean = false,
         isVoiceCall: Boolean = false,
         enableMemoryTools: Boolean = true,
-        enableDeviceTools: Boolean = true
-    ): String = buildString {
-        append("# Tools\n")
-        append("Answer directly from your own knowledge by default. ONLY call a tool when you genuinely need live web data, phone info/photos/calendar/contacts, saved memories, exact math, or a requested file.\n")
-        append("NEVER call `web_search` for greetings, small talk (\"what's up\", \"how are you\"), casual questions, opinions, coding, math, or timeless facts.\n")
-        append("Emit `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` (or native tool call syntax) and stop.\n")
-        append("Available tools:\n")
-        append("- `web_search(query, type)`: Live web lookup (`type`: `web`, `news`, `images`, or `deep` for thorough multi-source research).\n")
-        append("- `fetch_url(url)`: Read clean text from an https:// URL.\n")
-        append("- `calculate(expression)`: Evaluate exact math expressions.\n")
-        if (enableDeviceTools) {
-            append("- `device_info()`: Get the phone's exact local time, date, timezone, battery, and network status.\n")
-            append("- `make_phone_call(target)`: Call a contact by name (e.g. \"Mom\") or phone number directly.\n")
-            append("- `draft_sms(to, body)`: Open a pre-filled text message to a contact name or phone number.\n")
-            append("- `draft_email(to, subject, body)`: Open a pre-filled email to a contact name or email address.\n")
-            append("- `navigate_to(destination, mode)`: Start turn-by-turn navigation (`mode`: `driving`, `walking`, `bicycling`, `transit`).\n")
-            append("- `open_app(app_name)`: Open any installed app by name (e.g. Spotify, YouTube, Maps, Settings).\n")
-            append("- `toggle_flashlight(enabled)`: Turn the phone flashlight on (`true`) or off (`false`).\n")
-            append("- `control_media(command)`: Control media playback (`play_pause`, `next`, `previous`, `stop`).\n")
-            append("- `set_volume(stream, percent, direction)`: Adjust `media`, `ring`, `alarm`, or `call` volume (`0-100` or `up`/`down`/`mute`).\n")
-            append("- `open_system_settings(section)`: Open Android settings (`wifi`, `bluetooth`, `display`, `sound`, `battery`, `notifications`, `location`, `airplane`, `main`).\n")
-            append("- `calendar_events(days, query)`: Read upcoming events from the user's phone calendar.\n")
-            append("- `create_calendar_event(title, start_epoch_ms, end_epoch_ms, location, description)`: Create a calendar event.\n")
-            append("- `create_reminder(title, minutes)`: Schedule an on-device reminder notification in N minutes.\n")
-            append("- `read_notifications(query)`: Read recent on-device notifications.\n")
-            append("- `contacts_lookup(query)`: Look up a contact's phone number or email on the phone.\n")
-            append("- `search_photos(query)`: Search the user's phone gallery by date, album, or filename.\n")
-            append("- `inspect_photo(uri, query)`: Inspect a phone photo on-device (EXIF date/camera/GPS, OCR text, and detected objects).\n")
-            append("- `device_action(action, target, hour, minute, seconds, label)`: Set alarms or timers (`set_alarm`, `set_timer`, `open_app`).\n")
+        enableDeviceTools: Boolean = true,
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML
+    ): String {
+        val tools = buildActiveToolDefs(includeScreenTools, isVoiceCall, enableMemoryTools, enableDeviceTools)
+        return when (chatTemplate) {
+            ChatTemplate.GEMMA4 -> buildString {
+                append("Answer directly from your own knowledge by default. ONLY call a tool when the user wants a phone action, personal phone data, live web search, saved memory, math, or a file. ")
+                append("NEVER call `web_search` for greetings, small talk, phone controls, opinions, coding, math, or timeless facts. ")
+                append("When calling any tool, emit `<|tool_call>call:NAME{arg:<|\"|>value<|\"|>}<tool_call|>` and stop to wait for the tool response.")
+                for (t in tools) {
+                    append(formatGemma4Declaration(t))
+                }
+            }
+            ChatTemplate.CHATML -> buildString {
+                append("# Tools\n\n")
+                append("Answer directly from your own knowledge by default. ONLY call a function when the user wants a phone action, personal phone data, live web search, saved memory, math, or a file.\n")
+                append("NEVER call `web_search` for greetings, small talk, phone controls, opinions, coding, math, or timeless facts.\n\n")
+                append("You have access to the following functions:\n\n<tools>\n")
+                for (t in tools) {
+                    append(formatChatMlToolJson(t)).append('\n')
+                }
+                append("</tools>\n\n")
+                append("If you choose to call a function ONLY reply in the following format with NO suffix:\n\n")
+                append("<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n\n")
+                append("Wait for `<tool_response>` before giving your final answer.")
+            }
+            ChatTemplate.LLAMA3 -> buildString {
+                append("# Tools\n")
+                append("Answer directly from your own knowledge by default. ONLY call a tool for phone actions, personal phone data, live web info, memories, or exact math.\n")
+                append("Emit `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` and stop.\n")
+                for (t in tools) {
+                    val sig = t.params.joinToString(", ") { it.name }
+                    append("- `").append(t.name).append('(').append(sig).append(")`: ").append(t.description).append('\n')
+                }
+                append("Wait for `<tool_response>` before answering.")
+            }
         }
-        if (enableMemoryTools) {
-            append("- `save_memory(content, category)`: Save a durable fact/preference about the user (`category`: `profile`, `preferences`, `instructions`, `projects`, `people`, `facts`). Also accepts `items` JSON array for multiple facts.\n")
-            append("- `update_memory(id, content, category)`: Update an existing memory by its numeric id.\n")
-            append("- `delete_memory(id)`: Delete a memory by id when asked to forget it.\n")
-            append("- `list_memories(query)`: Search or list saved memories about the user.\n")
-        }
-        if (!isVoiceCall) {
-            append("- `create_file(filename, content)`: Create a downloadable code, HTML, JSON, CSV, or document file (only when requested).\n")
-            append("- `validate_code(language, code)`: Check HTML/JS/CSS/JSON/Python/Kotlin syntax before finalizing.\n")
-        }
-        if (includeScreenTools) {
-            append("- `screen_action(action, target, text)`: Interact with the current screen (`tap`, `long_press`, `type`, `scroll_down`, `scroll_up`, `swipe_left`, `swipe_right`, `back`, `home`, `open_app`, `copy`).\n")
-        }
-        append("Wait for tool output before answering.")
     }
 
     fun parseToolCalls(rawModelOutput: String, maxCalls: Int = 3): List<ParsedToolCall> {
@@ -123,20 +453,50 @@ object ToolCallEngine {
             if (out.size >= maxCalls) break
             val inner = (match.groupValues[1].ifBlank { match.groupValues[2] }.ifBlank { match.groupValues[3] }).trim()
             if (inner.isBlank()) continue
-            val parsed = parseSingleToolBody(inner, match.value)
-            if (parsed != null) out += parsed
+            val parsedList = parseMultiOrSingleToolBody(inner, match.value)
+            for (p in parsedList) {
+                if (out.size >= maxCalls) break
+                out += p
+            }
         }
-        // Recover complete call inside an unclosed <tool_call> or <|tool_call> at EOF (common on maxTokens cutoff)
+        // Recover complete call inside an unclosed <tool_call> or <|tool_call> at EOF (common on maxTokens or <|tool_response> cutoff)
         if (out.isEmpty()) {
             if (withoutClosedThink.contains("<tool_call>", ignoreCase = true)) {
-                val tail = withoutClosedThink.substringAfterLast("<tool_call>").trim()
+                val tail = withoutClosedThink.substringAfterLast("<tool_call>")
+                    .replace(Regex("<tool_response>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+                    .trim()
                 parseSingleToolBody(tail, "<tool_call>$tail")?.let { out += it }
             } else if (withoutClosedThink.contains("<|tool_call>", ignoreCase = true)) {
-                val tail = withoutClosedThink.substringAfterLast("<|tool_call>").trim()
+                val tail = withoutClosedThink.substringAfterLast("<|tool_call>")
+                    .replace(Regex("<\\|tool_response>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+                    .trim()
                 parseSingleToolBody(tail, "<|tool_call>$tail")?.let { out += it }
+            } else {
+                // Bare Gemma 4 call without wrapper if tag was omitted/stripped upstream
+                val bare = Regex("(?:^|\\n)\\s*(call:[a-zA-Z0-9_.-]+\\s*\\{[\\s\\S]*?\\})").find(withoutClosedThink)
+                if (bare != null) {
+                    parseSingleToolBody(bare.groupValues[1], bare.value)?.let { out += it }
+                }
             }
         }
         return out
+    }
+
+    private fun parseMultiOrSingleToolBody(body: String, rawBlock: String): List<ParsedToolCall> {
+        val fnMatches = xmlFunctionRegex.findAll(body).toList()
+        if (fnMatches.size > 1) {
+            return fnMatches.mapNotNull { fm ->
+                val name = fm.groupValues[1].trim()
+                val args = linkedMapOf<String, String>()
+                for (pm in xmlParamRegex.findAll(fm.groupValues[2])) {
+                    val k = pm.groupValues[1].trim()
+                    val v = pm.groupValues[2].trim()
+                    if (k.isNotEmpty()) args[k] = v
+                }
+                if (name.isNotEmpty()) ParsedToolCall(name, args, fm.value) else null
+            }
+        }
+        return listOfNotNull(parseSingleToolBody(body, rawBlock))
     }
 
     private fun parseGemmaNativeArgs(body: String): Map<String, String> {
@@ -274,13 +634,10 @@ object ToolCallEngine {
                 sb.append("<|eot_id|>")
             }
             ChatTemplate.GEMMA4 -> {
-                val gemmaBody = results.joinToString("\n") { res ->
+                results.forEach { res ->
                     val safeSummary = res.resultSummary.take(3600).replace("<|\"|>", "\"")
-                    "<|tool_response>response:${res.toolName}{output:<|\"|>$safeSummary<|\"|>}<tool_response|>"
+                    sb.append("<|tool_response>response:${res.toolName}{value:<|\"|>$safeSummary<|\"|>}<tool_response|>")
                 }
-                sb.append("<|turn>user\n")
-                sb.append(gemmaBody)
-                sb.append("<turn|>\n")
             }
             ChatTemplate.CHATML -> {
                 sb.append("<|im_start|>user\n")
@@ -594,8 +951,15 @@ object ToolCallEngine {
             "create_calendar_event", "add_calendar_event" -> {
                 if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
                 val title = call.arguments["title"] ?: call.arguments["summary"] ?: ""
-                val startMs = call.arguments["start_epoch_ms"]?.toLongOrNull() ?: (System.currentTimeMillis() + 3_600_000L)
-                val endMs = call.arguments["end_epoch_ms"]?.toLongOrNull() ?: (startMs + 3_600_000L)
+                val startRaw = call.arguments["start_epoch_ms"]
+                    ?: call.arguments["start_time"]
+                    ?: call.arguments["date_time"]
+                    ?: call.arguments["datetime"]
+                    ?: ""
+                val startMs = parseFlexibleEpochMs(startRaw) ?: (System.currentTimeMillis() + 3_600_000L)
+                val endMs = call.arguments["end_epoch_ms"]?.toLongOrNull()
+                    ?: parseFlexibleEpochMs(call.arguments["end_time"].orEmpty())
+                    ?: (startMs + 3_600_000L)
                 val loc = call.arguments["location"] ?: ""
                 val desc = call.arguments["description"] ?: ""
                 val res = com.blueocean.ai.assistant.DeviceToolsEngine.createCalendarEvent(context, title, startMs, endMs, loc, desc)
@@ -901,6 +1265,40 @@ object ToolCallEngine {
             }
         }
 
+        return null
+    }
+
+    internal fun parseFlexibleEpochMs(raw: String): Long? {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return null
+        trimmed.toLongOrNull()?.let { num ->
+            return if (num > 1_000_000_000_000L) num else if (num > 1_000_000_000L) num * 1000L else null
+        }
+        val zone = java.time.ZoneId.systemDefault()
+        runCatching {
+            return java.time.Instant.parse(trimmed).toEpochMilli()
+        }
+        runCatching {
+            return java.time.LocalDateTime.parse(trimmed.replace(' ', 'T')).atZone(zone).toInstant().toEpochMilli()
+        }
+        val isTomorrow = trimmed.contains("tomorrow", ignoreCase = true)
+        val timeMatch = Regex("""(\d{1,2})(?::(\d{2}))?\s*(am|pm)?""", RegexOption.IGNORE_CASE).find(trimmed)
+        if (timeMatch != null) {
+            var hour = timeMatch.groupValues[1].toIntOrNull() ?: return null
+            val min = timeMatch.groupValues[2].toIntOrNull() ?: 0
+            val ampm = timeMatch.groupValues[3].lowercase(Locale.US)
+            if (ampm == "pm" && hour in 1..11) hour += 12
+            if (ampm == "am" && hour == 12) hour = 0
+            if (hour in 0..23 && min in 0..59) {
+                var date = java.time.LocalDate.now(zone)
+                if (isTomorrow) date = date.plusDays(1)
+                var dt = date.atTime(hour, min).atZone(zone)
+                if (!isTomorrow && dt.toInstant().toEpochMilli() < System.currentTimeMillis() - 60_000L) {
+                    dt = dt.plusDays(1)
+                }
+                return dt.toInstant().toEpochMilli()
+            }
+        }
         return null
     }
 

@@ -1162,12 +1162,6 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         forceWebSearch: Boolean = false,
         explicitSearchQuery: String? = null
     ) {
-        val requestedAction = ScreenInteractionBridge.parseRequestedAction(query)
-        if (requestedAction != null) {
-            proposeScreenAction(requestedAction, describeScreenAction(requestedAction))
-            return
-        }
-
         genJob?.cancel()
         actionConfirmRow?.visibility = View.GONE
         sourcesScroll?.visibility = View.GONE
@@ -1227,6 +1221,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             )
 
             var finalClean = ""
+            var lastToolSummary = ""
             withContext(Dispatchers.IO) {
                 runCatching {
                     BlueOceanCoreRuntime.ensureModelLoaded(context)
@@ -1265,13 +1260,13 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                             }
                         }
                         val rawRound = acc.toString()
-                        val toolCalls = if (allowTools) ToolCallEngine.parseToolCalls(rawRound, maxCalls = 2) else emptyList()
+                        val toolCalls = if (allowTools) ToolCallEngine.parseToolCalls(rawRound, maxCalls = 3) else emptyList()
                         if (toolCalls.isEmpty()) {
                             finalClean = ResponseCleaner.cleanForFinal(rawRound, thinkingPreOpened = false)
                             break
                         }
                         withContext(Dispatchers.Main.immediate) {
-                            responseView?.text = "Running ${toolCalls.first().name}…"
+                            responseView?.text = "Running ${toolCalls.joinToString(", ") { it.name }}…"
                         }
                         val results = toolCalls.map {
                             ToolCallEngine.executeToolCall(
@@ -1282,6 +1277,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                                 db = if (memoryEnabled) db else null
                             )
                         }
+                        lastToolSummary = results.joinToString("\n") { it.resultSummary }.trim()
                         val newSources = results.flatMap { it.sources }
                         if (newSources.isNotEmpty()) {
                             liveSources = (liveSources + newSources).distinctBy { it.url }.mapIndexed { i, s -> s.copy(index = i + 1) }
@@ -1295,17 +1291,25 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                                 proposeScreenAction(proposedAct, describeScreenAction(proposedAct))
                             }
                         }
-                        val turnEnd = PromptBuilder.assistantTurnEndToken(overlayTemplate)
-                        val nextStart = PromptBuilder.assistantTurnStartToken(overlayTemplate, preOpenThink = false)
-                        currentPrompt = currentPrompt + com.blueocean.ai.engine.AgentTurnPipeline.sanitizeRawTurnForToolContinuation(rawRound) + turnEnd +
-                            ToolCallEngine.formatToolResponsesTurn(results, overlayTemplate) + nextStart
+                        currentPrompt = com.blueocean.ai.engine.AgentTurnPipeline.appendToolContinuation(
+                            currentPrompt = currentPrompt,
+                            rawRound = rawRound,
+                            results = results,
+                            template = overlayTemplate
+                        )
                     }
                     if (finalClean.isBlank()) {
+                        val effectiveSources = if (liveSources.isNotEmpty()) {
+                            liveSources.joinToString("\n\n") { s ->
+                                "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(450)}"
+                            }
+                        } else sourcesBlock
+                        val toolCtxNote = if (lastToolSummary.isNotBlank()) "\n\nRecent Tool Output:\n$lastToolSummary" else ""
                         val directPrompt = PromptBuilder.buildChatPrompt(
-                            userQuery = query,
+                            userQuery = query + toolCtxNote,
                             thinkingLevel = ThinkingLevel.OFF,
                             sessionMode = SessionMode.CHAT,
-                            sourcesBlock = sourcesBlock,
+                            sourcesBlock = effectiveSources,
                             screenContext = screenCtx,
                             chatTemplate = overlayTemplate,
                             enableTools = false,
@@ -1327,6 +1331,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                         val recoverRaw = recoverAcc.toString()
                         finalClean = ResponseCleaner.cleanForFinal(recoverRaw, thinkingPreOpened = false)
                             .ifBlank { ResponseCleaner.extractLooseFallback(recoverRaw, thinkingPreOpened = false) }
+                            .ifBlank { lastToolSummary }
                     }
                 }.onFailure { err ->
                     withContext(Dispatchers.Main.immediate) {

@@ -46,8 +46,8 @@ class V220UpgradeTestSuite {
             listOf(ToolExecutionResult("make_phone_call", "Calling Mom now.")),
             ChatTemplate.GEMMA4
         )
-        assertTrue(toolTurn.startsWith("<|turn>user\n"))
-        assertTrue(toolTurn.endsWith("<turn|>\n"))
+        assertTrue(toolTurn.startsWith("<|tool_response>response:make_phone_call{value:"))
+        assertTrue(toolTurn.endsWith("<tool_response|>"))
 
         val leaked = "Here is the answer.<turn|><|turn>model"
         val cleaned = ResponseCleaner.cleanForFinal(leaked, thinkingPreOpened = false)
@@ -121,7 +121,10 @@ class V220UpgradeTestSuite {
             "read_notifications"
         )
         for (tool in expectedTools) {
-            assertTrue("Missing $tool in tools prompt block", promptBlock.contains("`$tool("))
+            assertTrue(
+                "Missing $tool in tools prompt block",
+                promptBlock.contains("\"$tool\"") || promptBlock.contains("`$tool(")
+            )
         }
 
         val callMom = ToolCallEngine.parseToolCalls(

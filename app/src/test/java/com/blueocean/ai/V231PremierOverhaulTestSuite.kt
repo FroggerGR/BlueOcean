@@ -116,7 +116,7 @@ class V231PremierOverhaulTestSuite {
             listOf(ToolExecutionResult("web_search", "54F and light drizzle")),
             ChatTemplate.GEMMA4
         )
-        assertTrue(responseTurn.startsWith("<|turn>user\n<|tool_response>response:web_search{output:<|\"|>54F and light drizzle<|\"|>}<tool_response|><turn|>"))
+        assertEquals("<|tool_response>response:web_search{value:<|\"|>54F and light drizzle<|\"|>}<tool_response|>", responseTurn)
 
         val sanitized = AgentTurnPipeline.sanitizeRawTurnForToolContinuation("<|channel>thought\nChecking<turn|>")
         assertFalse(sanitized.contains("<turn|>"))

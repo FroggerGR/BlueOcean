@@ -159,6 +159,13 @@ CoreTopology detect_core_topology() {
     if (ncpus <= 0 || ncpus > 64) ncpus = 8;
     long maxFreq = 0;
     for (int i = 0; i < static_cast<int>(ncpus); ++i) {
+        std::string onlinePath = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/online";
+        std::ifstream of(onlinePath);
+        if (of.is_open()) {
+            int isOnline = 1;
+            of >> isOnline;
+            if (isOnline == 0) continue;
+        }
         std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq";
         std::ifstream f(path);
         long freq = 0;
@@ -167,6 +174,11 @@ CoreTopology detect_core_topology() {
         }
         if (freq > maxFreq) maxFreq = freq;
         cores.push_back({i, freq});
+    }
+    if (cores.empty()) {
+        for (int i = 0; i < static_cast<int>(ncpus); ++i) {
+            cores.push_back({i, 0});
+        }
     }
     std::sort(cores.begin(), cores.end(), [](const CoreFreq & a, const CoreFreq & b) {
         if (a.freq != b.freq) return a.freq > b.freq;
@@ -181,7 +193,7 @@ CoreTopology detect_core_topology() {
             nonLittle++;
         }
     }
-    topo.nonLittleCount = std::max(2, nonLittle);
+    topo.nonLittleCount = std::max(2, std::min(nonLittle, topo.totalCount));
     return topo;
 }
 
@@ -463,7 +475,8 @@ int generate_stream_internal(JNIEnv * env,
     std::vector<char> pieceBuf(256);
     static const char * kStopSeqs[] = {
         "<turn|>", "<|im_end|>", "<|eot_id|>", "<end_of_turn>",
-        "<|end_of_text|>", "<|endoftext|>", "<|turn>user", "<start_of_turn>user"
+        "<|end_of_text|>", "<|endoftext|>", "<|turn>user", "<start_of_turn>user",
+        "<|tool_response>", "<tool_response>"
     };
 
     auto find_earliest_stop = [&](const std::string & buf, size_t & outPos) -> bool {
@@ -642,7 +655,7 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeLoadModelEx(
 
 JNIEXPORT void JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeUnloadModel(JNIEnv *, jobject) {
-    g_cancel_gen_id.store(g_active_gen_id.load(std::memory_order_acquire) + 1, std::memory_order_release);
+    g_cancel_gen_id.store(g_active_gen_id.load(std::memory_order_acquire), std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_mutex);
     free_locked();
     LOGI("Model unloaded");
@@ -650,7 +663,7 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeUnloadModel(JNIEnv *, jobje
 
 JNIEXPORT void JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeCancelGeneration(JNIEnv *, jobject) {
-    g_cancel_gen_id.store(g_active_gen_id.load(std::memory_order_acquire) + 1, std::memory_order_release);
+    g_cancel_gen_id.store(g_active_gen_id.load(std::memory_order_acquire), std::memory_order_release);
 }
 
 JNIEXPORT jint JNICALL
