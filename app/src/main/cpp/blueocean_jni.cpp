@@ -54,7 +54,7 @@ void free_locked() {
     g_kv_tokens.clear();
     g_last_kv_prefix_hits = 0;
     if (g_ctx != nullptr) {
-        llama_clear_adapter_lora(g_ctx);
+        llama_set_adapters_lora(g_ctx, nullptr, 0, nullptr);
         llama_free(g_ctx);
         g_ctx = nullptr;
     }
@@ -168,8 +168,7 @@ bool load_model_internal(const std::string & modelPath,
 
     llama_model_params mparams = llama_model_default_params();
     // Never use mlock on non-root Android (Samsung One UI lmkd hazard)
-    mparams.use_mmap = useMmap;
-    mparams.use_mlock = false;
+    mparams.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
 #if defined(GGML_USE_VULKAN)
     mparams.n_gpu_layers = nGpuLayers > 0 ? nGpuLayers : 0;
 #else
@@ -187,9 +186,9 @@ bool load_model_internal(const std::string & modelPath,
         mparams.n_gpu_layers = 0;
         g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
     }
-    if (g_model == nullptr && mparams.use_mmap) {
+    if (g_model == nullptr && mparams.load_mode == LLAMA_LOAD_MODE_MMAP) {
         LOGI("mmap load failed; retrying without mmap");
-        mparams.use_mmap = false;
+        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
         g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
     }
     if (g_model == nullptr) {
@@ -340,7 +339,7 @@ int generate_stream_internal(JNIEnv * env,
     if (repeatPenalty > 1.001f && repeatLastN > 0) {
         llama_sampler_chain_add(
             sampler,
-            llama_sampler_init_penalties(repeatLastN, repeatPenalty, 0.0f, 0.0f)
+            llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), repeatLastN, repeatPenalty, 0.0f, 0.0f)
         );
     }
     if (!grammarStr.empty()) {
@@ -588,20 +587,22 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeSetLoraAdapter(
         JNIEnv *, jobject, jlong adapterHandle, jfloat scale) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_ctx == nullptr) return JNI_FALSE;
-    llama_clear_adapter_lora(g_ctx);
+    llama_set_adapters_lora(g_ctx, nullptr, 0, nullptr);
     llama_memory_clear(llama_get_memory(g_ctx), true);
     g_kv_tokens.clear();
     if (adapterHandle == 0) return JNI_TRUE;
     auto * adapter = reinterpret_cast<llama_adapter_lora *>(adapterHandle);
     if (g_loaded_loras.find(adapter) == g_loaded_loras.end()) return JNI_FALSE;
-    return llama_set_adapter_lora(g_ctx, adapter, scale) == 0 ? JNI_TRUE : JNI_FALSE;
+    llama_adapter_lora * adapters[1] = { adapter };
+    float scales[1] = { scale };
+    return llama_set_adapters_lora(g_ctx, adapters, 1, scales) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeClearLoraAdapters(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_ctx != nullptr) {
-        llama_clear_adapter_lora(g_ctx);
+        llama_set_adapters_lora(g_ctx, nullptr, 0, nullptr);
         llama_memory_clear(llama_get_memory(g_ctx), true);
         g_kv_tokens.clear();
     }
@@ -615,7 +616,7 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeFreeLoraAdapter(
     auto * adapter = reinterpret_cast<llama_adapter_lora *>(adapterHandle);
     if (g_loaded_loras.erase(adapter) > 0) {
         if (g_ctx != nullptr) {
-            llama_rm_adapter_lora(g_ctx, adapter);
+            llama_set_adapters_lora(g_ctx, nullptr, 0, nullptr);
             llama_memory_clear(llama_get_memory(g_ctx), true);
             g_kv_tokens.clear();
         }

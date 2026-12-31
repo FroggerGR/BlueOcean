@@ -89,7 +89,7 @@ jobs:
           GLSLC_BIN=$(find "$NDK_DIR/shader-tools" -name glslc -type f 2>/dev/null | head -n 1 || which glslc 2>/dev/null || true)
 
           BUILD_OK=0
-          if [[ -n "$GLSLC_BIN" ]]; then
+          if [[ -n "$GLSLC_BIN" && -f "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/vulkan/vulkan.hpp" ]]; then
             echo "Attempting Vulkan + ARMv8.2 max-perf build (glslc=$GLSLC_BIN)..."
             rm -rf /tmp/bo_native_build
             if cmake -S app/src/main/cpp -B /tmp/bo_native_build -G Ninja \
