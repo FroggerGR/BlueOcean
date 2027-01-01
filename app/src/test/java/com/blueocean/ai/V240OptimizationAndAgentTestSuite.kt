@@ -70,12 +70,12 @@ class V240OptimizationAndAgentTestSuite {
         assertTrue(warmup.contains("<|tool>declaration:toggle_flashlight{"))
         assertTrue(warmup.contains("<|tool>declaration:screen_action{"))
 
+        val policy = DynamicPausePolicy(kotlin.random.Random(42))
         for (i in 0 until 20) {
-            val p = DynamicPausePolicy.nextPauseMs(
-                sentence = "That sounds good.",
-                isParagraphBreak = (i % 2 == 0),
-                isContinuation = (i % 3 == 0),
-                seed = i
+            val p = policy.nextPauseMs(
+                completedSentence = "That sounds good.",
+                nextSentence = if (i % 3 == 0) "and let's roll." else "Next topic.",
+                isParagraphBreak = (i % 2 == 0)
             )
             assertTrue("Pause $p must stay in [200, 900]", p in 200L..900L)
         }
