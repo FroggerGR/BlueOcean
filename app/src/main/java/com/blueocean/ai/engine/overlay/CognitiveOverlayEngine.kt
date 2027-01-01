@@ -465,7 +465,8 @@ object CognitiveOverlayEngine {
         if (candidates.isEmpty()) return CandidateScore(0, "", 0.0, listOf("no_candidates"))
         return candidates
             .mapIndexed { idx, c -> scoreCandidate(idx, c, sources, expectCodeOrCanvas, prompt) }
-            .maxByOrNull { it.score }!!
+            .maxByOrNull { it.score }
+            ?: CandidateScore(0, candidates.first(), 0.0, listOf("fallback"))
     }
 
     /** Determines whether Best-of-N verification is safe for current thinking tier & thermal budget. */

@@ -298,9 +298,9 @@ bool load_model_internal(const std::string & modelPath,
         int cpu = topo.rankedCpus[i];
         if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppDecode.cpumask[cpu] = true;
     }
-    tppDecode.strict_cpu = true;
+    tppDecode.strict_cpu = false;
     tppDecode.poll = 50;
-    tppDecode.prio = GGML_SCHED_PRIO_HIGH;
+    tppDecode.prio = GGML_SCHED_PRIO_NORMAL;
     g_threadpool_decode = ggml_threadpool_new(&tppDecode);
 
     ggml_threadpool_params tppBatch = ggml_threadpool_params_default(batchThreads);
@@ -311,11 +311,20 @@ bool load_model_internal(const std::string & modelPath,
     }
     tppBatch.strict_cpu = false;
     tppBatch.poll = 50;
-    tppBatch.prio = GGML_SCHED_PRIO_HIGH;
+    tppBatch.prio = GGML_SCHED_PRIO_NORMAL;
     g_threadpool_batch = ggml_threadpool_new(&tppBatch);
 
-    if (g_threadpool_decode != nullptr || g_threadpool_batch != nullptr) {
+    if (g_threadpool_decode != nullptr && g_threadpool_batch != nullptr) {
         llama_attach_threadpool(g_ctx, g_threadpool_decode, g_threadpool_batch);
+    } else {
+        if (g_threadpool_decode) {
+            ggml_threadpool_free(g_threadpool_decode);
+            g_threadpool_decode = nullptr;
+        }
+        if (g_threadpool_batch) {
+            ggml_threadpool_free(g_threadpool_batch);
+            g_threadpool_batch = nullptr;
+        }
     }
 #endif
 
@@ -377,6 +386,10 @@ int generate_stream_internal(JNIEnv * env,
         return -5;
     }
     tokens.resize(static_cast<size_t>(nTok));
+    if (tokens.empty()) {
+        LOGE("Prompt tokenized to 0 tokens");
+        return -4;
+    }
 
     const uint32_t nCtx = llama_n_ctx(g_ctx);
     const size_t decodeReserve = std::min<size_t>(
@@ -600,7 +613,10 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetCapabilities(JNIEnv *, j
 JNIEXPORT void JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeUpdateThreads(
         JNIEnv *, jobject, jint nThreads, jint nThreadsBatch) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return;
+    }
     if (g_ctx != nullptr) {
         const int t = std::max(2, static_cast<int>(nThreads));
         const int tb = std::max(t, static_cast<int>(nThreadsBatch));

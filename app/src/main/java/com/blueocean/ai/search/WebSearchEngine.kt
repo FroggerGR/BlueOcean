@@ -569,11 +569,15 @@ class WebSearchEngine(
     ): List<WebPhoto> {
         val candidates = mutableListOf<WebPhoto>()
         // 1. Direct publisher og:image / non-thumbnail news photos first
-        sources.filter { !it.imageUrl.isNullOrBlank() && !it.imageUrl.contains("bing.com/th?") }
-            .forEach { candidates += WebPhoto(it.imageUrl!!, it.title, it.domain, it.url) }
+        sources.mapNotNull { s ->
+            val url = s.imageUrl?.takeIf { it.isNotBlank() && !it.contains("bing.com/th?") } ?: return@mapNotNull null
+            WebPhoto(url, s.title, s.domain, s.url)
+        }.forEach { candidates += it }
         // 2. Bing News / media:content thumbnails
-        sources.filter { !it.imageUrl.isNullOrBlank() && it.imageUrl.contains("bing.com/th?") }
-            .forEach { candidates += WebPhoto(it.imageUrl!!, it.title, it.domain, it.url) }
+        sources.mapNotNull { s ->
+            val url = s.imageUrl?.takeIf { it.isNotBlank() && it.contains("bing.com/th?") } ?: return@mapNotNull null
+            WebPhoto(url, s.title, s.domain, s.url)
+        }.forEach { candidates += it }
         // 3. Parallel Bing Images Async & Wikimedia Commons photos
         candidates.addAll(extraPhotos)
         if (ddgPhoto != null) candidates += ddgPhoto

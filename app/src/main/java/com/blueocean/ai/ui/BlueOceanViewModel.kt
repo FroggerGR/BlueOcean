@@ -80,6 +80,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ProjectPhase(val label: String) {
     IDLE("Idle"),
@@ -218,6 +219,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     val updateState: StateFlow<AppUpdateState> = GitHubAutoUpdater.sharedState
 
     // Decoupled interactive (chat/voice) job vs autonomous background project job
+    private val entryIdCounter = AtomicLong(System.currentTimeMillis())
+    private fun nextEntryId(): Long = entryIdCounter.incrementAndGet()
+
     private var interactiveGenJob: Job? = null
     private var backgroundProjectJob: Job? = null
     @Volatile
@@ -270,7 +274,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             runCatching { GitHubAutoUpdater.cleanupStaleApks(appContext) }
             autoUpdater.checkAndInstallOnLaunch(manualTrigger = false)
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             thermalController.band.collect { band ->
                 _uiState.update { it.copy(thermalBand = band) }
                 BlueOceanCoreRuntime.syncThermalThreads(appContext)
@@ -848,7 +852,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         replyText: String,
         openPreview: Boolean? = null
     ) {
-        val entryId = System.currentTimeMillis()
+        val entryId = nextEntryId()
         activeVoiceEntryId = entryId
         _uiState.update { state ->
             state.copy(
@@ -910,7 +914,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         // 2. Check if user wants to kick off an autonomous background Gauntlet project by voice
         val parsedCmd = NeonAgentOrchestrator.parseCommand(spokenQuery)
         if (parsedCmd is NeonCommand.Gauntlet) {
-            val entryId = System.currentTimeMillis()
+            val entryId = nextEntryId()
             val threadId = _uiState.value.activeThreadId ?: db.createThread(spokenQuery, SessionMode.TASK).also { newId ->
                 _uiState.update { it.copy(activeThreadId = newId) }
             }
@@ -937,7 +941,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         // 3. Normal interactive voice turn (cooperatively preempts any background project via withInteractivePriority)
         interactiveCancelled = false
         val currentMode = _uiState.value.sessionMode
-        val entryId = System.currentTimeMillis()
+        val entryId = nextEntryId()
         activeVoiceEntryId = entryId
         _uiState.update {
             it.copy(
@@ -962,8 +966,12 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         )
 
         interactiveGenJob = viewModelScope.launch(Dispatchers.IO) {
-            val threadId = _uiState.value.activeThreadId ?: db.createThread(spokenQuery, currentMode).also { newId ->
-                _uiState.update { it.copy(activeThreadId = newId) }
+            var threadId = _uiState.value.activeThreadId ?: 0L
+            try {
+            if (threadId == 0L) {
+                threadId = db.createThread(spokenQuery, currentMode).also { newId ->
+                    _uiState.update { it.copy(activeThreadId = newId) }
+                }
             }
             val state = _uiState.value
             val historyTurns = state.entries
@@ -1167,8 +1175,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             // Tier 2 mid-thinking autonomous search inside Voice Call (when a reasoning model emits [SEARCH: ...])
-            if (pass.triggeredSearchQuery != null && !interactiveCancelled) {
-                val requestedQ = pass.triggeredSearchQuery!!
+            val requestedVoiceQ = pass.triggeredSearchQuery
+            if (requestedVoiceQ != null && !interactiveCancelled) {
+                val requestedQ = requestedVoiceQ
                 updateEntry(entryId) { it.copy(statusLine = "Searching live web…") }
                 activeWebCtx = fetchWebContextIfNeeded(
                     entryId = entryId,
@@ -1306,6 +1315,34 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 status = statusDone,
                 tps = pass.lastTps
             )
+            } catch (ce: kotlin.coroutines.cancellation.CancellationException) {
+                voiceTurnGenerating.set(false)
+                _uiState.update { it.copy(isGenerating = false) }
+                throw ce
+            } catch (t: Throwable) {
+                voiceTurnGenerating.set(false)
+                val errMsg = "Voice turn error: ${t.message ?: t.javaClass.simpleName}"
+                if (threadId != 0L) {
+                    runCatching {
+                        finishAndPersist(
+                            threadId = threadId,
+                            entryId = entryId,
+                            question = spokenQuery,
+                            answer = errMsg,
+                            sources = emptyList(),
+                            artifacts = emptyList(),
+                            heroPhoto = null,
+                            status = "Error recovered",
+                            tps = 0.0
+                        )
+                    }.onFailure {
+                        _uiState.update { st -> st.copy(isGenerating = false) }
+                    }
+                } else {
+                    updateEntry(entryId) { it.copy(answer = errMsg, statusLine = "Error recovered", isStreaming = false) }
+                    _uiState.update { it.copy(isGenerating = false) }
+                }
+            }
         }
     }
 
@@ -1670,7 +1707,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val steering = NeonAgentOrchestrator.parseSteeringIntent(raw, hasActiveProj, hasActiveProj)
         if (steering != null && hasActiveProj) {
             val reply = applySteeringIntent(steering)
-            val entryId = System.currentTimeMillis()
+            val entryId = nextEntryId()
             _uiState.update { it.copy(inputText = "") }
             viewModelScope.launch(Dispatchers.IO) {
                 val threadId = _uiState.value.activeThreadId ?: db.createThread(raw, _uiState.value.sessionMode).also { newId ->
@@ -1696,7 +1733,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val currentMode = _uiState.value.sessionMode
         val parsedCmd = NeonAgentOrchestrator.parseCommand(raw)
         if (parsedCmd is NeonCommand.Gauntlet) {
-            val entryId = System.currentTimeMillis()
+            val entryId = nextEntryId()
             _uiState.update {
                 it.copy(
                     inputText = "",
@@ -1723,7 +1760,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         interactiveCancelled = false
-        val entryId = System.currentTimeMillis()
+        val entryId = nextEntryId()
         _uiState.update {
             it.copy(
                 inputText = "",
@@ -1739,8 +1776,12 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         interactiveGenJob = viewModelScope.launch(Dispatchers.IO) {
-            val threadId = _uiState.value.activeThreadId ?: db.createThread(raw, currentMode).also { newId ->
-                _uiState.update { it.copy(activeThreadId = newId) }
+            var threadId = _uiState.value.activeThreadId ?: 0L
+            try {
+            if (threadId == 0L) {
+                threadId = db.createThread(raw, currentMode).also { newId ->
+                    _uiState.update { it.copy(activeThreadId = newId) }
+                }
             }
 
             when (parsedCmd) {
@@ -1807,6 +1848,32 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         append(parsedCmd.prompt)
                     }
                     runInferencePipeline(threadId, entryId, raw, augmentedPrompt)
+                }
+            }
+            } catch (ce: kotlin.coroutines.cancellation.CancellationException) {
+                _uiState.update { it.copy(isGenerating = false) }
+                throw ce
+            } catch (t: Throwable) {
+                val errMsg = "Local error: ${t.message ?: t.javaClass.simpleName}"
+                if (threadId != 0L) {
+                    runCatching {
+                        finishAndPersist(
+                            threadId = threadId,
+                            entryId = entryId,
+                            question = raw,
+                            answer = errMsg,
+                            sources = emptyList(),
+                            artifacts = emptyList(),
+                            heroPhoto = null,
+                            status = "Error recovered",
+                            tps = 0.0
+                        )
+                    }.onFailure {
+                        _uiState.update { st -> st.copy(isGenerating = false) }
+                    }
+                } else {
+                    updateEntry(entryId) { it.copy(answer = errMsg, statusLine = "Error recovered", isStreaming = false) }
+                    _uiState.update { it.copy(isGenerating = false) }
                 }
             }
         }
@@ -1992,8 +2059,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         )
 
         // Tier 2: Model autonomously emitted [SEARCH: query] inside <think> -> run search and re-answer cleanly
-        if (pass1.triggeredSearchQuery != null && onMidThinkSearch != null && !isCancelledCheck()) {
-            val requestedQ = pass1.triggeredSearchQuery!!
+        val requestedPass1Q = pass1.triggeredSearchQuery
+        if (requestedPass1Q != null && onMidThinkSearch != null && !isCancelledCheck()) {
+            val requestedQ = requestedPass1Q
             updateEntry(entryId) { it.copy(statusLine = "Searching live web for “${requestedQ.take(36)}”…") }
             val midCtx = onMidThinkSearch(requestedQ)
             midSearchResult = midCtx
