@@ -167,9 +167,8 @@ fun SpatialControlPanel(
                 )
                 val caps = BlueOceanCoreRuntime.llamaBridge.capabilities()
                 val computeLabel = buildList {
-                    if ((caps and com.blueocean.ai.engine.NativeLlamaBridge.CAP_VULKAN_GPU) != 0) add("Vulkan GPU")
+                    add(BlueOceanCoreRuntime.llamaBridge.activeBackendLabel())
                     if ((caps and com.blueocean.ai.engine.NativeLlamaBridge.CAP_KLEIDIAI) != 0) add("KleidiAI")
-                    if ((caps and com.blueocean.ai.engine.NativeLlamaBridge.CAP_KV_Q8_0) != 0) add("Q8 KV")
                     add("${hardwareProfile.generation.optimalDecodeThreads}D/${hardwareProfile.generation.optimalBatchThreads}P")
                 }.joinToString(" · ")
                 Text(

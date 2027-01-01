@@ -270,7 +270,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             runCatching { GitHubAutoUpdater.cleanupStaleApks(appContext) }
             autoUpdater.checkAndInstallOnLaunch(manualTrigger = false)
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             thermalController.band.collect { band ->
                 _uiState.update { it.copy(thermalBand = band) }
                 BlueOceanCoreRuntime.syncThermalThreads(appContext)
@@ -1867,7 +1867,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var preempted = false
         var triggeredSearch: String? = null
         var lastUiEmitMs = 0L
-        val thermalDelay = if (statusPrefix == "Voice Call") 0L else thermalController.band.value.cooldownDelayMs
+        val thermalDelay = if (isBackgroundProject) thermalController.band.value.cooldownDelayMs else 0L
         val activeModelId = _uiState.value.activeModelId
 
         val lockRunner: suspend (suspend () -> Unit) -> Unit = if (isBackgroundProject) {

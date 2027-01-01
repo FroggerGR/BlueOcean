@@ -46,6 +46,9 @@ class V240OptimizationAndAgentTestSuite {
         assertTrue(cpp.contains("\"</tool_call>\""))
         assertTrue(cpp.contains("nativeWarmupPrefix"))
         assertTrue(cpp.contains("tppDecode.poll = 10"))
+        assertTrue(cpp.contains("std::try_to_lock"))
+        assertTrue(cpp.contains("nativeGetActiveGpuLayers"))
+        assertTrue(cpp.contains("cparams.op_offload = gpuOffloadActive"))
 
     }
 

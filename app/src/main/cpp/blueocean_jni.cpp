@@ -52,6 +52,7 @@ std::atomic<uint64_t> g_active_gen_id{0};
 std::atomic<uint64_t> g_cancel_gen_id{0};
 bool g_backend_initialized = false;
 int g_last_kv_prefix_hits = 0;
+std::atomic<int> g_active_gpu_layers{0};
 
 struct SamplerGuard {
     llama_sampler * ptr = nullptr;
@@ -65,6 +66,7 @@ struct SamplerGuard {
 void free_locked() {
     g_kv_tokens.clear();
     g_last_kv_prefix_hits = 0;
+    g_active_gpu_layers.store(0, std::memory_order_release);
     if (g_ctx != nullptr) {
         llama_set_adapters_lora(g_ctx, nullptr, 0, nullptr);
 #ifdef BLUEOCEAN_HAS_GGML_THREADPOOL
@@ -241,13 +243,19 @@ bool load_model_internal(const std::string & modelPath,
          flashAttn ? 1 : 0, kvCacheType);
 
     g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
+    if (g_model == nullptr && mparams.n_gpu_layers > 0 && mparams.load_mode == LLAMA_LOAD_MODE_MMAP) {
+        LOGI("GPU offload + mmap failed; retrying GPU offload without mmap to stay on GPU/NPU");
+        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+        g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
+    }
     if (g_model == nullptr && mparams.n_gpu_layers > 0) {
-        LOGI("GPU offload load failed; retrying CPU-only");
+        LOGI("GPU offload load failed even without mmap; falling back to CPU-only");
         mparams.n_gpu_layers = 0;
+        mparams.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
         g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
     }
     if (g_model == nullptr && mparams.load_mode == LLAMA_LOAD_MODE_MMAP) {
-        LOGI("mmap load failed; retrying without mmap");
+        LOGI("CPU mmap load failed; retrying without mmap");
         mparams.load_mode = LLAMA_LOAD_MODE_NONE;
         g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
     }
@@ -266,17 +274,27 @@ bool load_model_internal(const std::string & modelPath,
     cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 512);
     cparams.n_threads = decodeThreads;
     cparams.n_threads_batch = batchThreads;
-    cparams.offload_kqv = (mparams.n_gpu_layers > 0);
+    const bool gpuOffloadActive = (mparams.n_gpu_layers > 0);
+    cparams.offload_kqv = gpuOffloadActive;
+    cparams.op_offload = gpuOffloadActive;
     pin_to_performance_cores(cparams.n_threads);
 
-    bool enableFa = flashAttn || kvCacheType > 0;
-    cparams.flash_attn_type = enableFa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
-    if (kvCacheType == 1) {
-        cparams.type_k = GGML_TYPE_Q8_0;
-        cparams.type_v = GGML_TYPE_Q8_0;
-    } else if (kvCacheType == 2) {
-        cparams.type_k = GGML_TYPE_Q4_0;
-        cparams.type_v = GGML_TYPE_Q4_0;
+    if (gpuOffloadActive) {
+        // Keep 100% of attention + KV cache on Adreno Vulkan GPU / Hexagon NPU.
+        // Quantized Q8_0 KV + forced FlashAttn on Gemma 4 causes Vulkan -> CPU bounce per layer.
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cparams.type_k = GGML_TYPE_F16;
+        cparams.type_v = GGML_TYPE_F16;
+    } else {
+        bool enableFa = flashAttn || kvCacheType > 0;
+        cparams.flash_attn_type = enableFa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
+        if (kvCacheType == 1) {
+            cparams.type_k = GGML_TYPE_Q8_0;
+            cparams.type_v = GGML_TYPE_Q8_0;
+        } else if (kvCacheType == 2) {
+            cparams.type_k = GGML_TYPE_Q4_0;
+            cparams.type_v = GGML_TYPE_Q4_0;
+        }
     }
 
     g_ctx = llama_init_from_model(g_model, cparams);
@@ -320,8 +338,9 @@ bool load_model_internal(const std::string & modelPath,
     }
 #endif
 
-    LOGI("Model loaded cleanly (decode_threads=%d, batch_threads=%d, n_ubatch=%u)",
-         decodeThreads, batchThreads, cparams.n_ubatch);
+    g_active_gpu_layers.store(mparams.n_gpu_layers, std::memory_order_release);
+    LOGI("Model loaded cleanly (gpu_layers=%d, decode_threads=%d, batch_threads=%d, n_ubatch=%u)",
+         mparams.n_gpu_layers, decodeThreads, batchThreads, cparams.n_ubatch);
     return true;
 }
 
@@ -680,13 +699,19 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetCapabilities(JNIEnv *, j
 JNIEXPORT void JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeUpdateThreads(
         JNIEnv *, jobject, jint nThreads, jint nThreadsBatch) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_ctx != nullptr) {
-        const int t = std::max(2, static_cast<int>(nThreads));
-        const int tb = std::max(t, static_cast<int>(nThreadsBatch));
-        llama_set_n_threads(g_ctx, t, tb);
-        pin_to_performance_cores(t);
-    }
+    // Non-blocking try_to_lock: never stall UI or thermal callbacks while generation holds g_mutex
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || g_ctx == nullptr) return;
+    if (g_active_gpu_layers.load(std::memory_order_acquire) > 0) return;
+    const int t = std::max(2, static_cast<int>(nThreads));
+    const int tb = std::max(t, static_cast<int>(nThreadsBatch));
+    llama_set_n_threads(g_ctx, t, tb);
+    pin_to_performance_cores(t);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetActiveGpuLayers(JNIEnv *, jobject) {
+    return g_active_gpu_layers.load(std::memory_order_acquire);
 }
 
 JNIEXPORT jstring JNICALL

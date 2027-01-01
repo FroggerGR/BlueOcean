@@ -66,6 +66,7 @@ class NativeLlamaBridge {
     external fun nativeGetCapabilities(): Int
     external fun nativeGetSystemInfo(): String
     external fun nativeGetLastKvPrefixHits(): Int
+    external fun nativeGetActiveGpuLayers(): Int
     external fun nativeUpdateThreads(nThreads: Int, nThreadsBatch: Int)
     external fun nativeLoadModel(
         modelPath: String,
@@ -130,11 +131,23 @@ class NativeLlamaBridge {
         return path == null || current == path
     }
 
-    fun activeBackendLabel(): String = when {
-        hasCapability(CAP_HEXAGON_NPU) -> "Hexagon NPU"
-        hasCapability(CAP_VULKAN_GPU) -> "Adreno Vulkan GPU"
-        hasCapability(CAP_KLEIDIAI) -> "ARM64 KleidiAI"
-        else -> "ARM64 CPU"
+    fun activeGpuLayers(): Int = if (ensureLoaded()) {
+        runCatching { nativeGetActiveGpuLayers() }.getOrDefault(0)
+    } else 0
+
+    fun activeBackendLabel(): String {
+        val gpuLayers = activeGpuLayers()
+        val loaded = isModelLoaded()
+        return when {
+            hasCapability(CAP_HEXAGON_NPU) && (!loaded || gpuLayers > 0) ->
+                if (loaded) "Hexagon NPU (${gpuLayers}L)" else "Hexagon NPU"
+            hasCapability(CAP_VULKAN_GPU) && (!loaded || gpuLayers > 0) ->
+                if (loaded) "Adreno Vulkan GPU (${gpuLayers}L)" else "Adreno Vulkan GPU"
+            loaded && (hasCapability(CAP_VULKAN_GPU) || hasCapability(CAP_HEXAGON_NPU)) && gpuLayers == 0 ->
+                "CPU Fallback (0L)"
+            hasCapability(CAP_KLEIDIAI) -> "ARM64 KleidiAI"
+            else -> "ARM64 CPU"
+        }
     }
 
     suspend fun warmupPrefix(prompt: String): Int = withContext(Dispatchers.IO) {
