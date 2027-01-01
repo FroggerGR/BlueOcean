@@ -14,6 +14,7 @@ import com.blueocean.ai.agent.SwarmExecutor
 import com.blueocean.ai.agent.SwarmOrigin
 import com.blueocean.ai.agent.SwarmWorkerRole
 import com.blueocean.ai.agent.SwarmWorkerState
+import com.blueocean.ai.assistant.ScreenInteractionBridge
 import com.blueocean.ai.engine.AgentTurnPipeline
 import com.blueocean.ai.engine.CanvasPayload
 import com.blueocean.ai.engine.CanvasPreviewEngine
@@ -2812,7 +2813,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             if (matchedToolSkills.isNotEmpty()) {
                 append("[Verified tool examples from past runs:]\n")
                 matchedToolSkills.forEach { sk ->
-                    append("- "").append(sk.userPattern).append("" -> ").append(sk.exampleCall).append("\n")
+                    append("- \"").append(sk.userPattern).append("\" -> ").append(sk.exampleCall).append("\n")
                 }
             }
         }
