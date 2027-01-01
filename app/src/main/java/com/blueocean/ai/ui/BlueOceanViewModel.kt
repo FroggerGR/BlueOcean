@@ -234,7 +234,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     private val corePrefs = appContext.getSharedPreferences("blueocean_core_prefs", Context.MODE_PRIVATE)
 
     init {
-        com.blueocean.ai.engine.overlay.CognitiveOverlayEngine.loadMicroModelsFromAssets(appContext)
         val prefs = appContext.getSharedPreferences(FemaleVoicePresets.PREFS_NAME, Context.MODE_PRIVATE)
         val savedPreset = FemaleVoicePresets.byId(prefs.getString(FemaleVoicePresets.KEY_PRESET_ID, FemaleVoicePresets.DEFAULT_PRESET_ID))
         voiceEngine.setVoicePreset(savedPreset)
@@ -251,7 +250,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             ModelCatalog.BUNDLED_MODEL_ID
         }
         val migratedSpec = ModelCatalog.byId(migratedModelId)
-        val initialTargetCtx = computeTargetContextTokens(savedThinking, savedMaxCtx)
 
         _uiState.update {
             it.copy(
@@ -260,7 +258,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 githubUpdateToken = autoUpdater.getConfiguredToken(),
                 thinkingLevel = savedThinking,
                 maxContextOverride = savedMaxCtx,
-                activeContextTokens = initialTargetCtx,
+                activeContextTokens = hardwareProfile.recommendedContextTokens,
                 customPersona = savedPersona,
                 isMemoryEnabled = savedMemEnabled,
                 activeModelId = migratedSpec.id,
@@ -270,6 +268,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         thermalController.start()
         BlueOceanCoreRuntime.attachThermalController(thermalController)
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { com.blueocean.ai.engine.overlay.CognitiveOverlayEngine.loadMicroModelsFromAssets(appContext) }
+            val resolvedCtx = runCatching { computeTargetContextTokens(savedThinking, savedMaxCtx) }
+                .getOrDefault(hardwareProfile.recommendedContextTokens)
+            _uiState.update { it.copy(activeContextTokens = resolvedCtx) }
             runCatching { installer.purgeUnsupportedModels() }
             runCatching { GitHubAutoUpdater.cleanupStaleApks(appContext) }
             autoUpdater.checkAndInstallOnLaunch(manualTrigger = false)

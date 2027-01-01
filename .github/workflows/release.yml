@@ -103,11 +103,6 @@ jobs:
 
           mkdir -p app/src/main/jniLibs/arm64-v8a
           cp /tmp/bo_native_build/libblueocean_llama.so app/src/main/jniLibs/arm64-v8a/libblueocean_llama.so
-          ADRENO_BIN_LIB=$(find /tmp/bo_native_build -name "libadreno-opencl-kernels.so" -type f | head -n 1 || true)
-          if [[ -n "$ADRENO_BIN_LIB" && -f "$ADRENO_BIN_LIB" ]]; then
-            cp "$ADRENO_BIN_LIB" app/src/main/jniLibs/arm64-v8a/libadreno-opencl-kernels.so
-            echo "Bundled prebuilt Qualcomm Adreno OpenCL kernel library: libadreno-opencl-kernels.so"
-          fi
           CPP_SHARED=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*aarch64-linux-android*/libc++_shared.so" | head -n 1 || true)
           if [[ -n "$CPP_SHARED" && -f "$CPP_SHARED" ]]; then
             cp "$CPP_SHARED" app/src/main/jniLibs/arm64-v8a/libc++_shared.so

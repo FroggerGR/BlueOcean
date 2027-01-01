@@ -191,7 +191,10 @@ class ModelInstaller(private val context: Context) {
                 }
             }
             if (target.exists()) target.delete()
-            tmp.renameTo(target)
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
             onProgress(ModelInstallProgress(spec.id, target.length(), target.length(), "Ready"))
             return@withContext target
         }

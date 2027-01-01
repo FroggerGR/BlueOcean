@@ -21,15 +21,15 @@ class V247NativeStabilityTestSuite {
     }
 
     @Test
-    fun cmakeAndReleaseWorkflowEnableAdrenoOpenClAndRemoveDeadBackends() {
+    fun cmakeAndReleaseWorkflowEnable16KbSafeAdrenoOpenCl() {
         val cmake = readProjectFile("src/main/cpp/CMakeLists.txt")
         assertTrue(
             "CMakeLists.txt must enable BLUEOCEAN_ENABLE_OPENCL by default",
             cmake.contains("option(BLUEOCEAN_ENABLE_OPENCL \"Enable Qualcomm Adreno OpenCL GPU offload on ARM64\" ON)")
         )
         assertTrue(
-            "CMakeLists.txt must enable GGML_OPENCL_USE_ADRENO_BIN_KERNELS",
-            cmake.contains("set(GGML_OPENCL_USE_ADRENO_BIN_KERNELS ON CACHE BOOL \"\" FORCE)")
+            "CMakeLists.txt must disable 4KB-aligned prebuilt bin kernels to preserve 16KB page alignment",
+            cmake.contains("set(GGML_OPENCL_USE_ADRENO_BIN_KERNELS OFF CACHE BOOL \"\" FORCE)")
         )
         assertTrue(
             "CMakeLists.txt must target OpenCL 200 for broad Adreno driver compatibility",
@@ -45,8 +45,8 @@ class V247NativeStabilityTestSuite {
             "release.yml must pass -DBLUEOCEAN_ENABLE_OPENCL=ON",
             workflow.contains("-DBLUEOCEAN_ENABLE_OPENCL=ON")
         )
-        assertTrue(
-            "release.yml must bundle libadreno-opencl-kernels.so when built",
+        assertFalse(
+            "release.yml must not bundle 4KB-aligned libadreno-opencl-kernels.so",
             workflow.contains("libadreno-opencl-kernels.so")
         )
         assertFalse(

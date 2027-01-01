@@ -342,7 +342,9 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_vault_chunks_doc ON vault_chunks(doc_id, chunk_index)")
-        db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS vault_chunks_fts USING fts4(heading, body)")
+        runCatching {
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS vault_chunks_fts USING fts4(heading, body)")
+        }
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_norm ON user_memories(normalized_content)")
         db.execSQL(
             """
