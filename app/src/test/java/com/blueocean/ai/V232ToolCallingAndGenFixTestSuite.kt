@@ -45,8 +45,8 @@ class V232ToolCallingAndGenFixTestSuite {
     @Test
     fun phoneIntegrationFlowsRouteThroughAiToolCallingWithoutPredefinedScripts() {
         val vm = readProjectFile("src/main/java/com/blueocean/ai/ui/BlueOceanViewModel.kt")
-        assertFalse(
-            "Voice Call & Chat must let the AI model decide phone tool calls instead of intercepting with tryFastPathDeviceCommand",
+        assertTrue(
+            "v2.5.0 Tier 0 fast-path deterministic device command router must be wired in BlueOceanViewModel",
             vm.contains("tryFastPathDeviceCommand(")
         )
 

@@ -22,9 +22,9 @@ class V220UpgradeTestSuite {
     @Test
     fun gemma4E2bIsDefaultModelAndLegacyQwen2bIsMigrated() {
         val spec = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID)
-        assertEquals("hauhau-gemma4-e2b-uncensored-q4_k_p", spec.id)
-        assertEquals(3_450_277_824L, spec.exactBytes)
-        assertEquals(3_450_277_824L, ModelInstaller.DEFAULT_MODEL_EXACT_BYTES)
+        assertEquals("hauhau-gemma4-e2b-uncensored-q6_k_p", spec.id)
+        assertEquals(3_866_957_760L, spec.exactBytes)
+        assertEquals(3_866_957_760L, ModelInstaller.DEFAULT_MODEL_EXACT_BYTES)
         assertTrue(spec.downloadUrl.contains("HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive"))
         assertFalse(ModelCatalog.isKnownModelId("hauhau-qwen3.5-2b-uncensored-q4_k_m"))
         assertEquals(ChatTemplate.GEMMA4, PromptBuilder.chatTemplateForModel(spec.id))

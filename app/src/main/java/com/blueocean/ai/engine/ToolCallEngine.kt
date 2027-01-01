@@ -495,8 +495,9 @@ object ToolCallEngine {
                 }
             }
         }
-        // Fallback: if Gemma 4 accidentally emitted a valid tool call inside <|channel>thought, recover it instead of silently dropping it
-        if (out.isEmpty() && rawModelOutput.length != withoutClosedThink.length) {
+        // Fallback: if Gemma 4 accidentally emitted a valid tool call inside <|channel>thought (or no visible answer exists outside think), recover it instead of silently dropping it
+        val hasGemmaThoughtChannel = rawModelOutput.contains("<|channel>thought", ignoreCase = true)
+        if (out.isEmpty() && rawModelOutput.length != withoutClosedThink.length && (hasGemmaThoughtChannel || withoutClosedThink.isBlank())) {
             for (match in toolCallBlockRegex.findAll(rawModelOutput)) {
                 if (out.size >= maxCalls) break
                 val inner = (match.groupValues[1].ifBlank { match.groupValues[2] }.ifBlank { match.groupValues[3] }).trim()
