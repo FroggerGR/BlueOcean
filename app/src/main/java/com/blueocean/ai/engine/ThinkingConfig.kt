@@ -606,7 +606,6 @@ object PromptBuilder {
         }
         if (isVoiceCall) {
             sys.append(VOICE_SYSTEM_PREFIX)
-            sys.append(VOICE_MODE_DIRECTIVE)
         } else {
             sys.append(STATIC_SYSTEM_PREFIX)
             if (thinkingLevel.allowsThinking && chatTemplate != ChatTemplate.GEMMA4) {
@@ -686,6 +685,43 @@ object PromptBuilder {
 
         val preOpenThink = thinkingLevel.allowsThinking && !isVoiceCall
         sb.append(assistantTurnStartToken(chatTemplate, preOpenThink))
+        return sb.toString()
+    }
+
+    /** Builds the static Voice Call system + calibration prefix so KV cache can be pre-warmed on call start. */
+    fun buildVoiceWarmupPrefix(
+        chatTemplate: ChatTemplate,
+        includeScreenTools: Boolean = false,
+        enableMemoryTools: Boolean = true,
+        enableDeviceTools: Boolean = true,
+        customPersona: String = ""
+    ): String {
+        val sb = StringBuilder()
+        val sys = StringBuilder()
+        sys.append(VOICE_SYSTEM_PREFIX)
+        if (customPersona.isNotBlank()) {
+            sys.append("\n\nUser Custom Instructions:\n").append(customPersona.trim().take(600))
+        }
+        sys.append("\n\n").append(
+            ToolCallEngine.buildToolsPromptBlock(
+                includeScreenTools = includeScreenTools,
+                isVoiceCall = true,
+                enableMemoryTools = enableMemoryTools,
+                enableDeviceTools = enableDeviceTools,
+                chatTemplate = chatTemplate
+            )
+        )
+        appendMessage(sb, chatTemplate, "system", sys.toString())
+        for (ex in VOICE_FEW_SHOT_CALIBRATION) {
+            appendMessage(sb, chatTemplate, "user", ex.user)
+            appendMessage(
+                sb,
+                chatTemplate,
+                "assistant",
+                ex.assistant,
+                assistantThinkPrefix = if (chatTemplate == ChatTemplate.CHATML) "<think>\n</think>\n" else ""
+            )
+        }
         return sb.toString()
     }
 

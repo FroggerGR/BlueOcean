@@ -757,12 +757,33 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             onBargeIn = { spokenPrefix -> handleVoiceBargeIn(spokenPrefix) }
         )
         listenForVoiceCallTurn(initialRouteSettle = true)
+        // Pre-warm the static Voice Call system prompt into the KV cache while the user speaks Turn 1
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val st = _uiState.value
+                val tmpl = PromptBuilder.chatTemplateForModel(st.activeModelId)
+                val warmup = PromptBuilder.buildVoiceWarmupPrefix(
+                    chatTemplate = tmpl,
+                    includeScreenTools = com.blueocean.ai.assistant.ScreenInteractionBridge.isConnected(),
+                    enableMemoryTools = st.isMemoryEnabled,
+                    enableDeviceTools = true,
+                    customPersona = st.customPersona
+                )
+                BlueOceanCoreRuntime.withInteractivePriority {
+                    if (BlueOceanCoreRuntime.ensureModelLoaded(appContext)) {
+                        llamaBridge.warmupPrefix(warmup)
+                    }
+                }
+            }
+        }
     }
 
     fun endVoiceCall() {
         stopInteractiveGeneration()
         voiceEngine.setVoiceCallActive(false)
         BlueOceanVoiceCallService.stop(appContext)
+        com.blueocean.ai.assistant.DeviceToolsEngine.setLiveCameraTorchController(null)
+        com.blueocean.ai.assistant.DeviceToolsEngine.releaseVisionClients()
         _uiState.update {
             it.copy(
                 showVoiceWorkspacePreview = false,
@@ -793,6 +814,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setVoiceCallCameraEnabled(enabled: Boolean) {
+        if (!enabled) {
+            com.blueocean.ai.assistant.DeviceToolsEngine.setLiveCameraTorchController(null)
+            com.blueocean.ai.assistant.DeviceToolsEngine.releaseVisionClients()
+        }
         _uiState.update {
             it.copy(
                 isVoiceCallCameraEnabled = enabled,
@@ -1009,6 +1034,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val liveCamCtx = if (_uiState.value.isVoiceCallCameraEnabled && _uiState.value.liveCallVisionSummary.isNotBlank()) {
                 "Live Phone Camera Feed (what the user is pointing their camera at right now):\n" + _uiState.value.liveCallVisionSummary
             } else ""
+            val voiceScreenConnected = com.blueocean.ai.assistant.ScreenInteractionBridge.isConnected()
             val prompt = PromptBuilder.buildChatPrompt(
                 userQuery = spokenQuery,
                 thinkingLevel = ThinkingLevel.LOW,
@@ -1022,6 +1048,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 activeProjectSummary = projSummary,
                 chatTemplate = voiceTemplate,
                 enableTools = allowVoiceTools,
+                includeScreenTools = voiceScreenConnected,
                 customPersona = state.customPersona,
                 memoriesBlock = voiceMemoriesBlock
             )
@@ -1067,7 +1094,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             )
             var voiceToolRound = 0
             var lastVoiceToolSummary = ""
-            while (allowVoiceTools && voiceToolRound < 3 && !interactiveCancelled) {
+            while (allowVoiceTools && voiceToolRound < 6 && !interactiveCancelled) {
                 val calls = ToolCallEngine.parseToolCalls(pass.rawText, maxCalls = 3)
                 if (calls.isEmpty()) break
                 voiceToolRound++

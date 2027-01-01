@@ -59,6 +59,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.blueocean.ai.assistant.DeviceToolsEngine
+import com.blueocean.ai.engine.BlueOceanCoreRuntime
+import com.blueocean.ai.engine.InferenceOwner
 import com.blueocean.ai.ui.theme.BlueOceanColors
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
@@ -109,6 +111,8 @@ fun LiveCallCameraPanel(
     DisposableEffect(Unit) {
         onDispose {
             isDisposed.set(true)
+            DeviceToolsEngine.setLiveCameraTorchController(null)
+            DeviceToolsEngine.releaseVisionClients()
             val provider = cameraProviderRef
             val cases = boundUseCases
             if (provider != null && cases.isNotEmpty()) {
@@ -172,7 +176,8 @@ fun LiveCallCameraPanel(
                 analysis.setAnalyzer(analysisExecutor) { proxy ->
                     val now = System.currentTimeMillis()
                     val forced = forceNextFrame.getAndSet(false)
-                    if (!forced && (now - lastAnalyzeMs.get() < 1400L || isAnalyzing.get())) {
+                    val llmBusy = BlueOceanCoreRuntime.activeInferenceOwner != InferenceOwner.NONE
+                    if (!forced && (llmBusy || now - lastAnalyzeMs.get() < 3000L || isAnalyzing.get())) {
                         proxy.close()
                         return@setAnalyzer
                     }
@@ -220,10 +225,16 @@ fun LiveCallCameraPanel(
         }, ContextCompat.getMainExecutor(context))
     }
 
-    LaunchedEffect(torchEnabled, boundCamera) {
+    LaunchedEffect(torchEnabled, boundCamera, useFrontCamera) {
         val cam = boundCamera ?: return@LaunchedEffect
         if (cam.cameraInfo.hasFlashUnit() && !useFrontCamera) {
+            DeviceToolsEngine.setLiveCameraTorchController { desiredOn ->
+                torchEnabled = desiredOn
+                runCatching { cam.cameraControl.enableTorch(desiredOn); true }.getOrDefault(false)
+            }
             runCatching { cam.cameraControl.enableTorch(torchEnabled) }
+        } else {
+            DeviceToolsEngine.setLiveCameraTorchController(null)
         }
     }
 

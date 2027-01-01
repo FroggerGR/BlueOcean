@@ -37,6 +37,7 @@ constexpr jint CAP_EMBEDDINGS         = 1 << 5;
 constexpr jint CAP_REPEAT_PENALTY     = 1 << 6;
 constexpr jint CAP_BIG_CORE_AFFINITY  = 1 << 7;
 constexpr jint CAP_KLEIDIAI           = 1 << 8;
+constexpr jint CAP_HEXAGON_NPU        = 1 << 9;
 
 std::mutex g_mutex;
 llama_model * g_model = nullptr;
@@ -228,7 +229,7 @@ bool load_model_internal(const std::string & modelPath,
     llama_model_params mparams = llama_model_default_params();
     // Never use mlock on non-root Android (Samsung One UI lmkd hazard)
     mparams.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-#if defined(GGML_USE_VULKAN)
+#if defined(GGML_USE_VULKAN) || defined(GGML_USE_HEXAGON)
     mparams.n_gpu_layers = nGpuLayers > 0 ? nGpuLayers : 0;
 #else
     (void)nGpuLayers;
@@ -299,7 +300,7 @@ bool load_model_internal(const std::string & modelPath,
         if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppDecode.cpumask[cpu] = true;
     }
     tppDecode.strict_cpu = true;
-    tppDecode.poll = 50;
+    tppDecode.poll = 10;
     tppDecode.prio = GGML_SCHED_PRIO_HIGH;
     g_threadpool_decode = ggml_threadpool_new(&tppDecode);
 
@@ -310,7 +311,7 @@ bool load_model_internal(const std::string & modelPath,
         if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppBatch.cpumask[cpu] = true;
     }
     tppBatch.strict_cpu = false;
-    tppBatch.poll = 50;
+    tppBatch.poll = 10;
     tppBatch.prio = GGML_SCHED_PRIO_HIGH;
     g_threadpool_batch = ggml_threadpool_new(&tppBatch);
 
@@ -478,13 +479,25 @@ int generate_stream_internal(JNIEnv * env,
         "<|end_of_text|>", "<|endoftext|>", "<|turn>user", "<start_of_turn>user",
         "<|tool_response>", "<tool_response>"
     };
+    static const char * kInclusiveStopSeqs[] = {
+        "<tool_call|>", "</tool_call>", "<|tool_call_end|>"
+    };
 
-    auto find_earliest_stop = [&](const std::string & buf, size_t & outPos) -> bool {
+    auto find_earliest_stop = [&](const std::string & buf, size_t & outPos, size_t & outEmitEnd) -> bool {
         outPos = std::string::npos;
+        outEmitEnd = std::string::npos;
         for (const char * seq : kStopSeqs) {
             size_t pos = buf.find(seq);
             if (pos != std::string::npos && (outPos == std::string::npos || pos < outPos)) {
                 outPos = pos;
+                outEmitEnd = pos;
+            }
+        }
+        for (const char * seq : kInclusiveStopSeqs) {
+            size_t pos = buf.find(seq);
+            if (pos != std::string::npos && (outPos == std::string::npos || pos < outPos)) {
+                outPos = pos;
+                outEmitEnd = pos + std::strlen(seq);
             }
         }
         return outPos != std::string::npos;
@@ -492,16 +505,21 @@ int generate_stream_internal(JNIEnv * env,
 
     auto longest_stop_prefix_suffix = [&](const std::string & buf) -> size_t {
         size_t best = 0;
-        for (const char * seq : kStopSeqs) {
-            const size_t slen = std::strlen(seq);
-            const size_t maxCheck = std::min(slen - 1, buf.size());
-            for (size_t k = maxCheck; k > best; --k) {
-                if (buf.compare(buf.size() - k, k, seq, k) == 0) {
-                    best = k;
-                    break;
+        auto checkList = [&](const char * const * list, size_t count) {
+            for (size_t idx = 0; idx < count; ++idx) {
+                const char * seq = list[idx];
+                const size_t slen = std::strlen(seq);
+                const size_t maxCheck = std::min(slen - 1, buf.size());
+                for (size_t k = maxCheck; k > best; --k) {
+                    if (buf.compare(buf.size() - k, k, seq, k) == 0) {
+                        best = k;
+                        break;
+                    }
                 }
             }
-        }
+        };
+        checkList(kStopSeqs, sizeof(kStopSeqs) / sizeof(kStopSeqs[0]));
+        checkList(kInclusiveStopSeqs, sizeof(kInclusiveStopSeqs) / sizeof(kInclusiveStopSeqs[0]));
         return best;
     };
 
@@ -525,9 +543,10 @@ int generate_stream_internal(JNIEnv * env,
         if (n > 0) {
             utf8Buf.append(pieceBuf.data(), static_cast<size_t>(n));
             size_t stopPos = std::string::npos;
-            if (find_earliest_stop(utf8Buf, stopPos)) {
-                if (stopPos > 0) {
-                    size_t readyLen = complete_utf8_prefix_len(utf8Buf.substr(0, stopPos));
+            size_t emitEnd = std::string::npos;
+            if (find_earliest_stop(utf8Buf, stopPos, emitEnd)) {
+                if (emitEnd > 0) {
+                    size_t readyLen = complete_utf8_prefix_len(utf8Buf.substr(0, emitEnd));
                     if (readyLen > 0) {
                         emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), readyLen);
                     }
@@ -560,7 +579,8 @@ int generate_stream_internal(JNIEnv * env,
 
     if (!hitStringStop && !utf8Buf.empty()) {
         size_t stopPos = std::string::npos;
-        size_t emitCap = find_earliest_stop(utf8Buf, stopPos) ? stopPos : utf8Buf.size();
+        size_t emitEnd = std::string::npos;
+        size_t emitCap = find_earliest_stop(utf8Buf, stopPos, emitEnd) ? emitEnd : utf8Buf.size();
         size_t safeLen = emitCap > 0 ? complete_utf8_prefix_len(utf8Buf.substr(0, emitCap)) : 0;
         if (safeLen > 0) {
             emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), safeLen);
@@ -568,6 +588,63 @@ int generate_stream_internal(JNIEnv * env,
     }
 
     return generated;
+}
+
+int warmup_prefix_internal(const std::string & prompt) {
+    if (g_model == nullptr || g_ctx == nullptr || prompt.empty()) return 0;
+    const uint64_t myGenId = g_active_gen_id.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const llama_vocab * vocab = llama_model_get_vocab(g_model);
+    const bool addBos = llama_vocab_get_add_bos(vocab);
+    const int nPromptRaw = llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
+                                          nullptr, 0, addBos, true);
+    if (nPromptRaw >= 0 || nPromptRaw == INT32_MIN) return 0;
+    std::vector<llama_token> tokens(static_cast<size_t>(-nPromptRaw));
+    const int nTok = llama_tokenize(vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
+                                    tokens.data(), static_cast<int32_t>(tokens.size()), addBos, true);
+    if (nTok <= 0) return 0;
+    tokens.resize(static_cast<size_t>(nTok));
+
+    const uint32_t nCtx = llama_n_ctx(g_ctx);
+    if (tokens.size() >= nCtx - 64) {
+        tokens.resize(nCtx > 128 ? (nCtx - 128) : nCtx / 2);
+    }
+
+    size_t lcp = 0;
+    const size_t maxLcp = std::min(g_kv_tokens.size(), tokens.size());
+    while (lcp < maxLcp && g_kv_tokens[lcp] == tokens[lcp]) lcp++;
+    if (lcp == tokens.size()) {
+        return static_cast<int>(tokens.size());
+    }
+
+    llama_memory_t mem = llama_get_memory(g_ctx);
+    if (lcp == 0) {
+        llama_memory_clear(mem, true);
+        g_kv_tokens.clear();
+    } else if (lcp < g_kv_tokens.size()) {
+        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(lcp), -1)) {
+            llama_memory_clear(mem, true);
+            g_kv_tokens.clear();
+            lcp = 0;
+        } else {
+            g_kv_tokens.resize(lcp);
+        }
+    }
+
+    const int32_t nBatch = static_cast<int32_t>(llama_n_batch(g_ctx));
+    for (size_t i = lcp; i < tokens.size(); i += static_cast<size_t>(nBatch)) {
+        if (is_cancelled(myGenId)) return static_cast<int>(g_kv_tokens.size());
+        int32_t chunk = static_cast<int32_t>(std::min<size_t>(static_cast<size_t>(nBatch), tokens.size() - i));
+        llama_batch batch = llama_batch_get_one(tokens.data() + i, chunk);
+        if (llama_decode(g_ctx, batch) != 0) {
+            llama_memory_clear(mem, true);
+            g_kv_tokens.clear();
+            return -1;
+        }
+        g_kv_tokens.insert(g_kv_tokens.end(), tokens.begin() + static_cast<ptrdiff_t>(i),
+                           tokens.begin() + static_cast<ptrdiff_t>(i + chunk));
+    }
+    LOGI("KV prefix warmed: %zu tokens cached", g_kv_tokens.size());
+    return static_cast<int>(g_kv_tokens.size());
 }
 } // namespace
 
@@ -593,6 +670,9 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetCapabilities(JNIEnv *, j
 #endif
 #if defined(GGML_USE_KLEIDIAI)
     caps |= CAP_KLEIDIAI;
+#endif
+#if defined(GGML_USE_HEXAGON)
+    caps |= CAP_HEXAGON_NPU;
 #endif
     return caps;
 }
@@ -780,6 +860,19 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeFreeLoraAdapter(
         }
         llama_adapter_lora_free(adapter);
     }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeWarmupPrefix(
+        JNIEnv * env, jobject, jstring jPrompt) {
+    if (jPrompt == nullptr) return 0;
+    const char * promptChars = env->GetStringUTFChars(jPrompt, nullptr);
+    if (promptChars == nullptr) return 0;
+    std::string prompt(promptChars);
+    env->ReleaseStringUTFChars(jPrompt, promptChars);
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return warmup_prefix_internal(prompt);
 }
 
 } // extern "C"

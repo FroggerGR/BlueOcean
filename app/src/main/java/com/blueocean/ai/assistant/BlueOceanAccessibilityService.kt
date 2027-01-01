@@ -21,7 +21,9 @@ data class ScreenNodeBox(
     val right: Int,
     val bottom: Int,
     val isClickable: Boolean = false,
-    val isEditable: Boolean = false
+    val isEditable: Boolean = false,
+    val index: Int = 0,
+    val isImage: Boolean = false
 ) {
     fun intersects(region: RectF): Boolean =
         right >= region.left && left <= region.right && bottom >= region.top && top <= region.bottom
@@ -45,6 +47,9 @@ sealed class ScreenAction {
     data object GoHome : ScreenAction()
     data class OpenApp(val appName: String) : ScreenAction()
     data class CopyText(val text: String) : ScreenAction()
+    data class ClickNode(val nodeId: Int) : ScreenAction()
+    data object ReadScreen : ScreenAction()
+    data class InspectScreenImage(val nodeId: Int? = null) : ScreenAction()
 }
 
 /**
@@ -114,6 +119,28 @@ object ScreenInteractionBridge {
             ?.text
             ?.take(200)
             .orEmpty()
+    }
+
+    fun captureIndexedScreenTree(maxNodes: Int = 65): String {
+        return serviceRef?.get()?.captureIndexedScreenTree(maxNodes).orEmpty()
+    }
+
+    fun awaitWindowSettle(timeoutMs: Long = 650L) {
+        serviceRef?.get()?.awaitWindowSettle(timeoutMs)
+    }
+
+    fun isSensitiveAction(action: ScreenAction): Boolean {
+        val svc = serviceRef?.get()
+        return when (action) {
+            is ScreenAction.ClickText -> svc?.isSensitiveNodeLabel(action.label) == true
+            is ScreenAction.LongClickText -> svc?.isSensitiveNodeLabel(action.label) == true
+            is ScreenAction.ClickNode -> {
+                val box = captureVisibleNodeBoxes().firstOrNull { it.index == action.nodeId }
+                box != null && svc?.isSensitiveNodeLabel(box.text) == true
+            }
+            is ScreenAction.TypeText -> true // Typing into external apps stays user-confirmed unless explicitly requested
+            else -> false
+        }
     }
 
     fun executeAction(action: ScreenAction): Pair<Boolean, String> {
@@ -203,7 +230,53 @@ class BlueOceanAccessibilityService : AccessibilityService() {
         ScreenInteractionBridge.attach(this)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    private val lastWindowEventMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val t = event?.eventType ?: return
+        if (t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            t == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        ) {
+            lastWindowEventMs.set(android.os.SystemClock.elapsedRealtime())
+        }
+    }
+
+    fun awaitWindowSettle(timeoutMs: Long = 650L) {
+        val start = android.os.SystemClock.elapsedRealtime()
+        val deadline = start + timeoutMs.coerceIn(150L, 1500L)
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            val lastEv = lastWindowEventMs.get()
+            if (lastEv >= start && android.os.SystemClock.elapsedRealtime() - lastEv >= 180L) {
+                return
+            }
+            runCatching { Thread.sleep(50L) }
+        }
+    }
+
+    /**
+     * Captures a compact, indexed UI tree ([1] Button "Home", [2] Text "Post body...", [3] Image "Photo")
+     * so the AI agent can tap exact node IDs, read feeds/comments, or inspect specific images.
+     */
+    fun captureIndexedScreenTree(maxNodes: Int = 65): String {
+        val root = findTargetAppRoot() ?: return ""
+        val pkg = root.packageName?.toString().orEmpty()
+        val boxes = captureNodeBoxes().take(maxNodes)
+        if (boxes.isEmpty()) return captureActiveWindowText(2400)
+        return buildString {
+            if (pkg.isNotBlank()) append("Active App: ").append(pkg).append("\n")
+            for (b in boxes) {
+                val role = when {
+                    b.isEditable -> "Input"
+                    b.isImage -> "Image"
+                    b.isClickable -> "Button"
+                    else -> "Text"
+                }
+                append("[").append(b.index).append("] ").append(role).append(": ")
+                    .append(b.text.replace('\n', ' ').take(180)).append("\n")
+            }
+        }.trim()
+    }
 
     override fun onInterrupt() = Unit
 
@@ -286,23 +359,27 @@ class BlueOceanAccessibilityService : AccessibilityService() {
     private fun collectNodeBoxes(node: AccessibilityNodeInfo?, out: MutableList<ScreenNodeBox>) {
         if (node == null || out.size >= 200) return
         if (node.isPassword) return
-        val label = node.text?.toString()?.trim().orEmpty()
+        val cls = node.className?.toString().orEmpty()
+        val isImg = cls.contains("ImageView", ignoreCase = true) || cls.contains("Image", ignoreCase = true)
+        val rawLabel = node.text?.toString()?.trim().orEmpty()
             .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
             .ifBlank { node.hintText?.toString()?.trim().orEmpty() }
-        if (label.isNotBlank() && node.isVisibleToUser) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            if (!rect.isEmpty) {
-                out += ScreenNodeBox(
-                    text = label.take(160),
-                    left = rect.left,
-                    top = rect.top,
-                    right = rect.right,
-                    bottom = rect.bottom,
-                    isClickable = node.isClickable,
-                    isEditable = node.isEditable
-                )
-            }
+        val rect = Rect()
+        if (node.isVisibleToUser) node.getBoundsInScreen(rect)
+        val bigEnoughImage = isImg && !rect.isEmpty && rect.width() >= 180 && rect.height() >= 140
+        val label = rawLabel.ifBlank { if (bigEnoughImage) "Image (${rect.width()}x${rect.height()})" else "" }
+        if (label.isNotBlank() && node.isVisibleToUser && !rect.isEmpty) {
+            out += ScreenNodeBox(
+                text = label.take(180),
+                left = rect.left,
+                top = rect.top,
+                right = rect.right,
+                bottom = rect.bottom,
+                isClickable = node.isClickable,
+                isEditable = node.isEditable,
+                index = out.size + 1,
+                isImage = isImg
+            )
         }
         for (i in 0 until node.childCount) {
             collectNodeBoxes(node.getChild(i), out)
@@ -348,7 +425,33 @@ class BlueOceanAccessibilityService : AccessibilityService() {
             is ScreenAction.TypeText -> performSetText(action.text, action.targetHint)
             is ScreenAction.OpenApp -> launchInstalledApp(action.appName)
             is ScreenAction.CopyText -> copyToClipboard(action.text)
+            is ScreenAction.ClickNode -> performClickByNodeIndex(action.nodeId)
+            is ScreenAction.ReadScreen -> {
+                val tree = captureIndexedScreenTree(65)
+                if (tree.isNotBlank()) true to tree else false to "No readable app screen currently visible."
+            }
+            is ScreenAction.InspectScreenImage -> {
+                // Handled asynchronously via captureScreenBitmap + DeviceToolsEngine in ToolCallEngine
+                true to "Ready to inspect screen image."
+            }
         }
+    }
+
+    private fun performClickByNodeIndex(nodeId: Int): Pair<Boolean, String> {
+        val boxes = captureNodeBoxes()
+        val box = boxes.firstOrNull { it.index == nodeId }
+            ?: return false to "Could not find UI element [$nodeId] on screen."
+        if (isSensitiveNodeLabel(box.text)) {
+            return false to "Blocked autonomous tap on sensitive control “${box.text}”."
+        }
+        val cx = (box.left + box.right) * 0.5f
+        val cy = (box.top + box.bottom) * 0.5f
+        val path = Path().apply { moveTo(cx, cy) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+            .build()
+        val ok = dispatchGesture(gesture, null, null)
+        return ok to if (ok) "Tapped [$nodeId] “${box.text.take(60)}”." else "Tap gesture failed for [$nodeId]."
     }
 
     private fun copyToClipboard(text: String): Pair<Boolean, String> {

@@ -1147,6 +1147,9 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         ScreenAction.GoHome -> "Go home"
         is ScreenAction.OpenApp -> "Open ${action.appName}"
         is ScreenAction.CopyText -> "Copy text"
+        is ScreenAction.ClickNode -> "Tap item #${action.nodeId}"
+        ScreenAction.ReadScreen -> "Read screen"
+        is ScreenAction.InspectScreenImage -> if (action.nodeId != null) "Inspect image #${action.nodeId}" else "Inspect screen image"
     }
 
     private fun proposeScreenAction(action: ScreenAction, description: String) {

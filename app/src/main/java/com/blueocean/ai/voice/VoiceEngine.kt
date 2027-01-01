@@ -232,6 +232,7 @@ class VoiceEngine(private val context: Context) {
     private val pausePolicy = DynamicPausePolicy()
 
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var commDeviceListener: Any? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
@@ -545,18 +546,35 @@ class VoiceEngine(private val context: Context) {
                 audioFocusRequest = req
                 am.requestAudioFocus(req)
             }
-            // MODE_IN_COMMUNICATION gives Snapdragon hardware AEC the downlink reference for speaker output
+            // MODE_IN_COMMUNICATION gives Snapdragon hardware AEC the downlink reference for speaker output.
+            // Voice Call mode is locked strictly to the built-in speakerphone.
             am.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val devices = am.availableCommunicationDevices
-                val preferred = devices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-                } ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                if (preferred != null) {
-                    am.setCommunicationDevice(preferred)
+                val speaker = am.availableCommunicationDevices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
                 }
+                if (speaker != null) {
+                    am.setCommunicationDevice(speaker)
+                }
+                if (commDeviceListener == null) {
+                    val listener = AudioManager.OnCommunicationDeviceChangedListener { activeDev ->
+                        if (_state.value.isVoiceCallActive &&
+                            activeDev?.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        ) {
+                            runCatching {
+                                val spk = am.availableCommunicationDevices.firstOrNull {
+                                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                                }
+                                if (spk != null) am.setCommunicationDevice(spk)
+                            }
+                        }
+                    }
+                    commDeviceListener = listener
+                    am.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = true
             }
         }
     }
@@ -565,7 +583,14 @@ class VoiceEngine(private val context: Context) {
         val am = audioManager ?: return
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (commDeviceListener as? AudioManager.OnCommunicationDeviceChangedListener)?.let {
+                    runCatching { am.removeOnCommunicationDeviceChangedListener(it) }
+                }
+                commDeviceListener = null
                 am.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = false
             }
             am.mode = AudioManager.MODE_NORMAL
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1060,8 +1085,8 @@ class VoiceEngine(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             if (continuousForCall) {
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1150L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 850L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 650L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
             }
         }
 

@@ -61,11 +61,41 @@ data class ResolvedContact(
  * - device_action: AlarmClock alarms/timers & PackageManager launcher app opening
  */
 object DeviceToolsEngine {
-    private val sharedTextRecognizer by lazy {
-        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val visionClientLock = Any()
+    @Volatile private var cachedTextRecognizer: com.google.mlkit.vision.text.TextRecognizer? = null
+    @Volatile private var cachedImageLabeler: com.google.mlkit.vision.label.ImageLabeler? = null
+
+    // Real hardware torch state + CameraX handoff hook when Live Call Camera owns the rear camera
+    @Volatile private var lastKnownTorchState: Boolean? = null
+    @Volatile private var torchCallbackRegistered: Boolean = false
+    @Volatile private var liveCameraTorchController: ((Boolean) -> Boolean)? = null
+
+    fun setLiveCameraTorchController(controller: ((Boolean) -> Boolean)?) {
+        liveCameraTorchController = controller
     }
-    private val sharedImageLabeler by lazy {
-        ImageLabeling.getClient(ImageLabelerOptions.Builder().setConfidenceThreshold(0.55f).build())
+
+    private fun obtainTextRecognizer(): com.google.mlkit.vision.text.TextRecognizer = synchronized(visionClientLock) {
+        cachedTextRecognizer ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also {
+            cachedTextRecognizer = it
+        }
+    }
+
+    private fun obtainImageLabeler(): com.google.mlkit.vision.label.ImageLabeler = synchronized(visionClientLock) {
+        cachedImageLabeler ?: ImageLabeling.getClient(
+            ImageLabelerOptions.Builder().setConfidenceThreshold(0.55f).build()
+        ).also {
+            cachedImageLabeler = it
+        }
+    }
+
+    /** Releases cached ML Kit clients when voice call / live camera ends so memory & GPU stay clean. */
+    fun releaseVisionClients() {
+        synchronized(visionClientLock) {
+            runCatching { cachedTextRecognizer?.close() }
+            runCatching { cachedImageLabeler?.close() }
+            cachedTextRecognizer = null
+            cachedImageLabeler = null
+        }
     }
 
     fun getDeviceInfo(context: Context): DeviceToolResult {
@@ -373,14 +403,12 @@ object DeviceToolsEngine {
     }
 
     private suspend fun runMlKitOcr(image: InputImage): String = suspendCancellableCoroutine { cont ->
-        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        val recognizer = obtainTextRecognizer()
         recognizer.process(image)
             .addOnSuccessListener { visionText ->
-                runCatching { recognizer.close() }
                 if (cont.isActive) cont.resume(visionText.text.trim())
             }
             .addOnFailureListener {
-                runCatching { recognizer.close() }
                 if (cont.isActive) cont.resume("")
             }
     }
@@ -389,18 +417,15 @@ object DeviceToolsEngine {
         image: InputImage,
         includeConfidence: Boolean = true
     ): List<String> = suspendCancellableCoroutine { cont ->
-        val opts = ImageLabelerOptions.Builder().setConfidenceThreshold(0.58f).build()
-        val labeler = ImageLabeling.getClient(opts)
+        val labeler = obtainImageLabeler()
         labeler.process(image)
             .addOnSuccessListener { labels ->
-                runCatching { labeler.close() }
                 val out = labels.sortedByDescending { it.confidence }.take(8).map {
                     if (includeConfidence) "${it.text} (${(it.confidence * 100).toInt()}%)" else it.text
                 }
                 if (cont.isActive) cont.resume(out)
             }
             .addOnFailureListener {
-                runCatching { labeler.close() }
                 if (cont.isActive) cont.resume(emptyList())
             }
     }
@@ -967,8 +992,36 @@ object DeviceToolsEngine {
         }
     }
 
-    /** Turns the rear camera LED flashlight on or off via CameraManager. */
-    fun toggleFlashlight(context: Context, enabled: Boolean): DeviceToolResult {
+    private fun ensureTorchCallbackRegistered(cm: CameraManager, rearCameraId: String) {
+        if (torchCallbackRegistered) return
+        torchCallbackRegistered = true
+        runCatching {
+            cm.registerTorchCallback(object : CameraManager.TorchCallback() {
+                override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                    if (cameraId == rearCameraId) {
+                        lastKnownTorchState = enabled
+                    }
+                }
+            }, null)
+        }
+    }
+
+    /**
+     * Turns the rear camera LED flashlight on or off.
+     * - If [enabled] is null, flips the real tracked torch state (never silently defaults to ON).
+     * - If Live Call Camera (CameraX) holds the rear camera, routes through CameraX's enableTorch()
+     *   so it never fails with CAMERA_IN_USE.
+     */
+    fun toggleFlashlight(context: Context, enabled: Boolean?): DeviceToolResult {
+        val targetOn = enabled ?: !(lastKnownTorchState ?: false)
+        // If Live Call Camera owns the rear camera, use its CameraControl directly
+        liveCameraTorchController?.let { controller ->
+            val ok = runCatching { controller(targetOn) }.getOrDefault(false)
+            if (ok) {
+                lastKnownTorchState = targetOn
+                return DeviceToolResult("Flashlight turned ${if (targetOn) "ON" else "OFF"}.")
+            }
+        }
         return runCatching {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
             val cameraId = cm.cameraIdList.firstOrNull { id ->
@@ -979,8 +1032,10 @@ object DeviceToolsEngine {
             } ?: cm.cameraIdList.firstOrNull { id ->
                 cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             } ?: return DeviceToolResult("No flashlight hardware found on this device.")
-            cm.setTorchMode(cameraId, enabled)
-            DeviceToolResult("Flashlight turned ${if (enabled) "ON" else "OFF"}.")
+            ensureTorchCallbackRegistered(cm, cameraId)
+            cm.setTorchMode(cameraId, targetOn)
+            lastKnownTorchState = targetOn
+            DeviceToolResult("Flashlight turned ${if (targetOn) "ON" else "OFF"}.")
         }.getOrElse { err ->
             DeviceToolResult("Could not toggle flashlight: ${err.message}")
         }
@@ -1065,7 +1120,11 @@ object DeviceToolsEngine {
             "sound", "volume", "audio" -> Settings.ACTION_SOUND_SETTINGS
             "battery", "power" -> Settings.ACTION_BATTERY_SAVER_SETTINGS
             "notification_access", "notification_listener" -> Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
-            "notifications", "notification" -> Settings.ACTION_SETTINGS
+            "notifications", "notification" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Settings.ACTION_ALL_APPS_NOTIFICATION_SETTINGS
+            } else {
+                Settings.ACTION_SETTINGS
+            }
             "location", "gps" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
             "airplane", "flight" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
             "apps", "applications" -> Settings.ACTION_APPLICATION_SETTINGS

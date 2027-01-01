@@ -72,12 +72,12 @@ class DynamicPausePolicy(
     ): Long {
         val type = classify(completedSentence, nextSentence, isParagraphBreak)
         val (low, high) = when (type) {
-            PauseBoundaryType.CONTINUATION -> 220L to 410L
-            PauseBoundaryType.STANDARD -> 320L to 540L
-            PauseBoundaryType.EXCLAMATION -> 280L to 470L
-            PauseBoundaryType.QUESTION -> 420L to 620L
-            PauseBoundaryType.LIST_ITEM -> 340L to 520L
-            PauseBoundaryType.PARAGRAPH_BREAK -> 620L to 900L
+            PauseBoundaryType.CONTINUATION -> 200L to 250L
+            PauseBoundaryType.STANDARD -> 210L to 310L
+            PauseBoundaryType.EXCLAMATION -> 210L to 290L
+            PauseBoundaryType.QUESTION -> 240L to 360L
+            PauseBoundaryType.LIST_ITEM -> 220L to 300L
+            PauseBoundaryType.PARAGRAPH_BREAK -> 380L to 560L
         }
         val u = random.nextDouble()
         val skewed = Math.pow(u, 1.45)

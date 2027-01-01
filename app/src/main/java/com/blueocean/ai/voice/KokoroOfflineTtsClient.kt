@@ -35,8 +35,8 @@ class KokoroOfflineTtsClient(private val context: Context) {
         private const val TAG = "BlueOceanKokoroTTS"
         private const val DEFAULT_SAMPLE_RATE = 24_000
         private const val NUM_THREADS = 2
-        private const val TARGET_BUFFER_SECONDS = 1.2f
-        private const val WRITE_CHUNK_FRAMES = 2048
+        private const val TARGET_BUFFER_SECONDS = 0.38f
+        private const val WRITE_CHUNK_FRAMES = 1024
     }
 
     private val installer = KokoroModelInstaller(context)

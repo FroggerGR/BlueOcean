@@ -128,7 +128,7 @@ class VoiceSpeechSegmenter {
         val out = mutableListOf<SpeechSegment>()
         while (rawConsumedIndex < sanitizedVisibleWithParagraphs.length) {
             val tail = sanitizedVisibleWithParagraphs.substring(rawConsumedIndex)
-            val split = findNextBoundary(tail) ?: break
+            val split = findNextBoundary(tail, allowEarlyFirstClause = emitted.isEmpty()) ?: break
             val rawCandidate = tail.substring(0, split.endExclusive)
                 .replace(Regex("\\s+"), " ")
                 .trim()
@@ -244,7 +244,7 @@ class VoiceSpeechSegmenter {
         val isParagraphBreak: Boolean
     )
 
-    private fun findNextBoundary(text: String): Boundary? {
+    private fun findNextBoundary(text: String, allowEarlyFirstClause: Boolean = false): Boundary? {
         for (i in 0 until text.length) {
             val ch = text[i]
 
@@ -304,6 +304,22 @@ class VoiceSpeechSegmenter {
                     consumeLength = consume,
                     isParagraphBreak = newlineCount >= 2
                 )
+            }
+        }
+        // Early first-clause flush: if sentence 1 is running long (>55 chars), emit at a natural
+        // clause boundary (", ", "; ", ": ", " - ") so Kokoro starts speaking immediately while
+        // the rest of the sentence and subsequent sentences continue streaming.
+        if (allowEarlyFirstClause && text.length >= 58) {
+            for (punct in listOf("; ", ": ", ", ", " - ")) {
+                val idx = text.indexOf(punct, startIndex = 24)
+                if (idx >= 24 && idx + punct.length < text.length) {
+                    val end = idx + punct.trimEnd().length
+                    val consume = idx + punct.length
+                    val seg = text.substring(0, end)
+                    if (seg.any { it.isLetterOrDigit() }) {
+                        return Boundary(endExclusive = end, consumeLength = consume, isParagraphBreak = false)
+                    }
+                }
             }
         }
         return null

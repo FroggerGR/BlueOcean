@@ -4,6 +4,9 @@ import android.content.Context
 import com.blueocean.ai.agent.NeonAgentOrchestrator
 import com.blueocean.ai.assistant.DeviceToolsEngine
 import com.blueocean.ai.assistant.ScreenAction
+import com.blueocean.ai.assistant.ScreenInteractionBridge
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import com.blueocean.ai.data.BlueOceanDb
 import com.blueocean.ai.data.MemoryManager
 import com.blueocean.ai.data.MemorySaveOutcome
@@ -326,10 +329,11 @@ object ToolCallEngine {
             add(
                 ToolDef(
                     name = "screen_action",
-                    description = "Interact with UI elements currently visible on the phone screen.",
+                    description = "Autonomously read and interact with any open app on the phone screen (scroll feeds, open posts/comments, tap elements by node_id or label, or describe on-screen images).",
                     params = listOf(
-                        ToolParamDef("action", "STRING", "UI action", required = true, enumValues = listOf("tap", "long_press", "type", "scroll_down", "scroll_up", "swipe_left", "swipe_right", "back", "home", "open_app", "copy")),
-                        ToolParamDef("target", "STRING", "Visible button/label text to target"),
+                        ToolParamDef("action", "STRING", "UI action", required = true, enumValues = listOf("read_screen", "tap", "long_press", "type", "scroll_down", "scroll_up", "swipe_left", "swipe_right", "back", "home", "open_app", "describe_image", "copy")),
+                        ToolParamDef("node_id", "INTEGER", "Numeric element [id] from read_screen to tap or inspect"),
+                        ToolParamDef("target", "STRING", "Visible button/label or app name"),
                         ToolParamDef("text", "STRING", "Text to type or copy")
                     )
                 )
@@ -800,18 +804,30 @@ object ToolCallEngine {
                 }
             }
 
-            "device_action", "set_alarm", "set_timer", "open_app" -> {
+            "device_action", "set_alarm", "set_timer" -> {
                 if (context == null) {
                     ToolExecutionResult(call.name, "Device context unavailable.")
                 } else {
                     val act = if (normalizedName == "device_action") call.arguments["action"].orEmpty() else normalizedName
+                    val parsedSecs = parseFlexibleSeconds(
+                        secondsRaw = call.arguments["seconds"] ?: call.arguments["duration"],
+                        minutesRaw = call.arguments["minutes"],
+                        hoursRaw = call.arguments["hours"]
+                    )
+                    val (parsedHour, parsedMin) = parseFlexibleAlarmTime(
+                        hourRaw = call.arguments["hour"],
+                        minuteRaw = call.arguments["minute"],
+                        timeRaw = call.arguments["time"]
+                    )
                     val res = DeviceToolsEngine.performDeviceAction(
                         context = context,
                         action = act,
-                        target = call.arguments["target"].orEmpty().ifBlank { call.arguments["app"].orEmpty() },
-                        hour = call.arguments["hour"]?.toIntOrNull(),
-                        minute = call.arguments["minute"]?.toIntOrNull(),
-                        seconds = call.arguments["seconds"]?.toIntOrNull(),
+                        target = call.arguments["target"].orEmpty()
+                            .ifBlank { call.arguments["app_name"].orEmpty() }
+                            .ifBlank { call.arguments["app"].orEmpty() },
+                        hour = parsedHour,
+                        minute = parsedMin,
+                        seconds = parsedSecs,
                         label = call.arguments["label"].orEmpty().ifBlank { call.arguments["message"].orEmpty() }
                     )
                     ToolExecutionResult(call.name, res.summary, missingPermission = res.missingPermission)
@@ -999,11 +1015,10 @@ object ToolCallEngine {
                 val res = com.blueocean.ai.assistant.DeviceToolsEngine.performDeviceAction(context, "open_app", target = appName)
                 ToolExecutionResult(normalizedName, res.summary)
             }
-            "toggle_flashlight", "flashlight", "torch" -> {
+            "toggle_flashlight", "set_flashlight", "flashlight", "torch" -> {
                 if (context == null) return ToolExecutionResult(normalizedName, "Context unavailable.")
-                val rawEnabled = (call.arguments["enabled"] ?: call.arguments["state"] ?: "true").trim().lowercase(Locale.US)
-                val on = rawEnabled !in setOf("false", "off", "0", "disable")
-                val res = com.blueocean.ai.assistant.DeviceToolsEngine.toggleFlashlight(context, on)
+                val desiredOn = parseOptionalBooleanState(call.arguments)
+                val res = com.blueocean.ai.assistant.DeviceToolsEngine.toggleFlashlight(context, desiredOn)
                 ToolExecutionResult(normalizedName, res.summary)
             }
             "control_media", "media_control" -> {
@@ -1042,8 +1057,15 @@ object ToolCallEngine {
                 val actionName = call.arguments["action"].orEmpty().lowercase(Locale.US).trim()
                 val target = call.arguments["target"].orEmpty().trim()
                 val text = call.arguments["text"].orEmpty().trim()
+                val nodeId = call.arguments["node_id"]?.trim()?.toIntOrNull()
                 val mapped: ScreenAction? = when (actionName) {
-                    "tap", "click", "press" -> target.ifBlank { text }.takeIf { it.isNotBlank() }?.let { ScreenAction.ClickText(it) }
+                    "read_screen", "observe", "inspect_screen" -> ScreenAction.ReadScreen
+                    "describe_image", "inspect_image" -> ScreenAction.InspectScreenImage(nodeId)
+                    "tap", "click", "press" -> when {
+                        nodeId != null -> ScreenAction.ClickNode(nodeId)
+                        target.ifBlank { text }.isNotBlank() -> ScreenAction.ClickText(target.ifBlank { text })
+                        else -> null
+                    }
                     "long_press", "long_click" -> target.ifBlank { text }.takeIf { it.isNotBlank() }?.let { ScreenAction.LongClickText(it) }
                     "type", "enter", "input" -> text.ifBlank { target }.takeIf { it.isNotBlank() }?.let {
                         ScreenAction.TypeText(it, targetHint = target.takeIf { h -> h.isNotBlank() && h != it })
@@ -1060,12 +1082,59 @@ object ToolCallEngine {
                 }
                 if (mapped == null) {
                     ToolExecutionResult(call.name, "Unknown or incomplete screen_action '$actionName'.")
-                } else {
+                } else if (!ScreenInteractionBridge.isConnected()) {
                     ToolExecutionResult(
                         toolName = call.name,
-                        resultSummary = "Screen action queued for user confirmation: $actionName ${target.ifBlank { text }}".trim(),
+                        resultSummary = "BlueOcean Screen Agent is not enabled in Android Accessibility Settings yet.",
                         proposedScreenAction = mapped
                     )
+                } else if (ScreenInteractionBridge.isSensitiveAction(mapped)) {
+                    ToolExecutionResult(
+                        toolName = call.name,
+                        resultSummary = "Sensitive screen action queued for user confirmation: $actionName ${target.ifBlank { text }}".trim(),
+                        proposedScreenAction = mapped
+                    )
+                } else if (mapped is ScreenAction.InspectScreenImage) {
+                    val bmp = suspendCancellableCoroutine<android.graphics.Bitmap?> { cont ->
+                        ScreenInteractionBridge.captureScreenBitmap { b ->
+                            if (cont.isActive) cont.resume(b)
+                        }
+                    }
+                    val summary = if (bmp == null) {
+                        "Could not capture current screen image."
+                    } else {
+                        try {
+                            val crop = mapped.nodeId?.let { id ->
+                                val box = ScreenInteractionBridge.captureVisibleNodeBoxes().firstOrNull { it.index == id }
+                                if (box != null) {
+                                    val x = box.left.coerceIn(0, bmp.width - 1)
+                                    val y = box.top.coerceIn(0, bmp.height - 1)
+                                    val w = (box.right - x).coerceIn(1, bmp.width - x)
+                                    val h = (box.bottom - y).coerceIn(1, bmp.height - y)
+                                    android.graphics.Bitmap.createBitmap(bmp, x, y, w, h)
+                                } else null
+                            }
+                            try {
+                                DeviceToolsEngine.analyzeBitmapLive(crop ?: bmp)
+                                    .ifBlank { "No recognizable objects or text detected in the screen image." }
+                            } finally {
+                                if (crop != null && crop !== bmp && !crop.isRecycled) crop.recycle()
+                            }
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                    }
+                    ToolExecutionResult(call.name, summary)
+                } else {
+                    val (ok, msg) = ScreenInteractionBridge.executeAction(mapped)
+                    if (ok && mapped !is ScreenAction.ReadScreen && mapped !is ScreenAction.CopyText) {
+                        ScreenInteractionBridge.awaitWindowSettle(650L)
+                        val tree = ScreenInteractionBridge.captureIndexedScreenTree(65)
+                        val combined = if (tree.isNotBlank()) "$msg\n\nUpdated Screen:\n$tree" else msg
+                        ToolExecutionResult(call.name, combined)
+                    } else {
+                        ToolExecutionResult(call.name, msg)
+                    }
                 }
             }
 
@@ -1300,6 +1369,65 @@ object ToolCallEngine {
             }
         }
         return null
+    }
+
+    /**
+     * Parses a boolean/on-off argument across all common LLM parameter names and negative synonyms.
+     * Returns null when no explicit state was provided so callers can flip real hardware state
+     * instead of silently defaulting to true.
+     */
+    internal fun parseOptionalBooleanState(args: Map<String, String>): Boolean? {
+        val keys = listOf("enabled", "state", "on", "enable", "active", "status", "value", "action", "mode", "turn_on")
+        val raw = keys.firstNotNullOfOrNull { k -> args[k]?.trim()?.takeIf { it.isNotEmpty() } }
+            ?: return null
+        val lower = raw.lowercase(Locale.US)
+        if (lower in setOf("false", "off", "0", "disable", "disabled", "no", "stop", "close", "turn_off", "shut_off", "f", "down")) {
+            return false
+        }
+        if (lower in setOf("true", "on", "1", "enable", "enabled", "yes", "start", "open", "turn_on", "t", "up")) {
+            return true
+        }
+        if (lower.contains("off") || lower.contains("false") || lower.contains("disable")) return false
+        if (lower.contains("on") || lower.contains("true") || lower.contains("enable")) return true
+        return null
+    }
+
+    internal fun parseFlexibleSeconds(secondsRaw: String?, minutesRaw: String?, hoursRaw: String?): Int? {
+        fun parseNum(raw: String?): Double? {
+            if (raw.isNullOrBlank()) return null
+            val cleaned = raw.trim().lowercase(Locale.US)
+            val m = Regex("""^(\d+(?:\.\d+)?)\s*([a-z]*)$""").find(cleaned) ?: return cleaned.toDoubleOrNull()
+            val v = m.groupValues[1].toDoubleOrNull() ?: return null
+            return when {
+                m.groupValues[2].startsWith("h") -> v * 3600.0
+                m.groupValues[2].startsWith("m") -> v * 60.0
+                else -> v
+            }
+        }
+        var total = 0.0
+        var any = false
+        parseNum(secondsRaw)?.let { total += it; any = true }
+        minutesRaw?.trim()?.toDoubleOrNull()?.let { total += it * 60.0; any = true }
+        hoursRaw?.trim()?.toDoubleOrNull()?.let { total += it * 3600.0; any = true }
+        return if (any && total > 0.0) kotlin.math.round(total).toInt().coerceIn(1, 86400) else null
+    }
+
+    internal fun parseFlexibleAlarmTime(hourRaw: String?, minuteRaw: String?, timeRaw: String?): Pair<Int?, Int?> {
+        val hDirect = hourRaw?.trim()?.toDoubleOrNull()?.toInt()
+        val mDirect = minuteRaw?.trim()?.toDoubleOrNull()?.toInt()
+        if (hDirect != null) return hDirect to (mDirect ?: 0)
+        if (!timeRaw.isNullOrBlank()) {
+            val m = Regex("""(\d{1,2})(?::(\d{2}))?\s*(am|pm)?""", RegexOption.IGNORE_CASE).find(timeRaw.trim())
+            if (m != null) {
+                var h = m.groupValues[1].toIntOrNull() ?: return null to null
+                val min = m.groupValues[2].toIntOrNull() ?: 0
+                val ampm = m.groupValues[3].lowercase(Locale.US)
+                if (ampm == "pm" && h in 1..11) h += 12
+                if (ampm == "am" && h == 12) h = 0
+                return h to min
+            }
+        }
+        return null to null
     }
 
 }

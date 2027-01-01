@@ -42,6 +42,7 @@ class NativeLlamaBridge {
         const val CAP_REPEAT_PENALTY = 1 shl 6
         const val CAP_BIG_CORE_AFFINITY = 1 shl 7
         const val CAP_KLEIDIAI = 1 shl 8
+        const val CAP_HEXAGON_NPU = 1 shl 9
 
         @Volatile
         private var nativeLoaded = false
@@ -109,6 +110,7 @@ class NativeLlamaBridge {
     external fun nativeSetLoraAdapter(adapterHandle: Long, scale: Float): Boolean
     external fun nativeClearLoraAdapters()
     external fun nativeFreeLoraAdapter(adapterHandle: Long)
+    external fun nativeWarmupPrefix(prompt: String): Int
 
     fun capabilities(): Int {
         cachedCapabilities?.let { return it }
@@ -126,6 +128,18 @@ class NativeLlamaBridge {
     fun isModelLoaded(path: String? = null): Boolean {
         val current = loadedPath ?: return false
         return path == null || current == path
+    }
+
+    fun activeBackendLabel(): String = when {
+        hasCapability(CAP_HEXAGON_NPU) -> "Hexagon NPU"
+        hasCapability(CAP_VULKAN_GPU) -> "Adreno Vulkan GPU"
+        hasCapability(CAP_KLEIDIAI) -> "ARM64 KleidiAI"
+        else -> "ARM64 CPU"
+    }
+
+    suspend fun warmupPrefix(prompt: String): Int = withContext(Dispatchers.IO) {
+        if (prompt.isBlank() || !ensureLoaded() || loadedPath == null) return@withContext 0
+        runCatching { nativeWarmupPrefix(prompt) }.getOrDefault(0)
     }
 
     fun systemInfo(): String {
@@ -172,7 +186,7 @@ class NativeLlamaBridge {
                     nThreads = nThreads,
                     nBatch = nBatch,
                     useMmap = useMmap,
-                    nGpuLayers = if (hasCapability(CAP_VULKAN_GPU)) nGpuLayers else 0,
+                    nGpuLayers = if (hasCapability(CAP_VULKAN_GPU) || hasCapability(CAP_HEXAGON_NPU)) nGpuLayers else 0,
                     flashAttn = flashAttn,
                     kvCacheType = kvCacheType
                 )
