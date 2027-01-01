@@ -21,15 +21,19 @@ class V247NativeStabilityTestSuite {
     }
 
     @Test
-    fun cmakeAndReleaseWorkflowDisableExperimentalOpenClVulkanAndKleidiAi() {
+    fun cmakeAndReleaseWorkflowEnableAdrenoOpenClAndRemoveDeadBackends() {
         val cmake = readProjectFile("src/main/cpp/CMakeLists.txt")
         assertTrue(
-            "CMakeLists.txt must default BLUEOCEAN_ENABLE_KLEIDIAI to OFF",
-            cmake.contains("option(BLUEOCEAN_ENABLE_KLEIDIAI \"Enable Arm KleidiAI microkernels on ARM64\" OFF)")
+            "CMakeLists.txt must enable BLUEOCEAN_ENABLE_OPENCL by default",
+            cmake.contains("option(BLUEOCEAN_ENABLE_OPENCL \"Enable Qualcomm Adreno OpenCL GPU offload on ARM64\" ON)")
         )
         assertTrue(
-            "CMakeLists.txt must default BLUEOCEAN_ENABLE_OPENCL to OFF",
-            cmake.contains("option(BLUEOCEAN_ENABLE_OPENCL \"Enable Qualcomm Adreno OpenCL GPU offload on ARM64\" OFF)")
+            "CMakeLists.txt must enable GGML_OPENCL_USE_ADRENO_BIN_KERNELS",
+            cmake.contains("set(GGML_OPENCL_USE_ADRENO_BIN_KERNELS ON CACHE BOOL \"\" FORCE)")
+        )
+        assertTrue(
+            "CMakeLists.txt must target OpenCL 200 for broad Adreno driver compatibility",
+            cmake.contains("set(GGML_OPENCL_TARGET_VERSION 200 CACHE STRING \"\" FORCE)")
         )
         assertTrue(
             "CMakeLists.txt must keep GGML_VULKAN OFF",
@@ -38,16 +42,12 @@ class V247NativeStabilityTestSuite {
 
         val workflow = readProjectFile("../.github/workflows/release.yml")
         assertTrue(
-            "release.yml must pass -DBLUEOCEAN_ENABLE_VULKAN=OFF",
-            workflow.contains("-DBLUEOCEAN_ENABLE_VULKAN=OFF")
+            "release.yml must pass -DBLUEOCEAN_ENABLE_OPENCL=ON",
+            workflow.contains("-DBLUEOCEAN_ENABLE_OPENCL=ON")
         )
         assertTrue(
-            "release.yml must pass -DBLUEOCEAN_ENABLE_OPENCL=OFF",
-            workflow.contains("-DBLUEOCEAN_ENABLE_OPENCL=OFF")
-        )
-        assertTrue(
-            "release.yml must pass -DBLUEOCEAN_ENABLE_KLEIDIAI=OFF",
-            workflow.contains("-DBLUEOCEAN_ENABLE_KLEIDIAI=OFF")
+            "release.yml must bundle libadreno-opencl-kernels.so when built",
+            workflow.contains("libadreno-opencl-kernels.so")
         )
         assertFalse(
             "release.yml must not enable Vulkan or KleidiAI",
@@ -56,20 +56,33 @@ class V247NativeStabilityTestSuite {
     }
 
     @Test
-    fun jniUsesUbatch256AndNoDualThreadpoolAttachment() {
+    fun jniDisablesFlashAttnOnOpenClGemma4HasCpuFallbackAndAttachesBothThreadpools() {
         val cpp = readProjectFile("src/main/cpp/blueocean_jni.cpp")
         assertTrue(
-            "blueocean_jni.cpp must cap n_ubatch to 256u",
-            cpp.contains("cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 256u);")
+            "blueocean_jni.cpp must disable FlashAttn when OpenCL GPU offload is active (Gemma 4 requirement)",
+            cpp.contains("cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;")
+        )
+        assertTrue(
+            "blueocean_jni.cpp must gracefully fall back to CPU if OpenCL context init fails",
+            cpp.contains("if (g_ctx == nullptr && gpuOffloadActive)")
+        )
+        assertTrue(
+            "blueocean_jni.cpp must attach threadpools only when both decode and batch pools succeed",
+            cpp.contains("if (g_threadpool_decode != nullptr && g_threadpool_batch != nullptr)")
         )
         assertFalse(
-            "blueocean_jni.cpp must not attach dual ggml_threadpool_new pools",
-            cpp.contains("llama_attach_threadpool(")
+            "blueocean_jni.cpp must not keep dead CAP_VULKAN_GPU/CAP_HEXAGON_NPU/CAP_KLEIDIAI symbols",
+            cpp.contains("CAP_VULKAN_GPU") || cpp.contains("CAP_HEXAGON_NPU") || cpp.contains("CAP_KLEIDIAI")
         )
     }
 
     @Test
-    fun safeMaxContextTokensAvoidsExcessiveLmkdPressure() {
+    fun coreRuntimeSetsOpenClCacheDirAndSafeContextCeilings() {
+        val runtime = readProjectFile("src/main/java/com/blueocean/ai/engine/BlueOceanCoreRuntime.kt")
+        assertTrue(
+            "BlueOceanCoreRuntime must configure OpenCL kernel cache dir before loading models",
+            runtime.contains("openClCacheDir?.let { llamaBridge.setCacheDir(it) }")
+        )
         val profile12Gb = SnapdragonProfileDetector.buildProfile("SM8750", 12L * 1024 * 1024 * 1024)
         val profile16Gb = SnapdragonProfileDetector.buildProfile("SM8750", 16L * 1024 * 1024 * 1024)
         assertTrue(BlueOceanCoreRuntime.safeMaxContextTokens(profile12Gb) <= 8192)

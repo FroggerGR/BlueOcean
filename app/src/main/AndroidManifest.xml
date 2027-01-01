@@ -85,9 +85,8 @@
         android:theme="@style/Theme.BlueOcean"
         android:usesCleartextTraffic="false">
 
-        <!-- Permit Android 12-16 linker namespace to dlopen Qualcomm Adreno OpenCL & Hexagon RPC -->
+        <!-- Permit Android 12-16 linker namespace to dlopen Qualcomm Adreno OpenCL -->
         <uses-native-library android:name="libOpenCL.so" android:required="false" />
-        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
 
         <activity
             android:name=".MainActivity"
