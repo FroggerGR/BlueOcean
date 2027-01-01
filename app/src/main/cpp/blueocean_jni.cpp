@@ -432,6 +432,10 @@ int generate_stream_internal(JNIEnv * env,
         return -5;
     }
     tokens.resize(static_cast<size_t>(nTok));
+    if (tokens.empty()) {
+        LOGE("Prompt tokenized to 0 tokens");
+        return -4;
+    }
 
     const uint32_t nCtx = llama_n_ctx(g_ctx);
     const size_t decodeReserve = std::min<size_t>(
