@@ -360,6 +360,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
                 refreshStateFromDb()
+                if (loaded) prewarmChatPrefixAsync()
                 provisionRequiredStartupModels()
             }.onFailure { err ->
                 _uiState.update {
@@ -535,6 +536,39 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
     }
+    private var chatPrewarmJob: kotlinx.coroutines.Job? = null
+
+    /**
+     * Pre-warms the static Chat system + tools + calibration KV prefix in the background while the user
+     * is reading or typing on a New Chat screen, eliminating the multi-second cold prefill on Turn 1.
+     */
+    private fun prewarmChatPrefixAsync() {
+        chatPrewarmJob?.cancel()
+        chatPrewarmJob = viewModelScope.launch(Dispatchers.IO) {
+            if (_uiState.value.isGenerating || voiceState.value.isVoiceCallActive) return@launch
+            if (!llamaBridge.isModelLoaded()) return@launch
+            val st = _uiState.value
+            val template = PromptBuilder.chatTemplateForModel(st.activeModelId)
+            val prefix = PromptBuilder.buildChatWarmupPrefix(
+                thinkingLevel = st.thinkingLevel,
+                sessionMode = st.sessionMode,
+                chatTemplate = template,
+                enableTools = true,
+                includeScreenTools = ScreenInteractionBridge.isConnected(),
+                enableMemoryTools = st.isMemoryEnabled,
+                enableDeviceTools = true,
+                customPersona = st.customPersona
+            )
+            runCatching {
+                BlueOceanCoreRuntime.withBackgroundLock {
+                    if (!_uiState.value.isGenerating && !voiceState.value.isVoiceCallActive) {
+                        llamaBridge.warmupPrefix(prefix)
+                    }
+                }
+            }
+        }
+    }
+
     fun setThinkingLevel(level: ThinkingLevel) {
         corePrefs.edit().putString("thinking_level", level.name).apply()
         val targetCtx = computeTargetContextTokens(thinkingLevel = level)
@@ -544,8 +578,11 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 val ok = BlueOceanCoreRuntime.ensureContextCapacity(appContext, targetCtx)
                 if (ok) {
                     _uiState.update { it.copy(activeContextTokens = BlueOceanCoreRuntime.loadedContextTokens) }
+                    prewarmChatPrefixAsync()
                 }
             }
+        } else {
+            prewarmChatPrefixAsync()
         }
     }
 
@@ -1515,6 +1552,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 bubbleBurstKey = it.bubbleBurstKey + 1
             )
         }
+        prewarmChatPrefixAsync()
     }
 
     fun openThread(threadId: Long) {
@@ -2669,8 +2707,46 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         swarmTaskIds: List<Long> = emptyList(),
         multiHopSwarm: Boolean = false
     ) {
+        chatPrewarmJob?.cancel()
         val state = _uiState.value
         val isTaskMode = state.sessionMode == SessionMode.TASK
+
+        // Tier 0: Deterministic 0 ms fast-path for unambiguous phone commands (flashlight, volume, timer, open app, etc.)
+        if (!multiHopSwarm) {
+            val fastCall = ToolCallEngine.tryFastPathDeviceCommand(displayQuestion)
+            if (fastCall != null) {
+                updateEntry(entryId) { it.copy(statusLine = "Fast-Path · ${fastCall.name}…") }
+                val fastSearchCfg = SearchConfig(
+                    searxngBaseUrl = state.searxngUrl,
+                    braveApiKey = state.braveApiKey,
+                    maxResults = 6
+                )
+                val fastResult = ToolCallEngine.executeToolCall(
+                    call = fastCall,
+                    searchEngine = searchEngine,
+                    searchConfig = fastSearchCfg,
+                    context = appContext,
+                    db = if (state.isMemoryEnabled) db else null,
+                    activeThreadId = threadId
+                )
+                fastResult.missingPermission?.let { perm ->
+                    _uiState.update { it.copy(pendingPermissionRequest = perm) }
+                }
+                val fastReply = fastResult.resultSummary.ifBlank { "Done." }
+                finishAndPersist(
+                    threadId = threadId,
+                    entryId = entryId,
+                    question = displayQuestion,
+                    answer = fastReply,
+                    sources = fastResult.sources,
+                    artifacts = emptyList(),
+                    heroPhoto = fastResult.photos.firstOrNull(),
+                    status = "Executed · ${fastCall.name}",
+                    tps = 0.0
+                )
+                return
+            }
+        }
 
         val canvasIntent = CanvasPreviewEngine.detectCanvasIntent(displayQuestion)
         val historyTurns = state.entries
@@ -2719,8 +2795,30 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         } else {
             query
         }
+        val includeScreenInChat = ScreenInteractionBridge.isConnected()
+        val matchedToolSkills = runCatching { db.findRelevantToolSkills(displayQuestion, limit = 2) }.getOrDefault(emptyList())
+        val topFocusTools = ToolCallEngine.selectTopToolsForQuery(
+            userQuery = displayQuestion,
+            includeScreenTools = includeScreenInChat,
+            enableMemoryTools = state.isMemoryEnabled,
+            enableDeviceTools = true,
+            learnedSkillTools = matchedToolSkills.map { it.toolName },
+            maxTools = 8
+        )
+        val toolFocusPrefix = buildString {
+            if (topFocusTools.isNotEmpty()) {
+                append("[Top relevant tools for this request: ").append(topFocusTools.joinToString(", ")).append("]\n")
+            }
+            if (matchedToolSkills.isNotEmpty()) {
+                append("[Verified tool examples from past runs:]\n")
+                matchedToolSkills.forEach { sk ->
+                    append("- "").append(sk.userPattern).append("" -> ").append(sk.exampleCall).append("\n")
+                }
+            }
+        }
+        val promptQuery = if (toolFocusPrefix.isNotBlank()) "$toolFocusPrefix\n$effectiveQuery" else effectiveQuery
         val prompt = PromptBuilder.buildChatPrompt(
-            userQuery = effectiveQuery,
+            userQuery = promptQuery,
             thinkingLevel = state.thinkingLevel,
             sessionMode = state.sessionMode,
             sourcesBlock = webCtx.sourcesBlock,
@@ -2730,6 +2828,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             activeProjectSummary = projSummary,
             chatTemplate = chatTemplate,
             enableTools = allowChatTools,
+            includeScreenTools = includeScreenInChat,
+            enableMemoryTools = state.isMemoryEnabled,
             customPersona = state.customPersona,
             memoriesBlock = memoriesBlock
         )
@@ -2774,9 +2874,54 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var toolRound = 0
         var lastRawForTools = capturedRawText.ifBlank { frontendAnswer }
         var lastChatToolSummary = ""
+        var retriedUnfulfilledClaim = false
         while (allowChatTools && toolRound < 4 && !interactiveCancelled) {
             val calls = ToolCallEngine.parseToolCalls(lastRawForTools, maxCalls = 3)
-            if (calls.isEmpty()) break
+            if (calls.isEmpty()) {
+                if (toolRound == 0 && !retriedUnfulfilledClaim && ToolCallEngine.looksLikeUnfulfilledToolClaim(displayQuestion, frontendAnswer)) {
+                    retriedUnfulfilledClaim = true
+                    updateEntry(entryId) { it.copy(statusLine = "Verifying tool execution…") }
+                    val retryInstruction = if (chatTemplate == ChatTemplate.GEMMA4) {
+                        "SYSTEM CORRECTION: You claimed to perform an action without emitting a tool call. Do NOT narrate. Emit ONLY the real <|tool_call>call:NAME{...}<tool_call|> block now for: $displayQuestion"
+                    } else {
+                        "SYSTEM CORRECTION: You claimed to perform an action without emitting a tool call. Do NOT narrate. Emit ONLY the real <tool_call> block now for: $displayQuestion"
+                    }
+                    val retryPrompt = PromptBuilder.buildChatPrompt(
+                        userQuery = retryInstruction,
+                        thinkingLevel = ThinkingLevel.OFF,
+                        sessionMode = state.sessionMode,
+                        chatTemplate = chatTemplate,
+                        enableTools = true,
+                        includeScreenTools = includeScreenInChat,
+                        enableMemoryTools = state.isMemoryEnabled,
+                        customPersona = state.customPersona
+                    )
+                    val retryPass = streamSinglePass(
+                        prompt = retryPrompt,
+                        maxTokens = 160,
+                        temperature = 0.1f,
+                        topP = 0.9f,
+                        topK = 20,
+                        thinkingPreOpened = false,
+                        entryId = entryId,
+                        statusPrefix = "Tool Retry",
+                        streamToUi = false,
+                        interceptSearchMarker = false,
+                        isBackgroundProject = false
+                    )
+                    val retryRaw = retryPass.rawText.ifBlank { retryPass.frontendText }
+                    val recoveredCalls = ToolCallEngine.parseToolCalls(retryRaw, maxCalls = 3)
+                    if (recoveredCalls.isNotEmpty()) {
+                        recoveredCalls.firstOrNull()?.let { rc ->
+                            runCatching { db.upsertToolSkill(displayQuestion, rc.name, rc.rawBlock) }
+                        }
+                        toolPrompt = retryPrompt
+                        lastRawForTools = retryRaw
+                        continue
+                    }
+                }
+                break
+            }
             toolRound++
             updateEntry(entryId) { it.copy(statusLine = "Tool · ${calls.joinToString(", ") { c -> c.name }}…") }
             val results = calls.map {

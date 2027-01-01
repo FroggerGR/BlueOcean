@@ -59,11 +59,13 @@ class OvernightConsolidationWorker(
             if (!BlueOceanCoreRuntime.ensureModelLoaded(applicationContext)) return@runCatching ""
             BlueOceanCoreRuntime.withBackgroundLock {
 
+                val loadedId = BlueOceanCoreRuntime.loadedModelId ?: com.blueocean.ai.engine.ModelCatalog.BUNDLED_MODEL_ID
                 val prompt = PromptBuilder.buildChatPrompt(
                     userQuery = buildExtractionInstruction(digest, existingBlock),
                     thinkingLevel = ThinkingLevel.LOW,
                     sessionMode = SessionMode.CHAT,
                     historyTurns = emptyList(),
+                    chatTemplate = PromptBuilder.chatTemplateForModel(loadedId),
                     enableTools = false
                 )
                 val sb = StringBuilder()
@@ -96,12 +98,16 @@ class OvernightConsolidationWorker(
         }
 
         val merged = runCatching { db.consolidateDuplicateMemories() }.getOrDefault(0)
+        val indexedPhotos = runCatching {
+            DeviceToolsEngine.indexNewPhotosBatch(applicationContext, db, maxPerRun = 120)
+        }.getOrDefault(0)
         prefs.edit()
             .putLong(KEY_LAST_RUN_MS, nowMs)
             .putInt(KEY_LAST_SAVED_COUNT, savedCount)
+            .putInt("last_indexed_photos", indexedPhotos)
             .apply()
 
-        Log.i(TAG, "Overnight consolidation complete: saved=$savedCount new facts, merged=$merged duplicates.")
+        Log.i(TAG, "Overnight consolidation complete: saved=$savedCount new facts, merged=$merged duplicates, indexedPhotos=$indexedPhotos.")
         return Result.success()
     }
 

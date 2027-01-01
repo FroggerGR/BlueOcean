@@ -688,6 +688,61 @@ object PromptBuilder {
         return sb.toString()
     }
 
+    /**
+     * Builds the exact static Chat system + tools + calibration prefix so KV cache can be pre-warmed
+     * right after model load, on New Chat, or when ThinkingLevel changes — eliminating the multi-second
+     * cold prefill freeze on the first message of a new chat.
+     */
+    fun buildChatWarmupPrefix(
+        thinkingLevel: ThinkingLevel,
+        sessionMode: SessionMode = SessionMode.CHAT,
+        chatTemplate: ChatTemplate = ChatTemplate.GEMMA4,
+        enableTools: Boolean = true,
+        includeScreenTools: Boolean = false,
+        enableMemoryTools: Boolean = true,
+        enableDeviceTools: Boolean = true,
+        customPersona: String = ""
+    ): String {
+        val sb = StringBuilder()
+        val sys = StringBuilder()
+        if (chatTemplate == ChatTemplate.GEMMA4 && thinkingLevel.allowsThinking) {
+            sys.append("<|think|>\n")
+        }
+        sys.append(STATIC_SYSTEM_PREFIX)
+        if (thinkingLevel.allowsThinking && chatTemplate != ChatTemplate.GEMMA4) {
+            sys.append(THINKING_DIRECTIVE)
+        }
+        if (sessionMode == SessionMode.TASK) {
+            sys.append(TASK_MODE_DIRECTIVE)
+        }
+        if (customPersona.isNotBlank()) {
+            sys.append("\n\nUser Custom Instructions:\n").append(customPersona.trim().take(600))
+        }
+        if (enableTools) {
+            sys.append("\n\n").append(
+                ToolCallEngine.buildToolsPromptBlock(
+                    includeScreenTools = includeScreenTools,
+                    isVoiceCall = false,
+                    enableMemoryTools = enableMemoryTools,
+                    enableDeviceTools = enableDeviceTools,
+                    chatTemplate = chatTemplate
+                )
+            )
+        }
+        appendMessage(sb, chatTemplate, "system", sys.toString())
+        for (ex in CHAT_FEW_SHOT_CALIBRATION) {
+            appendMessage(sb, chatTemplate, "user", ex.user)
+            appendMessage(
+                sb,
+                chatTemplate,
+                "assistant",
+                ex.assistant,
+                assistantThinkPrefix = if (chatTemplate == ChatTemplate.CHATML) "<think>\n</think>\n" else ""
+            )
+        }
+        return sb.toString()
+    }
+
     /** Builds the static Voice Call system + calibration prefix so KV cache can be pre-warmed on call start. */
     fun buildVoiceWarmupPrefix(
         chatTemplate: ChatTemplate,

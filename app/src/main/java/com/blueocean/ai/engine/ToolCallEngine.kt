@@ -297,6 +297,17 @@ object ToolCallEngine {
             )
             add(
                 ToolDef(
+                    name = "update_memory",
+                    description = "Update an existing saved memory by its numeric id.",
+                    params = listOf(
+                        ToolParamDef("id", "INTEGER", "Memory ID", required = true),
+                        ToolParamDef("fact", "STRING", "Updated fact text", required = true),
+                        ToolParamDef("category", "STRING", "Optional updated category")
+                    )
+                )
+            )
+            add(
+                ToolDef(
                     name = "delete_memory",
                     description = "Forget a saved memory by its numeric id.",
                     params = listOf(ToolParamDef("id", "INTEGER", "Memory ID", required = true))
@@ -476,14 +487,169 @@ object ToolCallEngine {
                     .trim()
                 parseSingleToolBody(tail, "<|tool_call>$tail")?.let { out += it }
             } else {
-                // Bare Gemma 4 call without wrapper if tag was omitted/stripped upstream
-                val bare = Regex("(?:^|\\n)\\s*(call:[a-zA-Z0-9_.-]+\\s*\\{[\\s\\S]*?\\})").find(withoutClosedThink)
-                if (bare != null) {
-                    parseSingleToolBody(bare.groupValues[1], bare.value)?.let { out += it }
+                // Depth-aware bare Gemma 4 call recovery (handles nested braces & <|"|> strings)
+                extractBalancedGemmaCalls(withoutClosedThink, maxCalls).forEach { candidate ->
+                    if (out.size < maxCalls) {
+                        parseSingleToolBody(candidate, candidate)?.let { out += it }
+                    }
+                }
+            }
+        }
+        // Fallback: if Gemma 4 accidentally emitted a valid tool call inside <|channel>thought, recover it instead of silently dropping it
+        if (out.isEmpty() && rawModelOutput.length != withoutClosedThink.length) {
+            for (match in toolCallBlockRegex.findAll(rawModelOutput)) {
+                if (out.size >= maxCalls) break
+                val inner = (match.groupValues[1].ifBlank { match.groupValues[2] }.ifBlank { match.groupValues[3] }).trim()
+                if (inner.isBlank()) continue
+                for (p in parseMultiOrSingleToolBody(inner, match.value)) {
+                    if (out.size >= maxCalls) break
+                    out += p
+                }
+            }
+            if (out.isEmpty()) {
+                extractBalancedGemmaCalls(rawModelOutput, maxCalls).forEach { candidate ->
+                    if (out.size < maxCalls) {
+                        parseSingleToolBody(candidate, candidate)?.let { out += it }
+                    }
                 }
             }
         }
         return out
+    }
+
+    /** Depth-aware extractor for `call:tool_name{...}` handling nested `{}` and `<|"|>`/`"..."` strings. */
+    private fun extractBalancedGemmaCalls(text: String, maxCalls: Int): List<String> {
+        val results = mutableListOf<String>()
+        val headerRegex = Regex("call:[a-zA-Z0-9_.-]+\\s*\\{")
+        val gemmaQuote = "<|\"|>"
+        var searchFrom = 0
+        while (results.size < maxCalls && searchFrom < text.length) {
+            val m = headerRegex.find(text, searchFrom) ?: break
+            val openBrace = m.range.last
+            var i = openBrace + 1
+            var depth = 1
+            var inGemmaStr = false
+            var inAsciiQuote: Char? = null
+            while (i < text.length && depth > 0) {
+                if (inGemmaStr) {
+                    if (text.startsWith(gemmaQuote, i)) {
+                        inGemmaStr = false
+                        i += gemmaQuote.length
+                        continue
+                    }
+                    i++
+                } else if (inAsciiQuote != null) {
+                    if (text[i] == '\\' && i + 1 < text.length) {
+                        i += 2
+                        continue
+                    }
+                    if (text[i] == inAsciiQuote) inAsciiQuote = null
+                    i++
+                } else {
+                    if (text.startsWith(gemmaQuote, i)) {
+                        inGemmaStr = true
+                        i += gemmaQuote.length
+                        continue
+                    }
+                    when (text[i]) {
+                        '"', '\'' -> inAsciiQuote = text[i]
+                        '{' -> depth++
+                        '}' -> depth--
+                    }
+                    i++
+                }
+            }
+            if (depth == 0) {
+                results += text.substring(m.range.first, i)
+                searchFrom = i
+            } else {
+                searchFrom = openBrace + 1
+            }
+        }
+        return results
+    }
+
+    /**
+     * Detects when the model narrates having performed a phone/tool action ("I searched your photos",
+     * "I turned on the flashlight", "I opened Settings") without actually emitting a tool call.
+     */
+    /**
+     * Tier 2 Hybrid Top-K Tool Pruner (PewDiePie Ajax Router pattern, <5 ms on ARM CPU):
+     * Ranks all active tools by weighted keyword/synonym overlap + nightly learned tool_skills
+     * and returns the top-K tool names to focus Gemma 4 without invalidating the static KV prefix.
+     */
+    fun selectTopToolsForQuery(
+        userQuery: String,
+        includeScreenTools: Boolean,
+        enableMemoryTools: Boolean,
+        enableDeviceTools: Boolean,
+        isVoiceCall: Boolean = false,
+        learnedSkillTools: List<String> = emptyList(),
+        maxTools: Int = 8
+    ): List<String> {
+        val active = buildActiveToolDefs(
+            includeScreenTools = includeScreenTools,
+            isVoiceCall = isVoiceCall,
+            enableMemoryTools = enableMemoryTools,
+            enableDeviceTools = enableDeviceTools
+        )
+        val q = userQuery.lowercase()
+        val qTokens = q.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }.toSet()
+        val synonyms = mapOf(
+            "search_photos" to setOf("photo", "photos", "picture", "pictures", "gallery", "image", "images", "screenshot", "receipt", "camera"),
+            "inspect_photo" to setOf("photo", "picture", "read", "ocr", "receipt", "screenshot", "image", "text"),
+            "screen_action" to setOf("screen", "tap", "click", "scroll", "swipe", "type", "button", "app", "open", "back", "home"),
+            "toggle_flashlight" to setOf("flashlight", "torch", "light", "flash"),
+            "set_timer" to setOf("timer", "countdown", "minutes", "seconds"),
+            "set_alarm" to setOf("alarm", "wake", "morning"),
+            "make_phone_call" to setOf("call", "dial", "phone", "ring"),
+            "draft_sms" to setOf("text", "sms", "message"),
+            "draft_email" to setOf("email", "mail", "gmail"),
+            "navigate_to" to setOf("navigate", "directions", "map", "maps", "route", "drive"),
+            "open_app" to setOf("open", "launch", "start", "app"),
+            "control_media" to setOf("play", "pause", "skip", "next", "previous", "music", "song", "spotify"),
+            "set_volume" to setOf("volume", "louder", "quieter", "mute", "unmute", "sound"),
+            "calendar_events" to setOf("calendar", "schedule", "agenda", "meeting", "meetings", "event", "events"),
+            "create_calendar_event" to setOf("schedule", "calendar", "event", "meeting", "book"),
+            "create_reminder" to setOf("remind", "reminder", "todo", "task"),
+            "read_notifications" to setOf("notification", "notifications", "alerts", "missed"),
+            "contacts_lookup" to setOf("contact", "contacts", "number", "email", "address"),
+            "save_memory" to setOf("remember", "save", "note", "memory"),
+            "list_memories" to setOf("remember", "memories", "know", "about"),
+            "update_memory" to setOf("update", "change", "memory", "correct"),
+            "delete_memory" to setOf("forget", "delete", "remove", "memory"),
+            "web_search" to setOf("search", "look", "latest", "news", "price", "weather", "web", "online")
+        )
+        val skillBoost = learnedSkillTools.toSet()
+        return active.map { def ->
+            var score = 0
+            val nameTokens = def.name.split("_").toSet()
+            score += qTokens.intersect(nameTokens).size * 6
+            val syn = synonyms[def.name].orEmpty()
+            score += qTokens.intersect(syn).size * 8
+            val descTokens = def.description.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 3 }.toSet()
+            score += qTokens.intersect(descTokens).size * 2
+            if (def.name in skillBoost) score += 12
+            if (def.name == "screen_action" && includeScreenTools) score += 2
+            score to def.name
+        }
+            .sortedByDescending { it.first }
+            .filter { it.first > 0 }
+            .take(maxTools)
+            .map { it.second }
+    }
+
+    fun looksLikeUnfulfilledToolClaim(userQuery: String, assistantText: String): Boolean {
+        val q = userQuery.lowercase()
+        val a = assistantText.lowercase()
+        if (a.isBlank()) return false
+        val userAskedForTool = Regex(
+            "\\b(photo|photos|gallery|picture|pictures|flashlight|torch|timer|alarm|volume|mute|open|launch|call|text|sms|email|navigate|directions|calendar|reminder|notification|notifications|contact|contacts|tap|click|scroll|screen|settings|remember|forget|memory)\\b"
+        ).containsMatchIn(q)
+        if (!userAskedForTool) return false
+        return Regex(
+            "\\b(i(?:'ve| have)?\\s+(?:turned|set|opened|launched|searched|checked|found|saved|deleted|updated|sent|drafted|started|toggled|adjusted|scrolled|tapped|clicked|navigated)|done[!. ]|flashlight is now|timer (?:is )?set|alarm (?:is )?set|searching your photos|checking your calendar)\\b"
+        ).containsMatchIn(a)
     }
 
     private fun parseMultiOrSingleToolBody(body: String, rawBlock: String): List<ParsedToolCall> {
@@ -767,7 +933,7 @@ object ToolCallEngine {
                 } else {
                     val q = call.arguments["query"].orEmpty().ifBlank { call.arguments["q"].orEmpty() }
                     val limit = call.arguments["limit"]?.toIntOrNull()?.coerceIn(1, 12) ?: 6
-                    val res = DeviceToolsEngine.searchPhotos(context, q, limit)
+                    val res = DeviceToolsEngine.searchPhotos(context, q, limit, db = db)
                     ToolExecutionResult(call.name, res.summary, missingPermission = res.missingPermission)
                 }
             }

@@ -156,7 +156,8 @@ object DeviceToolsEngine {
     suspend fun searchPhotos(
         context: Context,
         query: String = "",
-        limit: Int = 6
+        limit: Int = 6,
+        db: com.blueocean.ai.data.BlueOceanDb? = null
     ): DeviceToolResult = withContext(Dispatchers.IO) {
         if (!hasPhotoAccess(context)) {
             return@withContext DeviceToolResult(
@@ -167,6 +168,24 @@ object DeviceToolsEngine {
         val tokens = query.lowercase(Locale.US)
             .split(Regex("[^a-z0-9]+"))
             .filter { it.length >= 2 }
+
+        // 1. Search offline ML Kit Labels + OCR + EXIF SQLite index first (semantic gallery search)
+        if (db != null && tokens.isNotEmpty()) {
+            val indexedHits = runCatching { db.searchPhotoIndex(query, limit) }.getOrDefault(emptyList())
+            if (indexedHits.isNotEmpty()) {
+                val dfIdx = SimpleDateFormat("MMM d, yyyy h:mm a", Locale.US)
+                val lines = indexedHits.map { p ->
+                    val dateLabel = if (p.dateTaken > 0L) dfIdx.format(Date(p.dateTaken)) else "Unknown date"
+                    val labelPart = if (p.labels.isNotBlank()) " | labels=${p.labels.take(100)}" else ""
+                    val ocrPart = if (p.ocrText.isNotBlank()) " | ocr=${p.ocrText.replace("\n", " ").take(120)}" else ""
+                    "uri=${p.uri} | file=${p.displayName} | album=${p.bucket} | date=$dateLabel$labelPart$ocrPart"
+                }
+                return@withContext DeviceToolResult(
+                    "Found ${lines.size} matching photos from offline visual/OCR index (call inspect_photo with a uri for full details):\n" +
+                        lines.joinToString("\n")
+                )
+            }
+        }
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
@@ -233,6 +252,82 @@ object DeviceToolsEngine {
             "Found ${finalList.size} photos (call inspect_photo with a uri to read text/objects inside a photo):\n"
         }
         DeviceToolResult(header + finalList.joinToString("\n"))
+    }
+
+    /**
+     * Incrementally indexes unindexed MediaStore photos (ML Kit Image Labeling + Latin OCR + EXIF)
+     * into BlueOceanDb.photo_index during overnight charging/idle runs so search_photos works
+     * semantically across the entire gallery 100% offline.
+     */
+    suspend fun indexNewPhotosBatch(
+        context: Context,
+        db: com.blueocean.ai.data.BlueOceanDb,
+        maxPerRun: Int = 120
+    ): Int = withContext(Dispatchers.IO) {
+        if (!hasPhotoAccess(context)) return@withContext 0
+        val alreadyIndexed = db.getIndexedPhotoIds()
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Images.Media.DATE_TAKEN,
+            MediaStore.Images.Media.DATE_ADDED
+        )
+        var indexedCount = 0
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${MediaStore.Images.Media.DATE_TAKEN} DESC, ${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val nameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                val bucketCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                val takenCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+                val addedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                while (c.moveToNext() && indexedCount < maxPerRun) {
+                    val id = c.getLong(idCol)
+                    if (id in alreadyIndexed) continue
+                    val name = c.getString(nameCol).orEmpty()
+                    val bucket = c.getString(bucketCol).orEmpty()
+                    val taken = c.getLong(takenCol).takeIf { it > 0L } ?: (c.getLong(addedCol) * 1000L)
+                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    val bitmap = decodeDownscaledBitmap(context, uri, maxDim = 768) ?: continue
+                    try {
+                        val inputImage = InputImage.fromBitmap(bitmap, 0)
+                        val labels = runCatching { runMlKitLabels(inputImage) }.getOrDefault(emptyList())
+                        val ocr = runCatching { runMlKitOcr(inputImage) }.getOrDefault("")
+                        val exif = runCatching {
+                            context.contentResolver.openInputStream(uri)?.use { stream ->
+                                val e = ExifInterface(stream)
+                                listOfNotNull(
+                                    e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
+                                    e.getAttribute(ExifInterface.TAG_MODEL)
+                                ).joinToString(" ")
+                            }.orEmpty()
+                        }.getOrDefault("")
+                        db.upsertPhotoIndex(
+                            com.blueocean.ai.data.IndexedPhotoRecord(
+                                mediaId = id,
+                                uri = uri.toString(),
+                                displayName = name,
+                                bucket = bucket,
+                                dateTaken = taken,
+                                exifSummary = exif,
+                                labels = labels.joinToString(", "),
+                                ocrText = ocr.take(800)
+                            )
+                        )
+                        indexedCount++
+                    } finally {
+                        if (!bitmap.isRecycled) bitmap.recycle()
+                    }
+                }
+            }
+        }
+        indexedCount
     }
 
     suspend fun inspectPhoto(

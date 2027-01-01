@@ -101,12 +101,14 @@ class SwarmBackgroundWorker(
             synthesized = runCatching {
                 if (!BlueOceanCoreRuntime.ensureModelLoaded(applicationContext)) return@runCatching ""
                 BlueOceanCoreRuntime.withBackgroundLock {
+                    val loadedId = BlueOceanCoreRuntime.loadedModelId ?: com.blueocean.ai.engine.ModelCatalog.BUNDLED_MODEL_ID
                     val prompt = PromptBuilder.buildChatPrompt(
                         userQuery = "Summarize key findings concisely for background brief: $objective\n\n$vaultContext".trim(),
                         thinkingLevel = ThinkingLevel.LOW,
                         sessionMode = SessionMode.CHAT,
                         sourcesBlock = facts,
                         historyTurns = emptyList(),
+                        chatTemplate = PromptBuilder.chatTemplateForModel(loadedId),
                         enableTools = false
                     )
                     val sb = StringBuilder()

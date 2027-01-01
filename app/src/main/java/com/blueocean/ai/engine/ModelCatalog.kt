@@ -24,24 +24,41 @@ data class ModelSpec(
  * - 16 GB Heavyweight: HauhauCS Qwen3.5-9B Uncensored
  */
 object ModelCatalog {
-    const val BUNDLED_MODEL_ID = "hauhau-gemma4-e2b-uncensored-q4_k_p"
+    const val BUNDLED_MODEL_ID = "hauhau-gemma4-e2b-uncensored-q6_k_p"
+    const val LEGACY_E2B_Q4_MODEL_ID = "hauhau-gemma4-e2b-uncensored-q4_k_p"
     const val LFM3_FAST_MODEL_ID = "lfm3-1.7b-q4_k_m"
     const val SWARM_ROUTER_MODEL_ID = BUNDLED_MODEL_ID
     const val FLAGSHIP_4B_MODEL_ID = "hauhau-qwen3.5-4b-uncensored-q4_k_m"
     const val FLAGSHIP_9B_MODEL_ID = "hauhau-qwen3.5-9b-uncensored-q4_k_m"
 
+    // Official Gemma 4 E2B MTP speculative decoding drafter (Phase 2 JNI integration)
+    const val MTP_GEMMA4_E2B_FILE = "mtp-gemma-4-E2B-it.gguf"
+    const val MTP_GEMMA4_E2B_URL = "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/mtp-gemma-4-E2B-it.gguf"
+
     val allModels: List<ModelSpec> = listOf(
         ModelSpec(
             id = BUNDLED_MODEL_ID,
+            displayName = "Gemma-4-E2B Uncensored · Q6_K_P",
+            fileName = "Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q6_K_P.gguf",
+            role = "Default Flagship Core (2B Active / 5B Total · High Precision)",
+            sizeMb = 3688,
+            exactBytes = 3_866_957_760L,
+            minRamGb = 8,
+            bundledInApk = false,
+            downloadUrl = "https://huggingface.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive/resolve/main/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q6_K_P.gguf",
+            summary = "Default HauhauCS Gemma-4-E2B Uncensored Q6_K_P (7.0 BPW, 0/465 refusals, 2B active / 5B total PLE): higher-precision tool calling & reasoning at mobile speed."
+        ),
+        ModelSpec(
+            id = LEGACY_E2B_Q4_MODEL_ID,
             displayName = "Gemma-4-E2B Uncensored · Q4_K_P",
             fileName = "Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf",
-            role = "Default Flagship Core (2B Active / 5B Total)",
+            role = "8 GB Lightweight Core (2B Active / 5B Total)",
             sizeMb = 3290,
             exactBytes = 3_450_277_824L,
             minRamGb = 8,
             bundledInApk = false,
             downloadUrl = "https://huggingface.co/HauhauCS/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive/resolve/main/Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf",
-            summary = "Default HauhauCS Gemma-4-E2B Uncensored (0/465 refusals, 2B active / 5B total PLE): blazing 2B speed with 5B intelligence for chat, voice calls, and phone control."
+            summary = "Lighter 4-bit HauhauCS Gemma-4-E2B Uncensored for tighter 8 GB RAM budgets."
         ),
         ModelSpec(
             id = LFM3_FAST_MODEL_ID,

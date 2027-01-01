@@ -92,7 +92,26 @@ data class StoredMessage(
  * storing persistent threads, messages + sources + hero web photos + generated file artifacts,
  * Swarm Task Board, persistent User Memories (v7), learned rules, and offline RAG knowledge chunks.
  */
-class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", null, 8) {
+data class IndexedPhotoRecord(
+    val mediaId: Long,
+    val uri: String,
+    val displayName: String,
+    val bucket: String,
+    val dateTaken: Long,
+    val exifSummary: String,
+    val labels: String,
+    val ocrText: String
+)
+
+data class ToolSkillRecord(
+    val id: Long,
+    val userPattern: String,
+    val toolName: String,
+    val exampleCall: String,
+    val successCount: Int
+)
+
+class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", null, 9) {
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -204,6 +223,7 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                 """.trimIndent()
             )
         }
+        createPhotoIndexAndSkillTables(db)
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS vault_documents (
@@ -358,6 +378,49 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             """.trimIndent()
         )
         }
+        if (oldVersion < 9) {
+            createPhotoIndexAndSkillTables(db)
+        }
+    }
+
+    private fun createPhotoIndexAndSkillTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS photo_index (
+                media_id INTEGER PRIMARY KEY,
+                uri TEXT NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                bucket TEXT NOT NULL DEFAULT '',
+                date_taken INTEGER NOT NULL DEFAULT 0,
+                exif_summary TEXT NOT NULL DEFAULT '',
+                labels TEXT NOT NULL DEFAULT '',
+                ocr_text TEXT NOT NULL DEFAULT '',
+                indexed_at INTEGER NOT NULL
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_photo_index_date ON photo_index(date_taken DESC);")
+        runCatching {
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS photo_index_fts
+                USING fts4(display_name, bucket, labels, ocr_text, exif_summary);
+                """.trimIndent()
+            )
+        }
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS tool_skills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_pattern TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                example_call TEXT NOT NULL,
+                success_count INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            );
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_tool_skills_tool ON tool_skills(tool_name);")
     }
 
     // ---- Persistent User Memories CRUD ----
@@ -1111,5 +1174,179 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             }
         }
         return out
+    }
+
+    // ---- Offline Photo Semantic & OCR Index ----
+
+    fun getIndexedPhotoIds(limit: Int = 5000): Set<Long> {
+        val ids = HashSet<Long>()
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT media_id FROM photo_index ORDER BY date_taken DESC LIMIT ?",
+                arrayOf(limit.toString())
+            ).use { c ->
+                while (c.moveToNext()) ids += c.getLong(0)
+            }
+        }
+        return ids
+    }
+
+    fun upsertPhotoIndex(record: IndexedPhotoRecord) {
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply {
+            put("media_id", record.mediaId)
+            put("uri", record.uri)
+            put("display_name", record.displayName)
+            put("bucket", record.bucket)
+            put("date_taken", record.dateTaken)
+            put("exif_summary", record.exifSummary)
+            put("labels", record.labels)
+            put("ocr_text", record.ocrText)
+            put("indexed_at", now)
+        }
+        runCatching {
+            writableDatabase.insertWithOnConflict("photo_index", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            runCatching {
+                writableDatabase.execSQL("DELETE FROM photo_index_fts WHERE docid = ?", arrayOf(record.mediaId))
+                writableDatabase.execSQL(
+                    "INSERT INTO photo_index_fts(docid, display_name, bucket, labels, ocr_text, exif_summary) VALUES (?, ?, ?, ?, ?, ?)",
+                    arrayOf(record.mediaId, record.displayName, record.bucket, record.labels, record.ocrText, record.exifSummary)
+                )
+            }
+        }
+    }
+
+    fun searchPhotoIndex(query: String, limit: Int = 6): List<IndexedPhotoRecord> {
+        val tokens = query.lowercase()
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 2 }
+            .distinct()
+            .take(6)
+        if (tokens.isEmpty()) return emptyList()
+        val results = mutableListOf<IndexedPhotoRecord>()
+        val seen = HashSet<Long>()
+        val ftsQuery = tokens.joinToString(" OR ") { "${it}*" }
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT p.media_id, p.uri, p.display_name, p.bucket, p.date_taken, p.exif_summary, p.labels, p.ocr_text
+                FROM photo_index p
+                JOIN photo_index_fts f ON p.media_id = f.docid
+                WHERE photo_index_fts MATCH ?
+                ORDER BY p.date_taken DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(ftsQuery, limit.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val rec = IndexedPhotoRecord(
+                        mediaId = c.getLong(0),
+                        uri = c.getString(1),
+                        displayName = c.getString(2),
+                        bucket = c.getString(3),
+                        dateTaken = c.getLong(4),
+                        exifSummary = c.getString(5),
+                        labels = c.getString(6),
+                        ocrText = c.getString(7)
+                    )
+                    if (seen.add(rec.mediaId)) results += rec
+                }
+            }
+        }
+        if (results.size < limit) {
+            val likeArg = "%${tokens.first()}%"
+            runCatching {
+                readableDatabase.rawQuery(
+                    """
+                    SELECT media_id, uri, display_name, bucket, date_taken, exif_summary, labels, ocr_text
+                    FROM photo_index
+                    WHERE lower(labels) LIKE ? OR lower(ocr_text) LIKE ? OR lower(display_name) LIKE ? OR lower(bucket) LIKE ? OR lower(exif_summary) LIKE ?
+                    ORDER BY date_taken DESC
+                    LIMIT ?
+                    """.trimIndent(),
+                    arrayOf(likeArg, likeArg, likeArg, likeArg, likeArg, limit.toString())
+                ).use { c ->
+                    while (c.moveToNext() && results.size < limit) {
+                        val id = c.getLong(0)
+                        if (seen.add(id)) {
+                            results += IndexedPhotoRecord(
+                                mediaId = id,
+                                uri = c.getString(1),
+                                displayName = c.getString(2),
+                                bucket = c.getString(3),
+                                dateTaken = c.getLong(4),
+                                exifSummary = c.getString(5),
+                                labels = c.getString(6),
+                                ocrText = c.getString(7)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    // ---- Nightly & Self-Correcting Tool Skills ----
+
+    fun upsertToolSkill(userPattern: String, toolName: String, exampleCall: String) {
+        val cleanPattern = userPattern.trim().take(180)
+        val cleanTool = toolName.trim().take(64)
+        val cleanCall = exampleCall.trim().take(280)
+        if (cleanPattern.length < 4 || cleanTool.isBlank() || cleanCall.isBlank()) return
+        val now = System.currentTimeMillis()
+        runCatching {
+            val existingId = readableDatabase.rawQuery(
+                "SELECT id, success_count FROM tool_skills WHERE tool_name = ? AND lower(user_pattern) = ? LIMIT 1",
+                arrayOf(cleanTool, cleanPattern.lowercase())
+            ).use { c ->
+                if (c.moveToFirst()) c.getLong(0) to c.getInt(1) else null
+            }
+            if (existingId != null) {
+                val cv = ContentValues().apply {
+                    put("example_call", cleanCall)
+                    put("success_count", existingId.second + 1)
+                    put("updated_at", now)
+                }
+                writableDatabase.update("tool_skills", cv, "id = ?", arrayOf(existingId.first.toString()))
+            } else {
+                val cv = ContentValues().apply {
+                    put("user_pattern", cleanPattern)
+                    put("tool_name", cleanTool)
+                    put("example_call", cleanCall)
+                    put("success_count", 1)
+                    put("updated_at", now)
+                }
+                writableDatabase.insert("tool_skills", null, cv)
+            }
+        }
+    }
+
+    fun findRelevantToolSkills(query: String, limit: Int = 3): List<ToolSkillRecord> {
+        val qTokens = query.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 3 }.toSet()
+        if (qTokens.isEmpty()) return emptyList()
+        val scored = mutableListOf<Pair<Int, ToolSkillRecord>>()
+        runCatching {
+            readableDatabase.rawQuery(
+                "SELECT id, user_pattern, tool_name, example_call, success_count FROM tool_skills ORDER BY success_count DESC, updated_at DESC LIMIT 80",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val rec = ToolSkillRecord(
+                        id = c.getLong(0),
+                        userPattern = c.getString(1),
+                        toolName = c.getString(2),
+                        exampleCall = c.getString(3),
+                        successCount = c.getInt(4)
+                    )
+                    val pTokens = rec.userPattern.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 3 }.toSet()
+                    val overlap = qTokens.intersect(pTokens).size
+                    if (overlap > 0) {
+                        scored += (overlap * 10 + rec.successCount.coerceAtMost(5)) to rec
+                    }
+                }
+            }
+        }
+        return scored.sortedByDescending { it.first }.take(limit).map { it.second }
     }
 }

@@ -1,5 +1,7 @@
 package com.blueocean.ai.engine.overlay
 
+import com.blueocean.ai.engine.ChatTemplate
+
 /**
  * Layer 3 of the Model-Agnostic Cognitive Overlay:
  * Pre-compiled GBNF grammars passed to llama.cpp (`llama_sampler_init_grammar`) so ANY swappable
@@ -26,14 +28,36 @@ ws ::= [ \t\n]*
 """.trimIndent()
 
     /**
-     * Dynamically constrains <tool_call> JSON to only the exact tool names enabled for the current turn.
+     * Dynamically constrains tool calls to only the exact tool names enabled for the current turn.
+     * Supports Gemma 4 native syntax (<|tool_call>call:NAME{...}<tool_call|>) accepting both <|"|>
+     * and ASCII "..." string delimiters (avoiding llama.cpp #32561 quote loops), as well as ChatML JSON.
      */
-    fun buildToolCallGrammar(allowedToolNames: List<String>): String {
+    fun buildToolCallGrammar(
+        allowedToolNames: List<String>,
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML
+    ): String {
         val safeNames = allowedToolNames
             .map { it.trim().replace("\"", "") }
             .filter { it.isNotBlank() }
             .distinct()
         if (safeNames.isEmpty()) return ""
+        if (chatTemplate == ChatTemplate.GEMMA4) {
+            val enumRule = safeNames.joinToString(" | ") { "\"$it\"" }
+            return """
+root ::= "<|tool_call>call:" tool-name g-object "<tool_call|>"
+tool-name ::= $enumRule
+g-object ::= "{" ws (g-pair (ws "," ws g-pair)*)? ws "}"
+g-pair ::= g-key ws ":" ws g-value
+g-key ::= [a-zA-Z_][a-zA-Z0-9_]* | string
+g-value ::= g-string | string | number | boolean | "null" | g-array | g-object
+g-array ::= "[" ws (g-value (ws "," ws g-value)*)? ws "]"
+g-string ::= "<|\"|>" ([^<] | "<" [^|])* "<|\"|>"
+string ::= "\"" ([^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt]))* "\""
+number ::= "-"? ([0-9] | [1-9] [0-9]*) ("." [0-9]+)?
+boolean ::= "true" | "false"
+ws ::= [ \t\n]*
+""".trimIndent()
+        }
         val enumRule = safeNames.joinToString(" | ") { "\"\\\"$it\\\"\"" }
         return """
 root ::= "<tool_call>" ws "{" ws "\"name\"" ws ":" ws tool-name "," ws "\"arguments\"" ws ":" ws object ws "}" ws "</tool_call>"
