@@ -1396,13 +1396,21 @@ object ToolCallEngine {
         fun parseNum(raw: String?): Double? {
             if (raw.isNullOrBlank()) return null
             val cleaned = raw.trim().lowercase(Locale.US)
-            val m = Regex("""^(\d+(?:\.\d+)?)\s*([a-z]*)$""").find(cleaned) ?: return cleaned.toDoubleOrNull()
-            val v = m.groupValues[1].toDoubleOrNull() ?: return null
-            return when {
-                m.groupValues[2].startsWith("h") -> v * 3600.0
-                m.groupValues[2].startsWith("m") -> v * 60.0
-                else -> v
+            val matches = Regex("""(\d+(?:\.\d+)?)\s*([a-z]*)""").findAll(cleaned).toList()
+            if (matches.isEmpty()) return cleaned.toDoubleOrNull()
+            var sum = 0.0
+            var matched = false
+            for (m in matches) {
+                val v = m.groupValues[1].toDoubleOrNull() ?: continue
+                val unit = m.groupValues[2]
+                sum += when {
+                    unit.startsWith("h") -> v * 3600.0
+                    unit.startsWith("m") -> v * 60.0
+                    else -> v
+                }
+                matched = true
             }
+            return if (matched) sum else null
         }
         var total = 0.0
         var any = false
