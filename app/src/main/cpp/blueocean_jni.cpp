@@ -309,7 +309,8 @@ bool load_model_internal(const std::string & modelPath,
         cp.op_offload = gpuOffloadActive;
         if (gpuOffloadActive) {
             // Upstream llama.cpp OPENCL.md: disable FlashAttn for Gemma 4 on Adreno OpenCL
-            // (ggml-opencl flash_attn.cpp aborts on unsupported DK/DV head dims) and use F16 KV.
+            // and cap context to 4096 so non-FA attention scratch + F16 KV never exceeds Adreno alloc limits.
+            cp.n_ctx = std::min<uint32_t>(cp.n_ctx, 4096u);
             cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
             cp.type_k = GGML_TYPE_F16;
             cp.type_v = GGML_TYPE_F16;

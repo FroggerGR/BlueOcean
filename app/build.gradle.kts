@@ -14,10 +14,10 @@ android {
         targetSdk = 35
         versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
             ?: System.getenv("BLUEOCEAN_VERSION_CODE")?.toIntOrNull()
-            ?: 22
+            ?: 23
         versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() }
             ?: System.getenv("BLUEOCEAN_VERSION_NAME")?.takeIf { it.isNotBlank() }
-            ?: "2.4.8-internal"
+            ?: "2.4.9-internal"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

@@ -55,8 +55,12 @@ object BlueOceanCoreRuntime {
     @Volatile
     private var openClCacheDir: String? = null
 
+    @Volatile
+    private var appContextRef: Context? = null
+
     fun hardwareProfile(context: Context): DeviceHardwareProfile {
         val appCtx = context.applicationContext
+        appContextRef = appCtx
         if (openClCacheDir == null) {
             runCatching {
                 java.io.File(appCtx.cacheDir, "opencl_kernels").apply { mkdirs() }.absolutePath
@@ -123,13 +127,38 @@ object BlueOceanCoreRuntime {
         profile: DeviceHardwareProfile
     ): Boolean {
         openClCacheDir?.let { llamaBridge.setCacheDir(it) }
-        val ok = llamaBridge.loadModel(
-            modelPath = modelPath,
-            nCtx = nCtx,
-            nThreads = computeEffectiveThreads(profile),
-            nBatch = profile.generation.optimalBatchSize,
-            useMmap = profile.useMmapDefault
-        )
+        val prefs = appContextRef?.getSharedPreferences("blueocean_core_prefs", Context.MODE_PRIVATE)
+        val curVer = com.blueocean.ai.BuildConfig.VERSION_CODE
+        val disabledVer = prefs?.getInt("opencl_disabled_version", -1) ?: -1
+        val wasInFlight = prefs?.getBoolean("opencl_in_flight", false) == true &&
+            prefs.getInt("opencl_in_flight_version", -1) == curVer
+        if (wasInFlight && disabledVer != curVer) {
+            prefs?.edit()
+                ?.putInt("opencl_disabled_version", curVer)
+                ?.putBoolean("opencl_in_flight", false)
+                ?.commit()
+        }
+        val useOpenCl = (disabledVer != curVer) && !wasInFlight
+        if (useOpenCl) {
+            prefs?.edit()
+                ?.putBoolean("opencl_in_flight", true)
+                ?.putInt("opencl_in_flight_version", curVer)
+                ?.commit()
+        }
+        val ok = try {
+            llamaBridge.loadModel(
+                modelPath = modelPath,
+                nCtx = nCtx,
+                nThreads = computeEffectiveThreads(profile),
+                nBatch = profile.generation.optimalBatchSize,
+                useMmap = profile.useMmapDefault,
+                nGpuLayers = if (useOpenCl) 99 else 0
+            )
+        } finally {
+            if (useOpenCl) {
+                prefs?.edit()?.putBoolean("opencl_in_flight", false)?.commit()
+            }
+        }
         if (ok) {
             loadedModelId = modelId
             loadedContextTokens = nCtx

@@ -151,7 +151,10 @@ class KokoroModelInstaller(private val context: Context) {
                     error("Kokoro asset ${asset.fileName} failed size check (${part.length()} bytes)")
                 }
                 if (target.exists()) target.delete()
-                part.renameTo(target)
+                if (!part.renameTo(target)) {
+                    part.copyTo(target, overwrite = true)
+                    part.delete()
+                }
                 completedBytesBeforeCurrent += target.length()
             }
 
