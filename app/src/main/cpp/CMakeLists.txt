@@ -33,17 +33,15 @@ if(BLUEOCEAN_ENABLE_HEXAGON AND ANDROID_ABI STREQUAL "arm64-v8a")
     add_compile_definitions(GGML_USE_HEXAGON=1)
 endif()
 
-# Arm KleidiAI microkernels on ARM64 (runs alongside Adreno OpenCL for hybrid CPU+GPU execution)
-option(BLUEOCEAN_ENABLE_KLEIDIAI "Enable Arm KleidiAI microkernels on ARM64" ON)
+# Arm KleidiAI microkernels on ARM64 (disabled by default due to runtime GGML_ASSERTs on Q4_K_M/Q4_K_P)
+option(BLUEOCEAN_ENABLE_KLEIDIAI "Enable Arm KleidiAI microkernels on ARM64" OFF)
 if(BLUEOCEAN_ENABLE_KLEIDIAI AND ANDROID_ABI STREQUAL "arm64-v8a")
     set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
     add_compile_definitions(GGML_USE_KLEIDIAI=1)
 endif()
 
-# Qualcomm Adreno OpenCL GPU backend (official Snapdragon GPU path in llama.cpp)
-# Uses Khronos OpenCL-Headers + static dlopen stub (libopencl-stub) so libblueocean_llama.so
-# has zero DT_NEEDED on libOpenCL.so and safely falls back to CPU on non-OpenCL phones.
-option(BLUEOCEAN_ENABLE_OPENCL "Enable Qualcomm Adreno OpenCL GPU offload on ARM64" ON)
+# Qualcomm Adreno OpenCL GPU backend (disabled by default: Q4_K_M/Q4_K_P + Gemma-4/Qwen3.5 ops assert in ggml-opencl)
+option(BLUEOCEAN_ENABLE_OPENCL "Enable Qualcomm Adreno OpenCL GPU offload on ARM64" OFF)
 set(BLUEOCEAN_OPENCL_READY FALSE)
 if(BLUEOCEAN_ENABLE_OPENCL AND ANDROID_ABI STREQUAL "arm64-v8a")
     find_program(GIT_EXECUTABLE git)

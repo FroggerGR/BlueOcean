@@ -65,8 +65,8 @@ object BlueOceanCoreRuntime {
     fun safeMaxContextTokens(profile: DeviceHardwareProfile): Int {
         val hasQ8Kv = llamaBridge.hasCapability(NativeLlamaBridge.CAP_KV_Q8_0)
         return when {
-            profile.totalRamGb >= 14.0 -> if (hasQ8Kv) 32768 else 16384
-            profile.totalRamGb >= 10.0 -> if (hasQ8Kv) 16384 else 8192
+            profile.totalRamGb >= 14.0 -> if (hasQ8Kv) 16384 else 8192
+            profile.totalRamGb >= 10.0 -> if (hasQ8Kv) 8192 else 6144
             profile.totalRamGb >= 7.5 -> 6144
             else -> profile.recommendedContextTokens.coerceAtLeast(4096)
         }

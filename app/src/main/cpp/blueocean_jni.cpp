@@ -306,7 +306,7 @@ bool load_model_internal(const std::string & modelPath,
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
     cparams.n_batch = static_cast<uint32_t>(nBatch > 64 ? nBatch : 512);
-    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 512u);
+    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 256u);
     cparams.n_threads = decodeThreads;
     cparams.n_threads_batch = batchThreads;
     const bool gpuOffloadActive = (mparams.n_gpu_layers > 0);
@@ -315,8 +315,6 @@ bool load_model_internal(const std::string & modelPath,
     pin_to_performance_cores(cparams.n_threads);
 
     if (gpuOffloadActive) {
-        // Keep 100% of attention + KV cache on Adreno Vulkan GPU / Hexagon NPU.
-        // Quantized Q8_0 KV + forced FlashAttn on Gemma 4 causes Vulkan -> CPU bounce per layer.
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         cparams.type_k = GGML_TYPE_F16;
         cparams.type_v = GGML_TYPE_F16;
@@ -344,34 +342,6 @@ bool load_model_internal(const std::string & modelPath,
         free_locked();
         return false;
     }
-
-#ifdef BLUEOCEAN_HAS_GGML_THREADPOOL
-    ggml_threadpool_params tppDecode = ggml_threadpool_params_default(decodeThreads);
-    std::memset(tppDecode.cpumask, 0, sizeof(tppDecode.cpumask));
-    for (int i = 0; i < decodeThreads && i < static_cast<int>(topo.rankedCpus.size()); ++i) {
-        int cpu = topo.rankedCpus[i];
-        if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppDecode.cpumask[cpu] = true;
-    }
-    tppDecode.strict_cpu = false;
-    tppDecode.poll = 10;
-    tppDecode.prio = GGML_SCHED_PRIO_NORMAL;
-    g_threadpool_decode = ggml_threadpool_new(&tppDecode);
-
-    ggml_threadpool_params tppBatch = ggml_threadpool_params_default(batchThreads);
-    std::memset(tppBatch.cpumask, 0, sizeof(tppBatch.cpumask));
-    for (int i = 0; i < batchThreads && i < static_cast<int>(topo.rankedCpus.size()); ++i) {
-        int cpu = topo.rankedCpus[i];
-        if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppBatch.cpumask[cpu] = true;
-    }
-    tppBatch.strict_cpu = false;
-    tppBatch.poll = 10;
-    tppBatch.prio = GGML_SCHED_PRIO_NORMAL;
-    g_threadpool_batch = ggml_threadpool_new(&tppBatch);
-
-    if (g_threadpool_decode != nullptr || g_threadpool_batch != nullptr) {
-        llama_attach_threadpool(g_ctx, g_threadpool_decode, g_threadpool_batch);
-    }
-#endif
 
     g_active_gpu_layers.store(mparams.n_gpu_layers, std::memory_order_release);
     LOGI("Model loaded cleanly (gpu_layers=%d, decode_threads=%d, batch_threads=%d, n_ubatch=%u)",
