@@ -23,25 +23,15 @@ set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 
-# Never enable Adreno Vulkan by default (causes SurfaceFlinger freezes & VK_ERROR_DEVICE_LOST on Android UMA)
+# Never enable Adreno Vulkan (causes SurfaceFlinger freezes & VK_ERROR_DEVICE_LOST on Android UMA)
 set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+set(GGML_HEXAGON OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
 
-# Qualcomm Hexagon NPU (HTP) offload when Hexagon SDK is provided
-option(BLUEOCEAN_ENABLE_HEXAGON "Enable Qualcomm Hexagon NPU (HTP) offload on Snapdragon" OFF)
-if(BLUEOCEAN_ENABLE_HEXAGON AND ANDROID_ABI STREQUAL "arm64-v8a")
-    set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
-    add_compile_definitions(GGML_USE_HEXAGON=1)
-endif()
-
-# Arm KleidiAI microkernels on ARM64 (disabled by default due to runtime GGML_ASSERTs on Q4_K_M/Q4_K_P)
-option(BLUEOCEAN_ENABLE_KLEIDIAI "Enable Arm KleidiAI microkernels on ARM64" OFF)
-if(BLUEOCEAN_ENABLE_KLEIDIAI AND ANDROID_ABI STREQUAL "arm64-v8a")
-    set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
-    add_compile_definitions(GGML_USE_KLEIDIAI=1)
-endif()
-
-# Qualcomm Adreno OpenCL GPU backend (disabled by default: Q4_K_M/Q4_K_P + Gemma-4/Qwen3.5 ops assert in ggml-opencl)
-option(BLUEOCEAN_ENABLE_OPENCL "Enable Qualcomm Adreno OpenCL GPU offload on ARM64" OFF)
+# Qualcomm Adreno OpenCL GPU backend (official Snapdragon GPU path in llama.cpp)
+# Uses Khronos OpenCL-Headers + static dlopen stub (libopencl-stub) so libblueocean_llama.so
+# has zero DT_NEEDED on libOpenCL.so and safely falls back to CPU on non-OpenCL phones.
+option(BLUEOCEAN_ENABLE_OPENCL "Enable Qualcomm Adreno OpenCL GPU offload on ARM64" ON)
 set(BLUEOCEAN_OPENCL_READY FALSE)
 if(BLUEOCEAN_ENABLE_OPENCL AND ANDROID_ABI STREQUAL "arm64-v8a")
     find_program(GIT_EXECUTABLE git)
@@ -85,7 +75,7 @@ if(BLUEOCEAN_ENABLE_OPENCL AND ANDROID_ABI STREQUAL "arm64-v8a")
                 COMMAND "${CMAKE_C_COMPILER}"
                     ${_ocl_target_flag}
                     ${_ocl_sysroot_flag}
-                    -O3 -fPIC -DCL_TARGET_OPENCL_VERSION=300
+                    -O3 -fPIC -DCL_TARGET_OPENCL_VERSION=200
                     "-I${OPENCL_HEADERS_DIR}"
                     "-I${OPENCL_STUB_DIR}/include"
                     -c "${OPENCL_STUB_DIR}/src/libopencl.c"
@@ -106,16 +96,17 @@ if(BLUEOCEAN_ENABLE_OPENCL AND ANDROID_ABI STREQUAL "arm64-v8a")
             set(GGML_OPENCL ON CACHE BOOL "" FORCE)
             set(GGML_OPENCL_EMBED_KERNELS ON CACHE BOOL "" FORCE)
             set(GGML_OPENCL_USE_ADRENO_KERNELS ON CACHE BOOL "" FORCE)
-            set(GGML_OPENCL_USE_ADRENO_BIN_KERNELS OFF CACHE BOOL "" FORCE)
-            set(GGML_OPENCL_TARGET_VERSION 300 CACHE STRING "" FORCE)
-            add_compile_definitions(GGML_USE_OPENCL=1 CL_TARGET_OPENCL_VERSION=300)
+            set(GGML_OPENCL_USE_ADRENO_BIN_KERNELS ON CACHE BOOL "" FORCE)
+            set(GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH ON CACHE BOOL "" FORCE)
+            set(GGML_OPENCL_TARGET_VERSION 200 CACHE STRING "" FORCE)
+            add_compile_definitions(GGML_USE_OPENCL=1 CL_TARGET_OPENCL_VERSION=200)
             set(BLUEOCEAN_OPENCL_READY TRUE)
-            message(STATUS "BlueOcean: Qualcomm Adreno OpenCL GPU backend ENABLED (embedded kernels + KleidiAI CPU hybrid)")
+            message(STATUS "BlueOcean: Qualcomm Adreno OpenCL GPU backend ENABLED (embedded + prebuilt Adreno bin kernels)")
         else()
-            message(WARNING "BlueOcean: Failed to build static OpenCL stub; continuing with KleidiAI CPU only")
+            message(WARNING "BlueOcean: Failed to build static OpenCL stub; continuing with ARMv8.2 CPU only")
         endif()
     else()
-        message(WARNING "BlueOcean: OpenCL headers/stub unavailable; continuing with KleidiAI CPU only")
+        message(WARNING "BlueOcean: OpenCL headers/stub unavailable; continuing with ARMv8.2 CPU only")
     endif()
 endif()
 

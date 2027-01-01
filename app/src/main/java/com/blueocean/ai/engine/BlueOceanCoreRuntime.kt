@@ -52,15 +52,24 @@ object BlueOceanCoreRuntime {
     @Volatile
     private var thermalController: ThermalController? = null
 
+    @Volatile
+    private var openClCacheDir: String? = null
+
     fun hardwareProfile(context: Context): DeviceHardwareProfile {
-        return cachedProfile ?: SnapdragonProfileDetector.detect(context.applicationContext).also {
+        val appCtx = context.applicationContext
+        if (openClCacheDir == null) {
+            runCatching {
+                java.io.File(appCtx.cacheDir, "opencl_kernels").apply { mkdirs() }.absolutePath
+            }.getOrNull()?.let { openClCacheDir = it }
+        }
+        return cachedProfile ?: SnapdragonProfileDetector.detect(appCtx).also {
             cachedProfile = it
         }
     }
 
     /**
      * Maximum safe context window for this device's RAM class.
-     * Unlocks up to 32,768 tokens on 16GB+ flagships when Q8_0 KV cache is supported.
+     * Unlocks up to 16,384 tokens on 16GB+ flagships and 8,192 on 12GB flagships.
      */
     fun safeMaxContextTokens(profile: DeviceHardwareProfile): Int {
         val hasQ8Kv = llamaBridge.hasCapability(NativeLlamaBridge.CAP_KV_Q8_0)
@@ -113,6 +122,7 @@ object BlueOceanCoreRuntime {
         nCtx: Int,
         profile: DeviceHardwareProfile
     ): Boolean {
+        openClCacheDir?.let { llamaBridge.setCacheDir(it) }
         val ok = llamaBridge.loadModel(
             modelPath = modelPath,
             nCtx = nCtx,

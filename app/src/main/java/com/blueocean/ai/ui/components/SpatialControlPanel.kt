@@ -165,10 +165,8 @@ fun SpatialControlPanel(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val caps = BlueOceanCoreRuntime.llamaBridge.capabilities()
                 val computeLabel = buildList {
                     add(BlueOceanCoreRuntime.llamaBridge.activeBackendLabel())
-                    if ((caps and com.blueocean.ai.engine.NativeLlamaBridge.CAP_KLEIDIAI) != 0) add("KleidiAI")
                     add("${hardwareProfile.generation.optimalDecodeThreads}D/${hardwareProfile.generation.optimalBatchThreads}P")
                 }.joinToString(" · ")
                 Text(

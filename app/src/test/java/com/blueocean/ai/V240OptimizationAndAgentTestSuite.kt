@@ -35,20 +35,21 @@ class V240OptimizationAndAgentTestSuite {
     @Test
     fun phase1NativeBackendEnablesHexagonVulkanStopSeqsAndWarmup() {
         val cmake = readProjectFile("src/main/cpp/CMakeLists.txt")
-        assertTrue(cmake.contains("BLUEOCEAN_ENABLE_HEXAGON"))
-        assertTrue(cmake.contains("GGML_HEXAGON"))
-        assertTrue(cmake.contains("GGML_USE_HEXAGON=1"))
+        assertTrue(cmake.contains("BLUEOCEAN_ENABLE_OPENCL"))
+        assertTrue(cmake.contains("GGML_OPENCL_USE_ADRENO_BIN_KERNELS"))
+        assertTrue(cmake.contains("GGML_OPENCL_TARGET_VERSION 200"))
 
         val cpp = readProjectFile("src/main/cpp/blueocean_jni.cpp")
-        assertTrue(cpp.contains("CAP_HEXAGON_NPU"))
+        assertTrue(cpp.contains("CAP_OPENCL_GPU"))
         assertTrue(cpp.contains("kInclusiveStopSeqs"))
         assertTrue(cpp.contains("\"<tool_call|>\""))
         assertTrue(cpp.contains("\"</tool_call>\""))
         assertTrue(cpp.contains("nativeWarmupPrefix"))
         assertTrue(cpp.contains("pin_to_performance_cores(cparams.n_threads)"))
+        assertTrue(cpp.contains("llama_attach_threadpool(g_ctx, g_threadpool_decode, g_threadpool_batch)"))
         assertTrue(cpp.contains("std::try_to_lock"))
         assertTrue(cpp.contains("nativeGetActiveGpuLayers"))
-        assertTrue(cpp.contains("cparams.op_offload = gpuOffloadActive"))
+        assertTrue(cpp.contains("cp.op_offload = gpuOffloadActive"))
 
     }
 

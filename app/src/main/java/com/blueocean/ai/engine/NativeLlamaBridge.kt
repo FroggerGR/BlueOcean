@@ -33,7 +33,6 @@ class NativeLlamaBridge {
     private var cachedCapabilities: Int? = null
 
     companion object {
-        const val CAP_VULKAN_GPU = 1 shl 0
         const val CAP_FLASH_ATTN = 1 shl 1
         const val CAP_KV_Q8_0 = 1 shl 2
         const val CAP_GBNF_GRAMMAR = 1 shl 3
@@ -41,8 +40,6 @@ class NativeLlamaBridge {
         const val CAP_EMBEDDINGS = 1 shl 5
         const val CAP_REPEAT_PENALTY = 1 shl 6
         const val CAP_BIG_CORE_AFFINITY = 1 shl 7
-        const val CAP_KLEIDIAI = 1 shl 8
-        const val CAP_HEXAGON_NPU = 1 shl 9
         const val CAP_OPENCL_GPU = 1 shl 10
 
         @Volatile
@@ -147,15 +144,8 @@ class NativeLlamaBridge {
         val gpuLayers = activeGpuLayers()
         val loaded = isModelLoaded()
         return when {
-            hasCapability(CAP_HEXAGON_NPU) && (!loaded || gpuLayers > 0) ->
-                if (loaded) "Hexagon NPU (${gpuLayers}L) + CPU" else "Hexagon NPU"
             hasCapability(CAP_OPENCL_GPU) && (!loaded || gpuLayers > 0) ->
                 if (loaded) "Adreno OpenCL GPU (${gpuLayers}L) + CPU" else "Adreno OpenCL GPU"
-            hasCapability(CAP_VULKAN_GPU) && (!loaded || gpuLayers > 0) ->
-                if (loaded) "Adreno Vulkan GPU (${gpuLayers}L)" else "Adreno Vulkan GPU"
-            loaded && (hasCapability(CAP_OPENCL_GPU) || hasCapability(CAP_VULKAN_GPU) || hasCapability(CAP_HEXAGON_NPU)) && gpuLayers == 0 ->
-                if (hasCapability(CAP_KLEIDIAI)) "ARM64 KleidiAI CPU" else "ARM64 CPU"
-            hasCapability(CAP_KLEIDIAI) -> "ARM64 KleidiAI"
             else -> "ARM64 CPU"
         }
     }
@@ -209,7 +199,7 @@ class NativeLlamaBridge {
                     nThreads = nThreads,
                     nBatch = nBatch,
                     useMmap = useMmap,
-                    nGpuLayers = if (hasCapability(CAP_OPENCL_GPU) || hasCapability(CAP_VULKAN_GPU) || hasCapability(CAP_HEXAGON_NPU)) nGpuLayers else 0,
+                    nGpuLayers = if (hasCapability(CAP_OPENCL_GPU)) nGpuLayers else 0,
                     flashAttn = flashAttn,
                     kvCacheType = kvCacheType
                 )

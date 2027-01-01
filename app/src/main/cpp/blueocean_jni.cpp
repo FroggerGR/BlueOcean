@@ -35,7 +35,6 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
-constexpr jint CAP_VULKAN_GPU         = 1 << 0;
 constexpr jint CAP_FLASH_ATTN         = 1 << 1;
 constexpr jint CAP_KV_Q8_0            = 1 << 2;
 constexpr jint CAP_GBNF_GRAMMAR       = 1 << 3;
@@ -43,8 +42,6 @@ constexpr jint CAP_LORA_ADAPTERS      = 1 << 4;
 constexpr jint CAP_EMBEDDINGS         = 1 << 5;
 constexpr jint CAP_REPEAT_PENALTY     = 1 << 6;
 constexpr jint CAP_BIG_CORE_AFFINITY  = 1 << 7;
-constexpr jint CAP_KLEIDIAI           = 1 << 8;
-constexpr jint CAP_HEXAGON_NPU        = 1 << 9;
 constexpr jint CAP_OPENCL_GPU         = 1 << 10;
 
 std::mutex g_mutex;
@@ -258,11 +255,11 @@ bool load_model_internal(const std::string & modelPath,
     llama_model_params mparams = llama_model_default_params();
     // Never use mlock on non-root Android (Samsung One UI lmkd hazard)
     mparams.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-#if defined(GGML_USE_OPENCL) || defined(GGML_USE_VULKAN) || defined(GGML_USE_HEXAGON)
+#if defined(GGML_USE_OPENCL)
     const bool runtimeGpuAvailable = has_runtime_gpu_device();
     mparams.n_gpu_layers = (runtimeGpuAvailable && nGpuLayers > 0) ? nGpuLayers : 0;
     if (!runtimeGpuAvailable && nGpuLayers > 0) {
-        LOGI("No runtime OpenCL/GPU/NPU device found; running on full-speed ARM64 CPU");
+        LOGI("No runtime OpenCL GPU device found; running on full-speed ARM64 CPU");
     }
 #else
     (void)nGpuLayers;
@@ -275,12 +272,12 @@ bool load_model_internal(const std::string & modelPath,
 
     g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
     if (g_model == nullptr && mparams.n_gpu_layers > 0 && mparams.load_mode == LLAMA_LOAD_MODE_MMAP) {
-        LOGI("GPU offload + mmap failed; retrying GPU offload without mmap to stay on GPU/NPU");
+        LOGI("OpenCL GPU offload + mmap failed; retrying without mmap");
         mparams.load_mode = LLAMA_LOAD_MODE_NONE;
         g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
     }
     if (g_model == nullptr && mparams.n_gpu_layers > 0) {
-        LOGI("GPU offload load failed even without mmap; falling back to CPU-only");
+        LOGI("OpenCL GPU offload load failed; falling back to ARM64 CPU");
         mparams.n_gpu_layers = 0;
         mparams.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
         g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
@@ -296,45 +293,62 @@ bool load_model_internal(const std::string & modelPath,
     }
 
     const CoreTopology topo = detect_core_topology();
-    // Full multi-processor throughput: Adreno OpenCL GPU runs transformer layers while
-    // Snapdragon Prime+Performance CPU cores handle PLE/sampling/CPU-side ops at full speed.
     const int maxDecode = std::max(2, topo.nonLittleCount);
     const int decodeThreads = std::max(2, std::min(nThreads > 0 ? nThreads : 6, maxDecode));
     const int maxBatch = std::max(decodeThreads, std::min(8, topo.totalCount > 2 ? topo.totalCount - 1 : topo.totalCount));
     const int batchThreads = maxBatch;
 
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
-    cparams.n_batch = static_cast<uint32_t>(nBatch > 64 ? nBatch : 512);
-    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 256u);
-    cparams.n_threads = decodeThreads;
-    cparams.n_threads_batch = batchThreads;
-    const bool gpuOffloadActive = (mparams.n_gpu_layers > 0);
-    cparams.offload_kqv = gpuOffloadActive;
-    cparams.op_offload = gpuOffloadActive;
+    auto configure_cparams = [&](bool gpuOffloadActive, int activeKvType) {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
+        cp.n_batch = static_cast<uint32_t>(nBatch > 64 ? nBatch : 512);
+        cp.n_ubatch = gpuOffloadActive ? std::min<uint32_t>(cp.n_batch, 512u) : std::min<uint32_t>(cp.n_batch, 256u);
+        cp.n_threads = decodeThreads;
+        cp.n_threads_batch = batchThreads;
+        cp.offload_kqv = gpuOffloadActive;
+        cp.op_offload = gpuOffloadActive;
+        if (gpuOffloadActive) {
+            // Upstream llama.cpp OPENCL.md: disable FlashAttn for Gemma 4 on Adreno OpenCL
+            // (ggml-opencl flash_attn.cpp aborts on unsupported DK/DV head dims) and use F16 KV.
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            cp.type_k = GGML_TYPE_F16;
+            cp.type_v = GGML_TYPE_F16;
+        } else {
+            bool enableFa = flashAttn || activeKvType > 0;
+            cp.flash_attn_type = enableFa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
+            if (activeKvType == 1) {
+                cp.type_k = GGML_TYPE_Q8_0;
+                cp.type_v = GGML_TYPE_Q8_0;
+            } else if (activeKvType == 2) {
+                cp.type_k = GGML_TYPE_Q4_0;
+                cp.type_v = GGML_TYPE_Q4_0;
+            }
+        }
+        return cp;
+    };
+
+    bool gpuOffloadActive = (mparams.n_gpu_layers > 0);
+    llama_context_params cparams = configure_cparams(gpuOffloadActive, kvCacheType);
     pin_to_performance_cores(cparams.n_threads);
 
-    if (gpuOffloadActive) {
-        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-        cparams.type_k = GGML_TYPE_F16;
-        cparams.type_v = GGML_TYPE_F16;
-    } else {
-        bool enableFa = flashAttn || kvCacheType > 0;
-        cparams.flash_attn_type = enableFa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
-        if (kvCacheType == 1) {
-            cparams.type_k = GGML_TYPE_Q8_0;
-            cparams.type_v = GGML_TYPE_Q8_0;
-        } else if (kvCacheType == 2) {
-            cparams.type_k = GGML_TYPE_Q4_0;
-            cparams.type_v = GGML_TYPE_Q4_0;
-        }
-    }
-
     g_ctx = llama_init_from_model(g_model, cparams);
+    if (g_ctx == nullptr && gpuOffloadActive) {
+        LOGE("OpenCL context creation failed (allocation/driver limit); falling back to ARM64 CPU");
+        llama_model_free(g_model);
+        g_model = nullptr;
+        mparams.n_gpu_layers = 0;
+        mparams.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+        g_model = llama_model_load_from_file(modelPath.c_str(), mparams);
+        if (g_model == nullptr) {
+            return false;
+        }
+        gpuOffloadActive = false;
+        cparams = configure_cparams(false, kvCacheType);
+        g_ctx = llama_init_from_model(g_model, cparams);
+    }
     if (g_ctx == nullptr && kvCacheType > 0) {
         LOGI("Quantized KV context failed; retrying with F16 KV cache");
-        cparams.type_k = GGML_TYPE_F16;
-        cparams.type_v = GGML_TYPE_F16;
+        cparams = configure_cparams(gpuOffloadActive, 0);
         g_ctx = llama_init_from_model(g_model, cparams);
     }
     if (g_ctx == nullptr) {
@@ -342,6 +356,43 @@ bool load_model_internal(const std::string & modelPath,
         free_locked();
         return false;
     }
+
+#ifdef BLUEOCEAN_HAS_GGML_THREADPOOL
+    ggml_threadpool_params tppDecode = ggml_threadpool_params_default(decodeThreads);
+    std::memset(tppDecode.cpumask, 0, sizeof(tppDecode.cpumask));
+    for (int i = 0; i < decodeThreads && i < static_cast<int>(topo.rankedCpus.size()); ++i) {
+        int cpu = topo.rankedCpus[i];
+        if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppDecode.cpumask[cpu] = true;
+    }
+    tppDecode.strict_cpu = false;
+    tppDecode.poll = 50;
+    tppDecode.prio = GGML_SCHED_PRIO_NORMAL;
+    g_threadpool_decode = ggml_threadpool_new(&tppDecode);
+
+    ggml_threadpool_params tppBatch = ggml_threadpool_params_default(batchThreads);
+    std::memset(tppBatch.cpumask, 0, sizeof(tppBatch.cpumask));
+    for (int i = 0; i < batchThreads && i < static_cast<int>(topo.rankedCpus.size()); ++i) {
+        int cpu = topo.rankedCpus[i];
+        if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppBatch.cpumask[cpu] = true;
+    }
+    tppBatch.strict_cpu = false;
+    tppBatch.poll = 50;
+    tppBatch.prio = GGML_SCHED_PRIO_NORMAL;
+    g_threadpool_batch = ggml_threadpool_new(&tppBatch);
+
+    if (g_threadpool_decode != nullptr && g_threadpool_batch != nullptr) {
+        llama_attach_threadpool(g_ctx, g_threadpool_decode, g_threadpool_batch);
+    } else {
+        if (g_threadpool_decode) {
+            ggml_threadpool_free(g_threadpool_decode);
+            g_threadpool_decode = nullptr;
+        }
+        if (g_threadpool_batch) {
+            ggml_threadpool_free(g_threadpool_batch);
+            g_threadpool_batch = nullptr;
+        }
+    }
+#endif
 
     g_active_gpu_layers.store(mparams.n_gpu_layers, std::memory_order_release);
     LOGI("Model loaded cleanly (gpu_layers=%d, decode_threads=%d, batch_threads=%d, n_ubatch=%u)",
@@ -695,6 +746,10 @@ JNIEXPORT void JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeInitBackend(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_backend_initialized) {
+#if defined(GGML_USE_OPENCL)
+        setenv("GGML_OPENCL_PIN_DRIVER_CORES", "1", 1);
+        setenv("GGML_OPENCL_ADRENO_USE_LARGE_BUFFER", "1", 1);
+#endif
         llama_backend_init();
         g_backend_initialized = true;
         const char * info = llama_print_system_info();
@@ -706,15 +761,6 @@ JNIEXPORT jint JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetCapabilities(JNIEnv *, jobject) {
     jint caps = CAP_FLASH_ATTN | CAP_KV_Q8_0 | CAP_GBNF_GRAMMAR |
                 CAP_LORA_ADAPTERS | CAP_EMBEDDINGS | CAP_REPEAT_PENALTY | CAP_BIG_CORE_AFFINITY;
-#if defined(GGML_USE_VULKAN)
-    caps |= CAP_VULKAN_GPU;
-#endif
-#if defined(GGML_USE_KLEIDIAI)
-    caps |= CAP_KLEIDIAI;
-#endif
-#if defined(GGML_USE_HEXAGON)
-    caps |= CAP_HEXAGON_NPU;
-#endif
 #if defined(GGML_USE_OPENCL)
     caps |= CAP_OPENCL_GPU;
 #endif
