@@ -265,8 +265,11 @@ bool load_model_internal(const std::string & modelPath,
     }
 
     const CoreTopology topo = detect_core_topology();
-    const int decodeThreads = std::max(2, std::min(nThreads > 0 ? nThreads : 4, topo.nonLittleCount));
-    const int batchThreads = std::max(decodeThreads, std::min(8, topo.totalCount));
+    // Always reserve CPU headroom for Android One UI / SurfaceFlinger / Audio so the phone never lags
+    const int maxSafeDecode = std::max(2, topo.nonLittleCount > 2 ? topo.nonLittleCount - 1 : topo.nonLittleCount);
+    const int decodeThreads = std::max(2, std::min(nThreads > 0 ? nThreads : 4, maxSafeDecode));
+    const int maxSafeBatch = std::max(decodeThreads, std::min(6, topo.totalCount > 2 ? topo.totalCount - 2 : topo.totalCount));
+    const int batchThreads = maxSafeBatch;
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
