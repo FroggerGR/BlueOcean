@@ -100,9 +100,8 @@ class SwarmBackgroundWorker(
         val thermalBand = BlueOceanCoreRuntime.currentThermalController()?.band?.value ?: ThermalBand.NOMINAL
         if (thermalBand.ordinal <= ThermalBand.SOFT_THROTTLE.ordinal) {
             synthesized = runCatching {
+                if (!BlueOceanCoreRuntime.ensureModelLoaded(applicationContext)) return@runCatching ""
                 BlueOceanCoreRuntime.withBackgroundLock {
-                    val loaded = BlueOceanCoreRuntime.ensureModelLoaded(applicationContext)
-                    if (!loaded) return@withBackgroundLock ""
                     val prompt = PromptBuilder.buildChatPrompt(
                         userQuery = "Summarize key findings concisely for background brief: $objective\n\n$vaultContext".trim(),
                         thinkingLevel = ThinkingLevel.LOW,

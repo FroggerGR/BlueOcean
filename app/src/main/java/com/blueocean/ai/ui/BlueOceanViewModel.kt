@@ -769,8 +769,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     enableDeviceTools = true,
                     customPersona = st.customPersona
                 )
-                BlueOceanCoreRuntime.withInteractivePriority {
-                    if (BlueOceanCoreRuntime.ensureModelLoaded(appContext)) {
+                if (BlueOceanCoreRuntime.ensureModelLoaded(appContext)) {
+                    BlueOceanCoreRuntime.withInteractivePriority {
                         llamaBridge.warmupPrefix(warmup)
                     }
                 }

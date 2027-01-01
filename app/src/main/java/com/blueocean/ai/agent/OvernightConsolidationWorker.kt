@@ -62,9 +62,8 @@ class OvernightConsolidationWorker(
         }
 
         val rawExtracted = runCatching {
+            if (!BlueOceanCoreRuntime.ensureModelLoaded(applicationContext)) return@runCatching ""
             BlueOceanCoreRuntime.withBackgroundLock {
-                val loaded = BlueOceanCoreRuntime.ensureModelLoaded(applicationContext)
-                if (!loaded) return@withBackgroundLock ""
 
                 val prompt = PromptBuilder.buildChatPrompt(
                     userQuery = buildExtractionInstruction(digest, existingBlock),

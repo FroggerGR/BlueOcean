@@ -271,7 +271,7 @@ bool load_model_internal(const std::string & modelPath,
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
     cparams.n_batch = static_cast<uint32_t>(nBatch > 64 ? nBatch : 512);
-    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 512);
+    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, mparams.n_gpu_layers > 0 ? 256u : 512u);
     cparams.n_threads = decodeThreads;
     cparams.n_threads_batch = batchThreads;
     const bool gpuOffloadActive = (mparams.n_gpu_layers > 0);
@@ -317,9 +317,9 @@ bool load_model_internal(const std::string & modelPath,
         int cpu = topo.rankedCpus[i];
         if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppDecode.cpumask[cpu] = true;
     }
-    tppDecode.strict_cpu = true;
+    tppDecode.strict_cpu = false;
     tppDecode.poll = 10;
-    tppDecode.prio = GGML_SCHED_PRIO_HIGH;
+    tppDecode.prio = GGML_SCHED_PRIO_NORMAL;
     g_threadpool_decode = ggml_threadpool_new(&tppDecode);
 
     ggml_threadpool_params tppBatch = ggml_threadpool_params_default(batchThreads);
@@ -330,7 +330,7 @@ bool load_model_internal(const std::string & modelPath,
     }
     tppBatch.strict_cpu = false;
     tppBatch.poll = 10;
-    tppBatch.prio = GGML_SCHED_PRIO_HIGH;
+    tppBatch.prio = GGML_SCHED_PRIO_NORMAL;
     g_threadpool_batch = ggml_threadpool_new(&tppBatch);
 
     if (g_threadpool_decode != nullptr || g_threadpool_batch != nullptr) {

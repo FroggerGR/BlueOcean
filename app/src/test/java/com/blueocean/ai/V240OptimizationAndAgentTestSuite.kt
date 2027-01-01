@@ -162,6 +162,11 @@ class V240OptimizationAndAgentTestSuite {
         assertTrue(workerCode.contains("setRequiresCharging(true)"))
         assertTrue(workerCode.contains("setRequiresDeviceIdle(true)"))
         assertTrue(workerCode.contains("withBackgroundLock"))
+        val vmCode = readProjectFile("src/main/java/com/blueocean/ai/ui/BlueOceanViewModel.kt")
+        assertFalse(
+            "startVoiceCall must never call ensureModelLoaded inside withInteractivePriority (non-reentrant Mutex deadlock)",
+            vmCode.contains("withInteractivePriority {\n                    if (BlueOceanCoreRuntime.ensureModelLoaded")
+        )
         assertTrue(workerCode.contains("consolidateDuplicateMemories()"))
     }
 }
