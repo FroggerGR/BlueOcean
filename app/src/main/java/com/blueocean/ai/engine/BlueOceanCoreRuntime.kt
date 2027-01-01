@@ -87,24 +87,15 @@ object BlueOceanCoreRuntime {
 
     fun currentThermalController(): ThermalController? = thermalController
 
-    private fun computeEffectiveThreads(profile: DeviceHardwareProfile): Int {
-        val base = profile.generation.optimalDecodeThreads
-        return thermalController?.effectiveThreads(base) ?: base
-    }
+    private fun computeEffectiveThreads(profile: DeviceHardwareProfile): Int =
+        profile.generation.optimalDecodeThreads
 
-    private fun computeEffectiveBatchThreads(profile: DeviceHardwareProfile): Int {
-        val base = profile.generation.optimalBatchThreads
-        return thermalController?.effectiveThreads(base) ?: base
-    }
+    private fun computeEffectiveBatchThreads(profile: DeviceHardwareProfile): Int =
+        profile.generation.optimalBatchThreads
 
+    /** No-op: app-level thermal thread throttling is disabled; Android OS governor handles thermals. */
     fun syncThermalThreads(context: Context) {
-        val profile = hardwareProfile(context)
-        if (llamaBridge.isModelLoaded()) {
-            llamaBridge.updateThreads(
-                nThreads = computeEffectiveThreads(profile),
-                nThreadsBatch = computeEffectiveBatchThreads(profile)
-            )
-        }
+        // Intentionally no-op
     }
 
     /** Atomically cancels active generation only if [expectedOwner] currently owns the engine. */

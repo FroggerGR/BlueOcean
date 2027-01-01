@@ -97,8 +97,7 @@ class SwarmBackgroundWorker(
 
         // Run bounded on-device LLM synthesis if thermally safe
         var synthesized = ""
-        val thermalBand = BlueOceanCoreRuntime.currentThermalController()?.band?.value ?: ThermalBand.NOMINAL
-        if (thermalBand.ordinal <= ThermalBand.SOFT_THROTTLE.ordinal) {
+        run {
             synthesized = runCatching {
                 if (!BlueOceanCoreRuntime.ensureModelLoaded(applicationContext)) return@runCatching ""
                 BlueOceanCoreRuntime.withBackgroundLock {

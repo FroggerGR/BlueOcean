@@ -35,12 +35,6 @@ class OvernightConsolidationWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val thermalBand = BlueOceanCoreRuntime.currentThermalController()?.band?.value ?: ThermalBand.NOMINAL
-        if (thermalBand.ordinal > ThermalBand.NOMINAL.ordinal) {
-            Log.i(TAG, "Deferring overnight consolidation due to thermal band=$thermalBand")
-            return Result.retry()
-        }
-
         val prefs = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lastWatermarkMs = prefs.getLong(KEY_LAST_RUN_MS, 0L)
         val nowMs = System.currentTimeMillis()

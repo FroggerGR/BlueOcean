@@ -273,7 +273,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(Dispatchers.IO) {
             thermalController.band.collect { band ->
                 _uiState.update { it.copy(thermalBand = band) }
-                BlueOceanCoreRuntime.syncThermalThreads(appContext)
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1531,7 +1530,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
                 BlueOceanCoreRuntime.inferenceMutex.withLock {
                     leaseManager.withModelLease("custom:$fileName", onSwitchRequired = { llamaBridge.unloadModel() }) {
-                        val threads = thermalController.effectiveThreads(hardwareProfile.generation.optimalDecodeThreads)
+                        val threads = hardwareProfile.generation.optimalDecodeThreads
                         llamaBridge.loadModel(
                             modelPath = dest.absolutePath,
                             nCtx = hardwareProfile.recommendedContextTokens,
@@ -1867,7 +1866,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var preempted = false
         var triggeredSearch: String? = null
         var lastUiEmitMs = 0L
-        val thermalDelay = if (isBackgroundProject) thermalController.band.value.cooldownDelayMs else 0L
+        val thermalDelay = 0L
         val activeModelId = _uiState.value.activeModelId
 
         val lockRunner: suspend (suspend () -> Unit) -> Unit = if (isBackgroundProject) {
@@ -2318,8 +2317,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     break
                 }
 
-                val cooldown = thermalController.band.value.cooldownDelayMs
-                if (cooldown > 0L) delay((cooldown * 6).coerceAtMost(2500L))
                 waitWhileProjectPaused()
 
                 _uiState.update { st ->

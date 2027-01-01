@@ -8,6 +8,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/**
+ * Read-only thermal status indicator.
+ * App-level thermal throttling (thread scaling and cooldown sleeps) is intentionally disabled
+ * so the Android kernel / SoC hardware governor manages thermals directly without artificial caps.
+ */
 enum class ThermalBand(
     val label: String,
     val threadMultiplier: Float,
@@ -16,15 +21,11 @@ enum class ThermalBand(
     val cooldownDelayMs: Long
 ) {
     NOMINAL("Nominal", 1.0f, false, false, 0L),
-    SOFT_THROTTLE("Warm · Adaptive", 0.75f, true, true, 0L),
-    HARD_THROTTLE("Hot · Cooling", 0.50f, true, true, 120L),
-    CRITICAL("Thermal Pause", 0.25f, true, true, 500L)
+    SOFT_THROTTLE("Warm", 1.0f, false, false, 0L),
+    HARD_THROTTLE("Hot", 1.0f, false, false, 0L),
+    CRITICAL("Peak Temp", 1.0f, false, false, 0L)
 }
 
-/**
- * Hysteresis thermal controller adapted to non-root Android PowerManager APIs
- * with MainExecutor listener registration and cooldown recovery decay.
- */
 class ThermalController(context: Context) {
     private val appContext = context.applicationContext
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -53,7 +54,7 @@ class ThermalController(context: Context) {
         runCatching { powerManager?.removeThermalStatusListener(listener) }
     }
 
-    /** Android requires >= 10s interval between getThermalHeadroom calls or it returns NaN. */
+    /** Read-only headroom telemetry (never throttles inference threads). */
     fun pollHeadroomIfAllowed(nowMs: Long = System.currentTimeMillis()): Float {
         if (nowMs - lastHeadroomPollMs < 10_500L) return _headroom.value
         lastHeadroomPollMs = nowMs
@@ -63,23 +64,14 @@ class ThermalController(context: Context) {
                 val h = pm.getThermalHeadroom(10)
                 if (!h.isNaN() && h >= 0f) {
                     _headroom.value = h
-                    val osBand = mapStatus(pm.currentThermalStatus)
-                    _band.value = when {
-                        h > 1.0f -> maxOf(osBand, ThermalBand.HARD_THROTTLE)
-                        h > 0.92f -> maxOf(osBand, ThermalBand.SOFT_THROTTLE)
-                        h < 0.80f -> osBand // Hysteresis cooldown recovery
-                        else -> maxOf(osBand, _band.value)
-                    }
                 }
             }
         }
         return _headroom.value
     }
 
-    fun effectiveThreads(baseThreads: Int): Int {
-        val scaled = (baseThreads * _band.value.threadMultiplier).toInt()
-        return scaled.coerceAtLeast(2)
-    }
+    /** Always returns full configured thread count (zero app-level thermal throttling). */
+    fun effectiveThreads(baseThreads: Int): Int = baseThreads.coerceAtLeast(2)
 
     companion object {
         fun mapStatus(status: Int): ThermalBand = when (status) {

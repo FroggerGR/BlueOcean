@@ -43,6 +43,7 @@ class NativeLlamaBridge {
         const val CAP_BIG_CORE_AFFINITY = 1 shl 7
         const val CAP_KLEIDIAI = 1 shl 8
         const val CAP_HEXAGON_NPU = 1 shl 9
+        const val CAP_OPENCL_GPU = 1 shl 10
 
         @Volatile
         private var nativeLoaded = false
@@ -62,6 +63,7 @@ class NativeLlamaBridge {
         }
     }
 
+    external fun nativeSetCacheDir(cacheDir: String)
     external fun nativeInitBackend()
     external fun nativeGetCapabilities(): Int
     external fun nativeGetSystemInfo(): String
@@ -113,6 +115,12 @@ class NativeLlamaBridge {
     external fun nativeFreeLoraAdapter(adapterHandle: Long)
     external fun nativeWarmupPrefix(prompt: String): Int
 
+    fun setCacheDir(cacheDir: String) {
+        if (cacheDir.isNotBlank() && ensureLoaded()) {
+            runCatching { nativeSetCacheDir(cacheDir) }
+        }
+    }
+
     fun capabilities(): Int {
         cachedCapabilities?.let { return it }
         val caps = if (ensureLoaded()) {
@@ -140,11 +148,13 @@ class NativeLlamaBridge {
         val loaded = isModelLoaded()
         return when {
             hasCapability(CAP_HEXAGON_NPU) && (!loaded || gpuLayers > 0) ->
-                if (loaded) "Hexagon NPU (${gpuLayers}L)" else "Hexagon NPU"
+                if (loaded) "Hexagon NPU (${gpuLayers}L) + CPU" else "Hexagon NPU"
+            hasCapability(CAP_OPENCL_GPU) && (!loaded || gpuLayers > 0) ->
+                if (loaded) "Adreno OpenCL GPU (${gpuLayers}L) + CPU" else "Adreno OpenCL GPU"
             hasCapability(CAP_VULKAN_GPU) && (!loaded || gpuLayers > 0) ->
                 if (loaded) "Adreno Vulkan GPU (${gpuLayers}L)" else "Adreno Vulkan GPU"
-            loaded && (hasCapability(CAP_VULKAN_GPU) || hasCapability(CAP_HEXAGON_NPU)) && gpuLayers == 0 ->
-                "CPU Fallback (0L)"
+            loaded && (hasCapability(CAP_OPENCL_GPU) || hasCapability(CAP_VULKAN_GPU) || hasCapability(CAP_HEXAGON_NPU)) && gpuLayers == 0 ->
+                if (hasCapability(CAP_KLEIDIAI)) "ARM64 KleidiAI CPU" else "ARM64 CPU"
             hasCapability(CAP_KLEIDIAI) -> "ARM64 KleidiAI"
             else -> "ARM64 CPU"
         }
@@ -199,7 +209,7 @@ class NativeLlamaBridge {
                     nThreads = nThreads,
                     nBatch = nBatch,
                     useMmap = useMmap,
-                    nGpuLayers = if (hasCapability(CAP_VULKAN_GPU) || hasCapability(CAP_HEXAGON_NPU)) nGpuLayers else 0,
+                    nGpuLayers = if (hasCapability(CAP_OPENCL_GPU) || hasCapability(CAP_VULKAN_GPU) || hasCapability(CAP_HEXAGON_NPU)) nGpuLayers else 0,
                     flashAttn = flashAttn,
                     kvCacheType = kvCacheType
                 )

@@ -14,8 +14,15 @@
 #include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <stdlib.h>
 
 #include "llama.h"
+#if defined(__has_include)
+#  if __has_include("ggml-backend.h")
+#    include "ggml-backend.h"
+#    define BLUEOCEAN_HAS_GGML_BACKEND 1
+#  endif
+#endif
 #if defined(__has_include)
 #  if __has_include("ggml-cpu.h")
 #    include "ggml-cpu.h"
@@ -38,6 +45,7 @@ constexpr jint CAP_REPEAT_PENALTY     = 1 << 6;
 constexpr jint CAP_BIG_CORE_AFFINITY  = 1 << 7;
 constexpr jint CAP_KLEIDIAI           = 1 << 8;
 constexpr jint CAP_HEXAGON_NPU        = 1 << 9;
+constexpr jint CAP_OPENCL_GPU         = 1 << 10;
 
 std::mutex g_mutex;
 llama_model * g_model = nullptr;
@@ -213,6 +221,25 @@ void pin_to_performance_cores(int desiredThreads) {
 }
 
 
+bool has_runtime_gpu_device() {
+#if defined(BLUEOCEAN_HAS_GGML_BACKEND)
+    const size_t n = ggml_backend_dev_count();
+    for (size_t i = 0; i < n; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev != nullptr) {
+            const enum ggml_backend_dev_type t = ggml_backend_dev_type(dev);
+            if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU || t == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                LOGI("Runtime accelerator detected: %s (%s)", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+                return true;
+            }
+        }
+    }
+    return false;
+#else
+    return llama_supports_gpu_offload();
+#endif
+}
+
 bool load_model_internal(const std::string & modelPath,
                          int nCtx,
                          int nThreads,
@@ -231,8 +258,12 @@ bool load_model_internal(const std::string & modelPath,
     llama_model_params mparams = llama_model_default_params();
     // Never use mlock on non-root Android (Samsung One UI lmkd hazard)
     mparams.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-#if defined(GGML_USE_VULKAN) || defined(GGML_USE_HEXAGON)
-    mparams.n_gpu_layers = nGpuLayers > 0 ? nGpuLayers : 0;
+#if defined(GGML_USE_OPENCL) || defined(GGML_USE_VULKAN) || defined(GGML_USE_HEXAGON)
+    const bool runtimeGpuAvailable = has_runtime_gpu_device();
+    mparams.n_gpu_layers = (runtimeGpuAvailable && nGpuLayers > 0) ? nGpuLayers : 0;
+    if (!runtimeGpuAvailable && nGpuLayers > 0) {
+        LOGI("No runtime OpenCL/GPU/NPU device found; running on full-speed ARM64 CPU");
+    }
 #else
     (void)nGpuLayers;
     mparams.n_gpu_layers = 0;
@@ -265,16 +296,17 @@ bool load_model_internal(const std::string & modelPath,
     }
 
     const CoreTopology topo = detect_core_topology();
-    // Always reserve CPU headroom for Android One UI / SurfaceFlinger / Audio so the phone never lags
-    const int maxSafeDecode = std::max(2, topo.nonLittleCount > 2 ? topo.nonLittleCount - 1 : topo.nonLittleCount);
-    const int decodeThreads = std::max(2, std::min(nThreads > 0 ? nThreads : 4, maxSafeDecode));
-    const int maxSafeBatch = std::max(decodeThreads, std::min(6, topo.totalCount > 2 ? topo.totalCount - 2 : topo.totalCount));
-    const int batchThreads = maxSafeBatch;
+    // Full multi-processor throughput: Adreno OpenCL GPU runs transformer layers while
+    // Snapdragon Prime+Performance CPU cores handle PLE/sampling/CPU-side ops at full speed.
+    const int maxDecode = std::max(2, topo.nonLittleCount);
+    const int decodeThreads = std::max(2, std::min(nThreads > 0 ? nThreads : 6, maxDecode));
+    const int maxBatch = std::max(decodeThreads, std::min(8, topo.totalCount > 2 ? topo.totalCount - 1 : topo.totalCount));
+    const int batchThreads = maxBatch;
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(nCtx > 512 ? nCtx : 2048);
     cparams.n_batch = static_cast<uint32_t>(nBatch > 64 ? nBatch : 512);
-    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, mparams.n_gpu_layers > 0 ? 256u : 512u);
+    cparams.n_ubatch = std::min<uint32_t>(cparams.n_batch, 512u);
     cparams.n_threads = decodeThreads;
     cparams.n_threads_batch = batchThreads;
     const bool gpuOffloadActive = (mparams.n_gpu_layers > 0);
@@ -673,6 +705,19 @@ int warmup_prefix_internal(const std::string & prompt) {
 extern "C" {
 
 JNIEXPORT void JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeSetCacheDir(JNIEnv * env, jobject, jstring jCacheDir) {
+    if (jCacheDir == nullptr) return;
+    const char * dirChars = env->GetStringUTFChars(jCacheDir, nullptr);
+    if (dirChars == nullptr) return;
+    if (dirChars[0] != '\0') {
+        setenv("GGML_OPENCL_KERNEL_CACHE_DIR", dirChars, 1);
+        setenv("XDG_CACHE_HOME", dirChars, 0);
+        LOGI("Configured OpenCL kernel cache dir: %s", dirChars);
+    }
+    env->ReleaseStringUTFChars(jCacheDir, dirChars);
+}
+
+JNIEXPORT void JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeInitBackend(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_backend_initialized) {
@@ -695,6 +740,9 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetCapabilities(JNIEnv *, j
 #endif
 #if defined(GGML_USE_HEXAGON)
     caps |= CAP_HEXAGON_NPU;
+#endif
+#if defined(GGML_USE_OPENCL)
+    caps |= CAP_OPENCL_GPU;
 #endif
     return caps;
 }
