@@ -71,7 +71,7 @@ private enum class ControlPanelTab(val label: String) {
  */
 @Composable
 fun SpatialControlPanel(
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     hardwareProfile: DeviceHardwareProfile,
     thermalBand: ThermalBand,
     thinkingLevel: ThinkingLevel,
@@ -130,7 +130,7 @@ fun SpatialControlPanel(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 18.dp, vertical = 24.dp)
-            .spatialTiltCard(gyro = gyro, depthMultiplier = 1.4f)
+            .spatialTiltCard(gyroState = gyroState, depthMultiplier = 1.4f)
             .clip(panelShape)
             .background(
                 Brush.verticalGradient(

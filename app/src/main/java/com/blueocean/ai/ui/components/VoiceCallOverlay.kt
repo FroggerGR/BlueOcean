@@ -43,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -86,7 +87,7 @@ fun VoiceCallOverlay(
     showWorkspacePreview: Boolean = false,
     previewPhotos: List<WebPhoto> = emptyList(),
     previewSources: List<WebSource> = emptyList(),
-    gyro: GyroParallax = GyroParallax(),
+    gyroState: androidx.compose.runtime.State<GyroParallax> = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(GyroParallax()) },
     savedArtifactPaths: Set<String> = emptySet(),
     onMinimizeCall: () -> Unit = {},
     isCameraEnabled: Boolean = false,
@@ -289,7 +290,7 @@ fun VoiceCallOverlay(
                 swarmWorkers = swarmWorkers,
                 previewCanvas = previewCanvas,
                 onExportCanvas = onExportCanvas,
-                gyro = gyro,
+                gyroState = gyroState,
                 savedArtifactPaths = savedArtifactPaths,
                 onDismiss = onDismissPreview,
                 onTapPhoto = onTapPhoto,
@@ -526,22 +527,26 @@ private fun AppIconVoiceWave(
         else -> 0.98f
     }
 
+    val liveTargetAmp by rememberUpdatedState(targetAmp)
+    val liveTargetSpeed by rememberUpdatedState(targetSpeed)
+    val liveTargetScale by rememberUpdatedState(targetScale)
+
     LaunchedEffect(Unit) {
         var lastNanos = 0L
         while (true) {
             withFrameNanos { now ->
                 if (lastNanos != 0L) {
                     val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    val blend = (dt * 60f).coerceIn(0.25f, 2.5f)
+                    smoothAmp += (liveTargetAmp - smoothAmp) * (0.16f * blend).coerceAtMost(1f)
+                    smoothSpeed += (liveTargetSpeed - smoothSpeed) * (0.10f * blend).coerceAtMost(1f)
+                    smoothScale += (liveTargetScale - smoothScale) * (0.12f * blend).coerceAtMost(1f)
                     timeSec += dt * smoothSpeed
                 }
                 lastNanos = now
             }
         }
     }
-
-    smoothAmp += (targetAmp - smoothAmp) * 0.16f
-    smoothSpeed += (targetSpeed - smoothSpeed) * 0.10f
-    smoothScale += (targetScale - smoothScale) * 0.12f
 
     val dynamicAmp = if (voiceState.isSpeaking) {
         (smoothAmp * (0.72f + 0.28f * sin(timeSec * 3.1f))).coerceIn(0.02f, 0.14f)
@@ -582,7 +587,7 @@ private fun LiveWorkspacePreviewSheet(
     swarmWorkers: List<SwarmWorkerState> = emptyList(),
     previewCanvas: CanvasPayload? = null,
     onExportCanvas: (CanvasPayload) -> Unit = {},
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     savedArtifactPaths: Set<String>,
     onDismiss: () -> Unit,
     onTapPhoto: (WebPhoto) -> Unit,
@@ -692,7 +697,7 @@ private fun LiveWorkspacePreviewSheet(
             if (previewPhotos.isNotEmpty()) {
                 OnlinePhotoGallery(
                     photos = previewPhotos,
-                    gyro = gyro,
+                    gyroState = gyroState,
                     onTapPhoto = onTapPhoto
                 )
             }
@@ -700,7 +705,7 @@ private fun LiveWorkspacePreviewSheet(
             if (previewSources.isNotEmpty()) {
                 SourceCardStrip(
                     sources = previewSources,
-                    gyro = gyro,
+                    gyroState = gyroState,
                     onSelectSource = onSelectSource
                 )
             }

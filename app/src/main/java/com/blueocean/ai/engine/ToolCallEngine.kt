@@ -45,6 +45,36 @@ data class ToolExecutionResult(
  */
 object ToolCallEngine {
 
+    private val NON_ALNUM_SPLIT_REGEX = Regex("[^a-z0-9]+")
+    private val THOUGHT_PRE_STRIP_REGEX = Regex(
+        "(?:<(?:think|thought|reasoning)>[\\s\\S]*?</(?:think|thought|reasoning)>|<\\|?channel\\|?>\\s*(?:thought|thinking|reasoning|analysis)\\b[\\s\\S]*?<\\|?\\s*channel\\s*\\|?>)",
+        RegexOption.IGNORE_CASE
+    )
+    private val TRAILING_XML_TOOL_RESP_REGEX = Regex("<tool_response>[\\s\\S]*$", RegexOption.IGNORE_CASE)
+    private val TRAILING_GEMMA_TOOL_RESP_REGEX = Regex("<\\|tool_response>[\\s\\S]*$", RegexOption.IGNORE_CASE)
+    private val GEMMA_HEADER_CALL_REGEX = Regex("call:[a-zA-Z0-9_.-]+\\s*\\{")
+    private val CLAIM_USER_ASKED_REGEX = Regex(
+        "\\b(photo|photos|gallery|picture|pictures|flashlight|torch|timer|alarm|volume|mute|open|launch|call|text|sms|email|navigate|directions|calendar|reminder|notification|notifications|contact|contacts|tap|click|scroll|screen|settings|remember|forget|memory)\\b"
+    )
+    private val CLAIM_ASSISTANT_ACTION_REGEX = Regex(
+        "\\b(i(?:'ve| have)?\\s+(?:turned|set|opened|launched|searched|checked|found|saved|deleted|updated|sent|drafted|started|toggled|adjusted|scrolled|tapped|clicked|navigated)|done[!. ]|flashlight is now|timer (?:is )?set|alarm (?:is )?set|searching your photos|checking your calendar)\\b"
+    )
+    private val WAKE_PREFIX_REGEX = Regex("""^(?:hey\s+)?(?:blueocean|blue\s+ocean)[,\s]+""", RegexOption.IGNORE_CASE)
+    private val FLASH_TOGGLE_REGEX = Regex("""^(?:please\s+)?(?:turn|switch)\s+(on|off)\s+(?:the\s+|my\s+)?(?:flashlight|torch)$""")
+    private val FLASH_SHORT_REGEX = Regex("""^(?:flashlight|torch)\s+(on|off)$""")
+    private val VOLUME_SET_REGEX = Regex("""^(?:please\s+)?(?:set|turn)\s+(?:the\s+|my\s+)?(?:(media|ring|ringer|alarm|call)\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?$""")
+    private val VOLUME_STEP_REGEX = Regex("""^(?:please\s+)?turn\s+(?:the\s+|my\s+)?(?:(media|ring|ringer|alarm|call)\s+)?volume\s+(up|down)$""")
+    private val TIMER_BEFORE_REGEX = Regex("""^(?:please\s+)?(?:set|start)\s+(?:a\s+)?(\d{1,3})\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)\s+timer(?:\s+(?:for|called|named)\s+(.+))?$""")
+    private val TIMER_FOR_REGEX = Regex("""^(?:please\s+)?(?:set|start)\s+(?:a\s+)?timer\s+for\s+(\d{1,3})\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)(?:\s+(?:for|called|named)\s+(.+))?$""")
+    private val ALARM_SET_REGEX = Regex("""^(?:please\s+)?set\s+(?:an?\s+)?alarm\s+(?:for|at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s+(?:called|named|for)\s+(.+))?$""")
+    private val CALL_PHONE_REGEX = Regex("""^(?:please\s+)?(?:call|dial|phone)\s+([a-zA-Z0-9 .,'+\-()]{2,40})$""", RegexOption.IGNORE_CASE)
+    private val SMS_SEND_REGEX = Regex("""^(?:please\s+)?(?:text|sms|message)\s+([a-zA-Z0-9+\-]{2,24})\s+(?:saying\s+|that\s+)?(.{1,200})$""", RegexOption.IGNORE_CASE)
+    private val NAVIGATE_REGEX = Regex("""^(?:please\s+)?(?:navigate\s+to|give\s+me\s+directions\s+to|directions\s+to|take\s+me\s+to)\s+(.{2,80})$""", RegexOption.IGNORE_CASE)
+    private val SETTINGS_OPEN_REGEX = Regex("""^(?:please\s+)?open\s+(wifi|wi-fi|bluetooth|display|sound|battery|notifications|location|airplane|apps)\s+settings$""")
+    private val APP_OPEN_REGEX = Regex("""^(?:please\s+)?(?:open|launch)\s+([a-zA-Z0-9 ._+\-]{2,32})$""", RegexOption.IGNORE_CASE)
+    private val FLEX_TIME_REGEX = Regex("""(\d{1,2})(?::(\d{2}))?\s*(am|pm)?""", RegexOption.IGNORE_CASE)
+    private val FLEX_DURATION_UNIT_REGEX = Regex("""(\d+(?:\.\d+)?)\s*([a-z]*)""")
+
     private val toolCallBlockRegex = Regex(
         "(?:<tool_call>([\\s\\S]*?)</tool_call>|<\\|tool_call_start\\|>([\\s\\S]*?)<\\|tool_call_end\\|>|<\\|tool_call>([\\s\\S]*?)<tool_call\\|>)",
         RegexOption.IGNORE_CASE
@@ -476,7 +506,7 @@ object ToolCallEngine {
             "screen", "ui" -> all.filter { it.name == "screen_action" }
             "device", "phone" -> all.filter {
                 it.name in setOf(
-                    "toggle_flashlight", "set_timer", "set_alarm", "make_phone_call", "draft_sms",
+                    "device_info", "toggle_flashlight", "set_timer", "set_alarm", "make_phone_call", "draft_sms",
                     "draft_email", "navigate_to", "open_app", "control_media", "set_volume",
                     "open_system_settings", "calendar_events", "create_calendar_event",
                     "create_reminder", "read_notifications", "contacts_lookup"
@@ -686,8 +716,9 @@ object ToolCallEngine {
             enableDeviceTools = enableDeviceTools
         )
         val q = userQuery.lowercase()
-        val qTokens = q.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }.toSet()
+        val qTokens = q.split(NON_ALNUM_SPLIT_REGEX).filter { it.length >= 2 }.toSet()
         val synonyms = mapOf(
+            "device_info" to setOf("battery", "storage", "ram", "memory", "wifi", "bluetooth", "time", "date", "phone", "status", "device", "system", "timezone"),
             "search_photos" to setOf("photo", "photos", "picture", "pictures", "gallery", "image", "images", "screenshot", "receipt", "camera"),
             "inspect_photo" to setOf("photo", "picture", "read", "ocr", "receipt", "screenshot", "image", "text"),
             "screen_action" to setOf("screen", "tap", "click", "scroll", "swipe", "type", "button", "app", "open", "back", "home"),
@@ -719,7 +750,7 @@ object ToolCallEngine {
             score += qTokens.intersect(nameTokens).size * 6
             val syn = synonyms[def.name].orEmpty()
             score += qTokens.intersect(syn).size * 8
-            val descTokens = def.description.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 3 }.toSet()
+            val descTokens = def.description.lowercase().split(NON_ALNUM_SPLIT_REGEX).filter { it.length >= 3 }.toSet()
             score += qTokens.intersect(descTokens).size * 2
             if (def.name in skillBoost) score += 12
             if (def.name == "screen_action" && includeScreenTools) score += 2
@@ -735,13 +766,8 @@ object ToolCallEngine {
         val q = userQuery.lowercase()
         val a = assistantText.lowercase()
         if (a.isBlank()) return false
-        val userAskedForTool = Regex(
-            "\\b(photo|photos|gallery|picture|pictures|flashlight|torch|timer|alarm|volume|mute|open|launch|call|text|sms|email|navigate|directions|calendar|reminder|notification|notifications|contact|contacts|tap|click|scroll|screen|settings|remember|forget|memory)\\b"
-        ).containsMatchIn(q)
-        if (!userAskedForTool) return false
-        return Regex(
-            "\\b(i(?:'ve| have)?\\s+(?:turned|set|opened|launched|searched|checked|found|saved|deleted|updated|sent|drafted|started|toggled|adjusted|scrolled|tapped|clicked|navigated)|done[!. ]|flashlight is now|timer (?:is )?set|alarm (?:is )?set|searching your photos|checking your calendar)\\b"
-        ).containsMatchIn(a)
+        if (!CLAIM_USER_ASKED_REGEX.containsMatchIn(q)) return false
+        return CLAIM_ASSISTANT_ACTION_REGEX.containsMatchIn(a)
     }
 
     private fun parseMultiOrSingleToolBody(body: String, rawBlock: String): List<ParsedToolCall> {
@@ -790,7 +816,15 @@ object ToolCallEngine {
                 val sb = StringBuilder()
                 while (i < n) {
                     if (body[i] == '\\' && i + 1 < n) {
-                        sb.append(body[i + 1])
+                        val esc = body[i + 1]
+                        sb.append(
+                            when (esc) {
+                                'n' -> '\n'
+                                't' -> '\t'
+                                'r' -> '\r'
+                                else -> esc
+                            }
+                        )
                         i += 2
                     } else if (body[i] == q) {
                         i++
@@ -1167,7 +1201,7 @@ object ToolCallEngine {
                     ToolExecutionResult(call.name, "Memory storage unavailable.")
                 } else {
                     val id = call.arguments["id"]?.toLongOrNull()
-                    val content = call.arguments["content"].orEmpty().trim()
+                    val content = (call.arguments["content"] ?: call.arguments["fact"] ?: call.arguments["text"]).orEmpty().trim()
                     val cat = call.arguments["category"]?.takeIf { it.isNotBlank() }
                     if (id == null || content.isBlank()) {
                         ToolExecutionResult(call.name, "Error: numeric id and content are required.")
@@ -1335,7 +1369,15 @@ object ToolCallEngine {
                         target.ifBlank { text }.isNotBlank() -> ScreenAction.ClickText(target.ifBlank { text })
                         else -> null
                     }
-                    "long_press", "long_click" -> target.ifBlank { text }.takeIf { it.isNotBlank() }?.let { ScreenAction.LongClickText(it) }
+                    "long_press", "long_click" -> {
+                        val resolvedLabel = target.ifBlank { text }.ifBlank {
+                            nodeId?.let { id ->
+                                ScreenInteractionBridge.captureVisibleNodeBoxes()
+                                    .firstOrNull { it.index == id }?.text?.trim()
+                            }.orEmpty()
+                        }
+                        resolvedLabel.takeIf { it.isNotBlank() }?.let { ScreenAction.LongClickText(it) }
+                    }
                     "type", "enter", "input" -> text.ifBlank { target }.takeIf { it.isNotBlank() }?.let {
                         ScreenAction.TypeText(it, targetHint = target.takeIf { h -> h.isNotBlank() && h != it })
                     }
@@ -1372,24 +1414,34 @@ object ToolCallEngine {
                     val summary = if (bmp == null) {
                         "Could not capture current screen image."
                     } else {
+                        val softBmp = if (bmp.config == android.graphics.Bitmap.Config.HARDWARE) {
+                            bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                        } else {
+                            bmp
+                        }
                         try {
-                            val crop = mapped.nodeId?.let { id ->
-                                val box = ScreenInteractionBridge.captureVisibleNodeBoxes().firstOrNull { it.index == id }
-                                if (box != null) {
-                                    val x = box.left.coerceIn(0, bmp.width - 1)
-                                    val y = box.top.coerceIn(0, bmp.height - 1)
-                                    val w = (box.right - x).coerceIn(1, bmp.width - x)
-                                    val h = (box.bottom - y).coerceIn(1, bmp.height - y)
-                                    android.graphics.Bitmap.createBitmap(bmp, x, y, w, h)
-                                } else null
-                            }
-                            try {
-                                DeviceToolsEngine.analyzeBitmapLive(crop ?: bmp)
-                                    .ifBlank { "No recognizable objects or text detected in the screen image." }
-                            } finally {
-                                if (crop != null && crop !== bmp && !crop.isRecycled) crop.recycle()
+                            if (softBmp == null) {
+                                "Could not copy captured screen image."
+                            } else {
+                                val crop = mapped.nodeId?.let { id ->
+                                    val box = ScreenInteractionBridge.captureVisibleNodeBoxes().firstOrNull { it.index == id }
+                                    if (box != null && softBmp.width > 0 && softBmp.height > 0) {
+                                        val x = box.left.coerceIn(0, softBmp.width - 1)
+                                        val y = box.top.coerceIn(0, softBmp.height - 1)
+                                        val w = (box.right - x).coerceIn(1, softBmp.width - x)
+                                        val h = (box.bottom - y).coerceIn(1, softBmp.height - y)
+                                        android.graphics.Bitmap.createBitmap(softBmp, x, y, w, h)
+                                    } else null
+                                }
+                                try {
+                                    DeviceToolsEngine.analyzeBitmapLive(crop ?: softBmp)
+                                        .ifBlank { "No recognizable objects or text detected in the screen image." }
+                                } finally {
+                                    if (crop != null && crop !== softBmp && !crop.isRecycled) crop.recycle()
+                                }
                             }
                         } finally {
+                            if (softBmp != null && softBmp !== bmp && !softBmp.isRecycled) softBmp.recycle()
                             if (!bmp.isRecycled) bmp.recycle()
                         }
                     }
@@ -1482,19 +1534,19 @@ object ToolCallEngine {
      * open app, media, volume, settings, navigation) without relying on a 2B model to emit JSON.
      */
     fun tryFastPathDeviceCommand(userQuery: String): ParsedToolCall? {
-        val q = userQuery.trim().replace(Regex("""^(?:hey\s+)?(?:blueocean|blue\s+ocean)[,\s]+""", RegexOption.IGNORE_CASE), "").trim()
+        val q = userQuery.trim().replace(WAKE_PREFIX_REGEX, "").trim()
         if (q.isBlank() || q.length > 140) return null
         val lower = q.lowercase(Locale.US).trimEnd('.', '!', '?')
 
         // 1. Flashlight on/off
-        Regex("""^(?:please\s+)?(?:turn|switch)\s+(on|off)\s+(?:the\s+|my\s+)?(?:flashlight|torch)$""").matchEntire(lower)?.let { m ->
+        FLASH_TOGGLE_REGEX.matchEntire(lower)?.let { m ->
             return ParsedToolCall(
                 name = "toggle_flashlight",
                 arguments = mapOf("enabled" to (m.groupValues[1] == "on").toString()),
                 rawBlock = ""
             )
         }
-        Regex("""^(?:flashlight|torch)\s+(on|off)$""").matchEntire(lower)?.let { m ->
+        FLASH_SHORT_REGEX.matchEntire(lower)?.let { m ->
             return ParsedToolCall(
                 name = "toggle_flashlight",
                 arguments = mapOf("enabled" to (m.groupValues[1] == "on").toString()),
@@ -1517,12 +1569,12 @@ object ToolCallEngine {
         }
 
         // 3. Volume controls
-        Regex("""^(?:please\s+)?(?:set|turn)\s+(?:the\s+|my\s+)?(?:(media|ring|ringer|alarm|call)\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?$""").matchEntire(lower)?.let { m ->
+        VOLUME_SET_REGEX.matchEntire(lower)?.let { m ->
             val stream = m.groupValues[1].ifBlank { "media" }
             val pct = m.groupValues[2].toIntOrNull()?.coerceIn(0, 100) ?: return null
             return ParsedToolCall("set_volume", mapOf("stream" to stream, "percent" to pct.toString()), "")
         }
-        Regex("""^(?:please\s+)?turn\s+(?:the\s+|my\s+)?(?:(media|ring|ringer|alarm|call)\s+)?volume\s+(up|down)$""").matchEntire(lower)?.let { m ->
+        VOLUME_STEP_REGEX.matchEntire(lower)?.let { m ->
             val stream = m.groupValues[1].ifBlank { "media" }
             return ParsedToolCall("set_volume", mapOf("stream" to stream, "direction" to m.groupValues[2]), "")
         }
@@ -1531,7 +1583,7 @@ object ToolCallEngine {
         }
 
         // 4. Timer ("set a 5 minute timer", "set timer for 90 seconds")
-        Regex("""^(?:please\s+)?(?:set|start)\s+(?:a\s+)?(\d{1,3})\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)\s+timer(?:\s+(?:for|called|named)\s+(.+))?$""").matchEntire(lower)?.let { m ->
+        TIMER_BEFORE_REGEX.matchEntire(lower)?.let { m ->
             val n = m.groupValues[1].toIntOrNull() ?: return null
             val unit = m.groupValues[2]
             val secs = when {
@@ -1542,7 +1594,7 @@ object ToolCallEngine {
             val label = m.groupValues[3].trim()
             return ParsedToolCall("device_action", mapOf("action" to "set_timer", "seconds" to secs.toString(), "label" to label), "")
         }
-        Regex("""^(?:please\s+)?(?:set|start)\s+(?:a\s+)?timer\s+for\s+(\d{1,3})\s*(second|seconds|sec|secs|minute|minutes|min|mins|hour|hours|hr|hrs)(?:\s+(?:for|called|named)\s+(.+))?$""").matchEntire(lower)?.let { m ->
+        TIMER_FOR_REGEX.matchEntire(lower)?.let { m ->
             val n = m.groupValues[1].toIntOrNull() ?: return null
             val unit = m.groupValues[2]
             val secs = when {
@@ -1555,7 +1607,7 @@ object ToolCallEngine {
         }
 
         // 5. Alarm ("set an alarm for 7am", "set alarm for 6:30 pm")
-        Regex("""^(?:please\s+)?set\s+(?:an?\s+)?alarm\s+(?:for|at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s+(?:called|named|for)\s+(.+))?$""").matchEntire(lower)?.let { m ->
+        ALARM_SET_REGEX.matchEntire(lower)?.let { m ->
             var h = m.groupValues[1].toIntOrNull() ?: return null
             val min = m.groupValues[2].toIntOrNull() ?: 0
             val ampm = m.groupValues[3]
@@ -1567,7 +1619,7 @@ object ToolCallEngine {
         }
 
         // 6. Phone call ("call Mom", "dial 555-1234", "phone Dad")
-        Regex("""^(?:please\s+)?(?:call|dial|phone)\s+([a-zA-Z0-9 .,'+\-()]{2,40})$""", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
+        CALL_PHONE_REGEX.matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
             val target = m.groupValues[1].trim()
             val lowerTarget = target.lowercase(Locale.US)
             val blocked = setOf("me", "it", "this", "that", "back", "attention", "a function", "the api", "a doctor", "an ambulance", "911", "of duty")
@@ -1578,7 +1630,7 @@ object ToolCallEngine {
         }
 
         // 7. Text / SMS ("text Sarah I'll be there in 10")
-        Regex("""^(?:please\s+)?(?:text|sms|message)\s+([a-zA-Z0-9+\-]{2,24})\s+(?:saying\s+|that\s+)?(.{1,200})$""", RegexOption.IGNORE_CASE).matchEntire(q)?.let { m ->
+        SMS_SEND_REGEX.matchEntire(q)?.let { m ->
             val recipient = m.groupValues[1].trim()
             val body = m.groupValues[2].trim()
             if (recipient.lowercase(Locale.US) !in setOf("me", "format", "editor", "file", "box", "block", "from", "to", "in", "on", "of", "for", "with")) {
@@ -1587,17 +1639,17 @@ object ToolCallEngine {
         }
 
         // 8. Navigate ("navigate to nearest gas station", "directions to Target")
-        Regex("""^(?:please\s+)?(?:navigate\s+to|give\s+me\s+directions\s+to|directions\s+to|take\s+me\s+to)\s+(.{2,80})$""", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
+        NAVIGATE_REGEX.matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
             return ParsedToolCall("navigate_to", mapOf("destination" to m.groupValues[1].trim(), "mode" to "driving"), "")
         }
 
         // 9. System settings ("open bluetooth settings", "open wifi settings")
-        Regex("""^(?:please\s+)?open\s+(wifi|wi-fi|bluetooth|display|sound|battery|notifications|location|airplane|apps)\s+settings$""").matchEntire(lower)?.let { m ->
+        SETTINGS_OPEN_REGEX.matchEntire(lower)?.let { m ->
             return ParsedToolCall("open_system_settings", mapOf("section" to m.groupValues[1]), "")
         }
 
         // 10. Open app ("open Spotify", "launch YouTube")
-        Regex("""^(?:please\s+)?(?:open|launch)\s+([a-zA-Z0-9 ._+\-]{2,32})$""", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
+        APP_OPEN_REGEX.matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
             val app = m.groupValues[1].trim()
             val lowerApp = app.lowercase(Locale.US)
             val blockedApp = setOf("it", "this", "that", "a", "the", "new chat", "file", "a file", "the file", "door", "the door")
@@ -1621,10 +1673,16 @@ object ToolCallEngine {
             return java.time.Instant.parse(trimmed).toEpochMilli()
         }
         runCatching {
+            return java.time.OffsetDateTime.parse(trimmed.replace(' ', 'T')).toInstant().toEpochMilli()
+        }
+        runCatching {
             return java.time.LocalDateTime.parse(trimmed.replace(' ', 'T')).atZone(zone).toInstant().toEpochMilli()
         }
+        runCatching {
+            return java.time.LocalDate.parse(trimmed).atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
+        }
         val isTomorrow = trimmed.contains("tomorrow", ignoreCase = true)
-        val timeMatch = Regex("""(\d{1,2})(?::(\d{2}))?\s*(am|pm)?""", RegexOption.IGNORE_CASE).find(trimmed)
+        val timeMatch = FLEX_TIME_REGEX.find(trimmed)
         if (timeMatch != null) {
             var hour = timeMatch.groupValues[1].toIntOrNull() ?: return null
             val min = timeMatch.groupValues[2].toIntOrNull() ?: 0
@@ -1666,11 +1724,11 @@ object ToolCallEngine {
     }
 
     internal fun parseFlexibleSeconds(secondsRaw: String?, minutesRaw: String?, hoursRaw: String?): Int? {
-        fun parseNum(raw: String?): Double? {
+        fun parseNum(raw: String?, defaultMultiplier: Double = 1.0): Double? {
             if (raw.isNullOrBlank()) return null
             val cleaned = raw.trim().lowercase(Locale.US)
-            val matches = Regex("""(\d+(?:\.\d+)?)\s*([a-z]*)""").findAll(cleaned).toList()
-            if (matches.isEmpty()) return cleaned.toDoubleOrNull()
+            val matches = FLEX_DURATION_UNIT_REGEX.findAll(cleaned).toList()
+            if (matches.isEmpty()) return cleaned.toDoubleOrNull()?.times(defaultMultiplier)
             var sum = 0.0
             var matched = false
             for (m in matches) {
@@ -1679,7 +1737,8 @@ object ToolCallEngine {
                 sum += when {
                     unit.startsWith("h") -> v * 3600.0
                     unit.startsWith("m") -> v * 60.0
-                    else -> v
+                    unit.startsWith("s") -> v
+                    else -> v * defaultMultiplier
                 }
                 matched = true
             }
@@ -1687,9 +1746,9 @@ object ToolCallEngine {
         }
         var total = 0.0
         var any = false
-        parseNum(secondsRaw)?.let { total += it; any = true }
-        minutesRaw?.trim()?.toDoubleOrNull()?.let { total += it * 60.0; any = true }
-        hoursRaw?.trim()?.toDoubleOrNull()?.let { total += it * 3600.0; any = true }
+        parseNum(secondsRaw, 1.0)?.let { total += it; any = true }
+        parseNum(minutesRaw, 60.0)?.let { total += it; any = true }
+        parseNum(hoursRaw, 3600.0)?.let { total += it; any = true }
         return if (any && total > 0.0) kotlin.math.round(total).toInt().coerceIn(1, 86400) else null
     }
 
@@ -1698,7 +1757,7 @@ object ToolCallEngine {
         val mDirect = minuteRaw?.trim()?.toDoubleOrNull()?.toInt()
         if (hDirect != null) return hDirect to (mDirect ?: 0)
         if (!timeRaw.isNullOrBlank()) {
-            val m = Regex("""(\d{1,2})(?::(\d{2}))?\s*(am|pm)?""", RegexOption.IGNORE_CASE).find(timeRaw.trim())
+            val m = FLEX_TIME_REGEX.find(timeRaw.trim())
             if (m != null) {
                 var h = m.groupValues[1].toIntOrNull() ?: return null to null
                 val min = m.groupValues[2].toIntOrNull() ?: 0

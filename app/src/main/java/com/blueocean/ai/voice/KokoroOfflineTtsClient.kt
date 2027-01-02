@@ -94,6 +94,9 @@ class KokoroOfflineTtsClient(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var playbackBaseHeadFrames: Long = 0L
+
     private fun obtainOrCreateTrack(sampleRate: Int): AudioTrack? {
         synchronized(trackLock) {
             val existing = activeTrack
@@ -109,6 +112,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
             runCatching { existing?.release() }
             activeTrack = null
             activeTrackSampleRate = 0
+            playbackBaseHeadFrames = 0L
             totalFramesSubmitted = 0L
 
             val minBuf = AudioTrack.getMinBufferSize(
@@ -144,6 +148,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
             track.play()
             activeTrack = track
             activeTrackSampleRate = sampleRate
+            playbackBaseHeadFrames = 0L
             totalFramesSubmitted = 0L
             return track
         }
@@ -154,6 +159,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
             val track = activeTrack
             activeTrack = null
             activeTrackSampleRate = 0
+            playbackBaseHeadFrames = 0L
             totalFramesSubmitted = 0L
             runCatching {
                 track?.pause()
@@ -177,6 +183,11 @@ class KokoroOfflineTtsClient(private val context: Context) {
                     }
                     track.stop()
                 }
+                playbackBaseHeadFrames = runCatching {
+                    track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                }.getOrDefault(0L)
+            } else {
+                playbackBaseHeadFrames = 0L
             }
         }
     }
@@ -217,6 +228,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 System.arraycopy(c, 0, merged, offset, c.size)
                 offset += c.size
             }
+            applyEdgeFade(merged)
             SynthesizedUtterance(merged, sampleRate, totalSamples)
         } catch (t: Throwable) {
             Log.e(TAG, "Kokoro synth error: ${t.message}", t)
@@ -253,7 +265,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 return true
             }
             offset += written
-            totalFramesSubmitted += written
+            synchronized(trackLock) { totalFramesSubmitted += written }
         }
 
         if (pauseAfterMs > 0L && myPlaybackEpoch == playbackEpoch.get() && !externalCancelled()) {
@@ -270,7 +282,7 @@ class KokoroOfflineTtsClient(private val context: Context) {
                 val written = track.write(silence, 0, step, AudioTrack.WRITE_BLOCKING)
                 if (written < 0) break
                 rem -= written
-                totalFramesSubmitted += written
+                synchronized(trackLock) { totalFramesSubmitted += written }
             }
         }
         return true
@@ -282,21 +294,27 @@ class KokoroOfflineTtsClient(private val context: Context) {
         maxWaitMs: Long = 1600L,
         externalCancelled: () -> Boolean = { false }
     ) {
-        val (track, sampleRate, targetFrames) = synchronized(trackLock) {
+        val (track, sampleRate, baseHead, targetFrames) = synchronized(trackLock) {
             val t = activeTrack ?: return
             val sr = activeTrackSampleRate.takeIf { it > 0 } ?: DEFAULT_SAMPLE_RATE
-            Triple(t, sr, totalFramesSubmitted)
+            arrayOf<Any>(t, sr, playbackBaseHeadFrames, totalFramesSubmitted)
+        }.let { arr ->
+            @Suppress("UNCHECKED_CAST")
+            Tuple4(arr[0] as AudioTrack, arr[1] as Int, arr[2] as Long, arr[3] as Long)
         }
         if (targetFrames <= 0L) return
         val deadline = System.currentTimeMillis() + maxWaitMs
         while (System.currentTimeMillis() < deadline) {
             if (myPlaybackEpoch != playbackEpoch.get() || externalCancelled()) return
-            val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(targetFrames)
-            val remainingFrames = targetFrames - head
+            val rawHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(baseHead + targetFrames)
+            val playedSinceTurnStart = if (rawHead >= baseHead) rawHead - baseHead else rawHead
+            val remainingFrames = targetFrames - playedSinceTurnStart
             if (remainingFrames <= (sampleRate / 40)) return // within ~25 ms of true DAC end
             runCatching { Thread.sleep(20L) }
         }
     }
+
+    private data class Tuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     /** Backward-compatible single-call helper delegating to synthesizePcm + writePcmBlocking. */
     fun speakBlocking(
@@ -326,16 +344,21 @@ class KokoroOfflineTtsClient(private val context: Context) {
 
     private fun floatToPcm16(samples: FloatArray): ShortArray {
         val out = ShortArray(samples.size)
-        val fadeSamples = minOf(96, samples.size / 4) // ~4 ms ramp at 24 kHz to prevent clicks/pops
         for (i in samples.indices) {
-            var gain = 1.0f
-            if (fadeSamples > 0) {
-                if (i < fadeSamples) gain = i.toFloat() / fadeSamples.toFloat()
-                else if (i >= samples.size - fadeSamples) gain = (samples.size - 1 - i).toFloat() / fadeSamples.toFloat()
-            }
-            val clamped = (samples[i] * gain).coerceIn(-1.0f, 1.0f)
+            val clamped = samples[i].coerceIn(-1.0f, 1.0f)
             out[i] = (clamped * 32767.0f).toInt().toShort()
         }
         return out
+    }
+
+    private fun applyEdgeFade(pcm: ShortArray) {
+        val fadeSamples = minOf(72, pcm.size / 6)
+        if (fadeSamples <= 0) return
+        for (i in 0 until fadeSamples) {
+            val inGain = i.toFloat() / fadeSamples.toFloat()
+            pcm[i] = (pcm[i] * inGain).toInt().toShort()
+            val tailIdx = pcm.size - 1 - i
+            pcm[tailIdx] = (pcm[tailIdx] * inGain).toInt().toShort()
+        }
     }
 }

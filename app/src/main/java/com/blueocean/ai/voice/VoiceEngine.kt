@@ -501,19 +501,31 @@ class VoiceEngine(private val context: Context) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
+    private val pendingRearmLock = Any()
+
     private fun cancelPendingRearm() {
-        pendingRearm?.let { mainHandler.removeCallbacks(it) }
-        pendingRearm = null
+        synchronized(pendingRearmLock) {
+            pendingRearm?.let { mainHandler.removeCallbacks(it) }
+            pendingRearm = null
+        }
     }
 
     private fun scheduleRearm(delayMs: Long, action: () -> Unit) {
-        cancelPendingRearm()
-        val r = Runnable {
-            pendingRearm = null
-            action()
+        synchronized(pendingRearmLock) {
+            pendingRearm?.let { mainHandler.removeCallbacks(it) }
+            val r = object : Runnable {
+                override fun run() {
+                    synchronized(pendingRearmLock) {
+                        if (pendingRearm === this) {
+                            pendingRearm = null
+                        }
+                    }
+                    action()
+                }
+            }
+            pendingRearm = r
+            mainHandler.postDelayed(r, delayMs)
         }
-        pendingRearm = r
-        mainHandler.postDelayed(r, delayMs)
     }
 
     private fun acquireAssistantAudioRoute() {
@@ -644,7 +656,12 @@ class VoiceEngine(private val context: Context) {
                     Log.w(TAG, "AudioRecord failed to initialize for barge-in")
                     return@Thread
                 }
-                activeAudioRecord = record
+                synchronized(audioRecordLock) {
+                    if (!bargeInRunning.get() || epoch != callEpoch.get() || myTurn != turnEpoch.get()) {
+                        return@Thread
+                    }
+                    activeAudioRecord = record
+                }
 
                 val sessionId = record.audioSessionId
                 var aecAttached = false
@@ -696,11 +713,13 @@ class VoiceEngine(private val context: Context) {
                                 utteranceTexts.clear()
                             }
                             kokoroTts.stopPlayback()
+                            synchronized(audioRecordLock) {
+                                if (activeAudioRecord === activeRec) activeAudioRecord = null
+                            }
                             runCatching { activeRec.stop() }
                             runCatching { aec?.release() }
                             runCatching { ns?.release() }
                             runCatching { activeRec.release() }
-                            synchronized(audioRecordLock) { activeAudioRecord = null }
                             record = null; aec = null; ns = null
                             bargeInReleasedAtMs.set(SystemClock.elapsedRealtime())
 
@@ -734,7 +753,9 @@ class VoiceEngine(private val context: Context) {
                 runCatching { aec?.release() }
                 runCatching { ns?.release() }
                 val rec = record
-                if (activeAudioRecord === rec) synchronized(audioRecordLock) { activeAudioRecord = null }
+                synchronized(audioRecordLock) {
+                    if (activeAudioRecord === rec) activeAudioRecord = null
+                }
                 runCatching {
                     if (rec?.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
                     rec?.release()
@@ -1154,7 +1175,9 @@ class VoiceEngine(private val context: Context) {
      * Tier 2: Offline local Google TTS female voice (only while Kokoro downloads on first boot)
      */
     fun enqueueSentence(sentence: String, isParagraphBreakAfter: Boolean = false) {
-        val chunks = KokoroTextNormalizer.splitLongUtterance(sentence)
+        val scrubbed = com.blueocean.ai.engine.ResponseCleaner.cleanForSpeech(sentence)
+        if (scrubbed.isBlank()) return
+        val chunks = KokoroTextNormalizer.splitLongUtterance(scrubbed)
         if (chunks.isEmpty()) return
         if (chunks.size > 1) {
             chunks.forEachIndexed { idx, chunk ->

@@ -12,9 +12,19 @@ import com.blueocean.ai.data.MemorySaveOutcome
  */
 object AgentTurnPipeline {
 
+    private val trailingToolResponseRegex = Regex("<\\|?tool_response>[\\s\\S]*$", RegexOption.IGNORE_CASE)
+    private val openThinkXmlRegex = Regex("<\\s*think\\s*>", RegexOption.IGNORE_CASE)
+    private val closeThinkXmlRegex = Regex("</\\s*think\\s*>", RegexOption.IGNORE_CASE)
+    private val openThoughtXmlRegex = Regex("<\\s*thought\\s*>", RegexOption.IGNORE_CASE)
+    private val closeThoughtXmlRegex = Regex("</\\s*thought\\s*>", RegexOption.IGNORE_CASE)
+    private val openReasoningXmlRegex = Regex("<\\s*reasoning\\s*>", RegexOption.IGNORE_CASE)
+    private val closeReasoningXmlRegex = Regex("</\\s*reasoning\\s*>", RegexOption.IGNORE_CASE)
+    private val openGemmaChannelRegex = Regex("<\\|?channel\\|?>\\s*(?:thought|thinking|reasoning|analysis)\\b", RegexOption.IGNORE_CASE)
+    private val closeGemmaChannelRegex = Regex("<\\|?\\s*channel\\s*\\|>", RegexOption.IGNORE_CASE)
+
     /**
      * Cleans raw assistant turn text before appending tool responses in multi-round loops:
-     * strips trailing EOG tokens and closes any unclosed <think> block so continuation never corrupts KV state.
+     * strips trailing EOG tokens and closes any unclosed thinking block so continuation never corrupts KV state.
      */
     fun sanitizeRawTurnForToolContinuation(rawRound: String): String {
         var cleaned = rawRound
@@ -24,16 +34,18 @@ object AgentTurnPipeline {
             .replace("<turn|>", "")
             .replace("<|turn>model", "")
             .replace("<|turn>user", "")
-            .replace(Regex("<\\|?tool_response>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+            .replace(trailingToolResponseRegex, "")
             .trimEnd()
-        val openXmlCount = Regex("<think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
-        val closeXmlCount = Regex("</think>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
-        if (openXmlCount > closeXmlCount) {
+        if (openThinkXmlRegex.findAll(cleaned).count() > closeThinkXmlRegex.findAll(cleaned).count()) {
             cleaned += "\n</think>"
         }
-        val openGemmaCount = Regex("<\\|channel>thought\\b", RegexOption.IGNORE_CASE).findAll(cleaned).count()
-        val closeGemmaCount = Regex("<channel\\|>", RegexOption.IGNORE_CASE).findAll(cleaned).count()
-        if (openGemmaCount > closeGemmaCount) {
+        if (openThoughtXmlRegex.findAll(cleaned).count() > closeThoughtXmlRegex.findAll(cleaned).count()) {
+            cleaned += "\n</thought>"
+        }
+        if (openReasoningXmlRegex.findAll(cleaned).count() > closeReasoningXmlRegex.findAll(cleaned).count()) {
+            cleaned += "\n</reasoning>"
+        }
+        if (openGemmaChannelRegex.findAll(cleaned).count() > closeGemmaChannelRegex.findAll(cleaned).count()) {
             cleaned += "\n<channel|>"
         }
         return cleaned

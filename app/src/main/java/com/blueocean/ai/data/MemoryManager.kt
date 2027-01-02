@@ -80,21 +80,32 @@ object MemoryManager {
         "then", "than", "them", "they", "been", "were", "will", "would", "could", "should", "user"
     )
 
+    private val whitespaceRegex = Regex("\\s+")
+    private val leadingUserRegex = Regex("^(?:the\\s+)?user\\s+")
+    private val nonAlnumSpaceRegex = Regex("[^\\p{L}\\p{N}\\s]")
+    private val instructionsCatRegex = Regex("\\b(always|never|reply|respond|format|don't use|avoid|keep answers|tone)\\b")
+    private val preferencesCatRegex = Regex("\\b(prefer|prefers|likes|loves|hates|favorite|favourite|enjoys|dislikes)\\b")
+    private val projectsCatRegex = Regex("\\b(project|building|app|repo|github|startup|working on|developing)\\b")
+    private val peopleCatRegex = Regex("\\b(wife|husband|son|daughter|mom|dad|brother|sister|partner|friend|colleague|boss|dog|cat)\\b")
+    private val profileCatRegex = Regex("\\b(name is|lives in|located in|from |born in|works as|engineer|developer|age |years old)\\b")
+
     fun estimateTokens(text: String): Int =
         ceil(text.length / 3.8).toInt().coerceAtLeast(1) + 4
 
-    fun sanitizeContent(raw: String): String =
+    private fun cleanRawWithoutTruncate(raw: String): String =
         raw.replace(controlTagRegex, " ")
-            .replace(Regex("\\s+"), " ")
+            .replace(whitespaceRegex, " ")
             .trim()
-            .take(300)
+
+    fun sanitizeContent(raw: String): String =
+        cleanRawWithoutTruncate(raw).take(300)
 
     fun normalizeForDedup(raw: String): String =
         sanitizeContent(raw)
             .lowercase(Locale.US)
-            .replace(Regex("^(?:the\\s+)?user\\s+"), "")
-            .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
-            .replace(Regex("\\s+"), " ")
+            .replace(leadingUserRegex, "")
+            .replace(nonAlnumSpaceRegex, " ")
+            .replace(whitespaceRegex, " ")
             .trim()
 
     fun sanitizeCategory(raw: String?): String {
@@ -113,21 +124,21 @@ object MemoryManager {
     fun inferCategory(content: String): String {
         val lower = content.lowercase(Locale.US)
         return when {
-            Regex("\\b(always|never|reply|respond|format|don't use|avoid|keep answers|tone)\\b").containsMatchIn(lower) -> "instructions"
-            Regex("\\b(prefer|prefers|likes|loves|hates|favorite|favourite|enjoys|dislikes)\\b").containsMatchIn(lower) -> "preferences"
-            Regex("\\b(project|building|app|repo|github|startup|working on|developing)\\b").containsMatchIn(lower) -> "projects"
-            Regex("\\b(wife|husband|son|daughter|mom|dad|brother|sister|partner|friend|colleague|boss|dog|cat)\\b").containsMatchIn(lower) -> "people"
-            Regex("\\b(name is|lives in|located in|from |born in|works as|engineer|developer|age |years old)\\b").containsMatchIn(lower) -> "profile"
+            instructionsCatRegex.containsMatchIn(lower) -> "instructions"
+            preferencesCatRegex.containsMatchIn(lower) -> "preferences"
+            projectsCatRegex.containsMatchIn(lower) -> "projects"
+            peopleCatRegex.containsMatchIn(lower) -> "people"
+            profileCatRegex.containsMatchIn(lower) -> "profile"
             else -> "facts"
         }
     }
 
     fun validateForSave(content: String, allowLongImport: Boolean = false): String? {
-        val clean = sanitizeContent(content)
-        if (clean.length < 4) return "Memory is too short."
-        if (!allowLongImport && clean.length > 300) return "Memory exceeds 300-character limit."
-        if (clean.endsWith("?")) return "Questions are not durable memories."
-        if (!allowLongImport && ephemeralRegex.containsMatchIn(clean)) {
+        val normalized = cleanRawWithoutTruncate(content)
+        if (normalized.length < 4) return "Memory is too short."
+        if (!allowLongImport && normalized.length > 300) return "Memory exceeds 300-character limit."
+        if (normalized.endsWith("?")) return "Questions are not durable memories."
+        if (!allowLongImport && ephemeralRegex.containsMatchIn(normalized)) {
             return "Ephemeral/temporary state is not saved as a long-term memory."
         }
         return null

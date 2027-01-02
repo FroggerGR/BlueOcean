@@ -101,6 +101,7 @@ class ModelInstaller(private val context: Context) {
             for (f in files) {
                 if (!f.isFile) continue
                 val name = f.name
+                if (name.startsWith("custom_") && name.endsWith(".gguf", ignoreCase = true)) continue
                 val isGgufOrPart = name.endsWith(".gguf", ignoreCase = true) ||
                     name.endsWith(".gguf.part", ignoreCase = true) ||
                     name.endsWith(".part", ignoreCase = true)

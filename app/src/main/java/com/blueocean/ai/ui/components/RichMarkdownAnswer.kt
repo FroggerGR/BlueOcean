@@ -9,8 +9,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -38,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.blueocean.ai.engine.ResponseCleaner
 import com.blueocean.ai.search.HtmlContentExtractor
 import com.blueocean.ai.search.WebPhoto
 import com.blueocean.ai.search.WebSource
@@ -62,10 +65,15 @@ sealed class MarkdownBlock {
  * fenced code blocks, Markdown tables, bullet/numbered lists, blockquotes, and ![alt](url).
  */
 object MarkdownBlockParser {
-    private val UNCLOSED_STREAM_TAG_REGEX = Regex(
-        """(?:<(?:blueocean_widget|blueocean_canvas|blueocean_file|tool_call|think)\b|<\|\s*(?:channel>thought|tool_call))[\s\S]*$""",
+    private val CLOSED_UI_TAG_REGEX = Regex(
+        """<(?:blueocean_widget|blueocean_canvas)\b[\s\S]*?</(?:blueocean_widget|blueocean_canvas)>""",
         setOf(RegexOption.IGNORE_CASE)
     )
+    private val UNCLOSED_STREAM_TAG_REGEX = Regex(
+        """(?:<(?:blueocean_widget|blueocean_canvas)\b[\s\S]*$|</?b(?:l(?:u(?:e(?:o(?:c(?:e(?:a(?:n(?:_(?:w(?:i(?:d(?:g(?:e(?:t)?)?)?)?)?)?|c(?:a(?:n(?:v(?:a(?:s)?)?)?)?)?)?)?)?)?)?)?)?)?)?\s*$)""",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+    private val MULTI_NEWLINE_REGEX = Regex("\n{3,}")
     private val IMAGE_LINE_REGEX = Regex("""^\s*!\[([^\]]*)]\((https://[^\s)]+)\)\s*$""")
     private val HEADING_REGEX = Regex("""^(#{1,4})\s+(.+)$""")
     private val BULLET_REGEX = Regex("""^\s*[-*•]\s+(.+)$""")
@@ -73,16 +81,12 @@ object MarkdownBlockParser {
     private val TABLE_SEP_REGEX = Regex("""^\s*\|?[\s:-]+\|[\s|:-]*$""")
 
     fun sanitizeForDisplay(raw: String): String {
-        val withoutClosed = raw
-            .replace(Regex("<think\\b[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("<blueocean_file\\b[\\s\\S]*?</blueocean_file>", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("<blueocean_canvas\\b[\\s\\S]*?</blueocean_canvas>", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("<tool_call\\b[\\s\\S]*?</tool_call>", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("<\\|tool_call>[\\s\\S]*?<tool_call\\|>", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("<\\|channel>thought\\b[\\s\\S]*?<channel\\|>", RegexOption.IGNORE_CASE), "")
-        return UNCLOSED_STREAM_TAG_REGEX.replace(withoutClosed, "")
-            .replace(Regex("(?:<\\|turn>(?:user|model|system|assistant)?\\b|<turn\\|>|<\\|think\\|>|<channel\\|>)", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\n{3,}"), "\n\n")
+        val withoutUiTags = UNCLOSED_STREAM_TAG_REGEX.replace(
+            CLOSED_UI_TAG_REGEX.replace(raw, ""),
+            ""
+        )
+        return ResponseCleaner.cleanForStreaming(withoutUiTags)
+            .replace(MULTI_NEWLINE_REGEX, "\n\n")
             .trim()
     }
 
@@ -238,7 +242,7 @@ private val INLINE_TOKEN_REGEX = Regex(
 fun RichMarkdownAnswer(
     text: String,
     sources: List<WebSource>,
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     onSelectSource: (WebSource) -> Unit,
     onTapPhoto: (WebPhoto) -> Unit,
     modifier: Modifier = Modifier
@@ -330,6 +334,7 @@ fun RichMarkdownAnswer(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
                             .clip(RoundedCornerShape(8.dp))
                             .background(Color(0x660B1D36))
                             .padding(vertical = 8.dp, horizontal = 10.dp)
@@ -337,7 +342,7 @@ fun RichMarkdownAnswer(
                         Box(
                             modifier = Modifier
                                 .width(3.dp)
-                                .height(24.dp)
+                                .fillMaxHeight()
                                 .background(BlueOceanColors.CeruleanGlow, RoundedCornerShape(2.dp))
                         )
                         Spacer(Modifier.width(10.dp))
@@ -473,7 +478,7 @@ fun RichMarkdownAnswer(
                     )
                     OnlinePhotoCard(
                         photo = photo,
-                        gyro = gyro,
+                        gyroState = gyroState,
                         onTapPhoto = onTapPhoto
                     )
                 }

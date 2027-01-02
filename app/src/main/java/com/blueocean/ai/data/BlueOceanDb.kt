@@ -116,6 +116,7 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         runCatching { db.enableWriteAheadLogging() }
+        runCatching { db.setForeignKeyConstraintsEnabled(true) }
         runCatching { db.rawQuery("PRAGMA busy_timeout = 5000;", null).use { it.moveToFirst() } }
         runCatching { db.rawQuery("PRAGMA synchronous = NORMAL;", null).use { it.moveToFirst() } }
     }
@@ -148,6 +149,7 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             );
             """.trimIndent()
         )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id);")
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS swarm_tasks (
@@ -224,6 +226,10 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             )
         }
         createPhotoIndexAndSkillTables(db)
+        createVaultAndLogTables(db)
+    }
+
+    private fun createVaultAndLogTables(db: SQLiteDatabase) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS vault_documents (
@@ -326,61 +332,13 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                 }
             }
         }
-            if (oldVersion < 8) {
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS vault_documents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                file_name TEXT NOT NULL,
-                mime_type TEXT NOT NULL,
-                content_sha256 TEXT NOT NULL UNIQUE,
-                size_bytes INTEGER NOT NULL,
-                page_count INTEGER NOT NULL DEFAULT 1,
-                chunk_count INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS vault_chunks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                doc_id INTEGER NOT NULL,
-                chunk_index INTEGER NOT NULL,
-                page_number INTEGER NOT NULL DEFAULT 1,
-                heading TEXT NOT NULL DEFAULT '',
-                body TEXT NOT NULL,
-                token_count INTEGER NOT NULL DEFAULT 0,
-                embedding_model TEXT NOT NULL DEFAULT '',
-                embedding_dim INTEGER NOT NULL DEFAULT 0,
-                embedding_blob BLOB,
-                created_at INTEGER NOT NULL,
-                FOREIGN KEY(doc_id) REFERENCES vault_documents(id) ON DELETE CASCADE
-            )
-            """.trimIndent()
-        )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_vault_chunks_doc ON vault_chunks(doc_id, chunk_index)")
-        runCatching {
-            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS vault_chunks_fts USING fts4(heading, body)")
-        }
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_memories_norm ON user_memories(normalized_content)")
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS memory_consolidation_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                merged_from_ids TEXT NOT NULL,
-                surviving_id INTEGER NOT NULL,
-                reason TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            )
-            """.trimIndent()
-        )
+        if (oldVersion < 8) {
+            createVaultAndLogTables(db)
         }
         if (oldVersion < 9) {
             createPhotoIndexAndSkillTables(db)
         }
+        runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id);") }
     }
 
     private fun createPhotoIndexAndSkillTables(db: SQLiteDatabase) {
@@ -646,9 +604,21 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
         }
     }
 
-    fun consolidateDuplicateMemories(): Int {
+    private inline fun <T> inTransaction(block: (SQLiteDatabase) -> T): T {
+        val db = writableDatabase
+        db.beginTransaction()
+        return try {
+            val result = block(db)
+            db.setTransactionSuccessful()
+            result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun consolidateDuplicateMemories(): Int = inTransaction { db ->
         val all = listMemories(limit = 500)
-        if (all.size < 2) return 0
+        if (all.size < 2) return@inTransaction 0
         val deletedIds = mutableSetOf<Long>()
         var mergedCount = 0
         val now = System.currentTimeMillis()
@@ -665,7 +635,7 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                         deletedIds += cand.id
                         mergedCount++
                         runCatching {
-                            writableDatabase.execSQL(
+                            db.execSQL(
                                 "INSERT INTO memory_consolidation_log(merged_from_ids, surviving_id, reason, created_at) VALUES (?, ?, ?, ?)",
                                 arrayOf(cand.id.toString(), keeper.id, "dedup_sim_${"%.2f".format(sim)}", now)
                             )
@@ -674,7 +644,7 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
                 }
             }
         }
-        return mergedCount
+        mergedCount
     }
 
     fun upsertVaultDocument(
@@ -960,10 +930,12 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             put("tokens_per_sec", tokensPerSec)
             put("created_at", now)
         }
-        val id = writableDatabase.insert("messages", null, cv)
-        val tcv = ContentValues().apply { put("updated_at", now) }
-        writableDatabase.update("threads", tcv, "id = ?", arrayOf(threadId.toString()))
-        return id
+        return inTransaction { db ->
+            val id = db.insert("messages", null, cv)
+            val tcv = ContentValues().apply { put("updated_at", now) }
+            db.update("threads", tcv, "id = ?", arrayOf(threadId.toString()))
+            id
+        }
     }
 
     fun listMessages(threadId: Long): List<StoredMessage> {
