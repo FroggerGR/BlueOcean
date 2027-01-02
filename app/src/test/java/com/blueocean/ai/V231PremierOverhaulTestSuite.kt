@@ -35,7 +35,7 @@ class V231PremierOverhaulTestSuite {
         assertTrue(voicePrompt.contains("<turn|>\n"))
         assertFalse(voicePrompt.contains("<start_of_turn>"))
         assertFalse(voicePrompt.contains("<end_of_turn>"))
-        assertTrue(voicePrompt.contains("<|think|>"))
+        assertFalse(voicePrompt.contains("<|think|>"))
 
         val thinkingPrompt = PromptBuilder.buildChatPrompt(
             userQuery = "Compare RISC-V and ARMv9 memory models.",
