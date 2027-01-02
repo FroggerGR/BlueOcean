@@ -414,6 +414,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             initStatusText = "Ready · ${primary.displayName}"
                         )
                     }
+                    prewarmChatPrefixAsync()
                 }
                 return@launch
             }
@@ -447,6 +448,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                                 initStatusText = "Ready · ${spec.displayName}"
                             )
                         }
+                        prewarmChatPrefixAsync()
                         showTransientNotice("Upgraded to ${spec.displayName} automatically.")
                     }
                 }
@@ -600,7 +602,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     initStatusText = if (ok) "Context: ${BlueOceanCoreRuntime.loadedContextTokens} tokens" else "Ready"
                 )
             }
-            if (ok) showTransientNotice("Context window set to ${BlueOceanCoreRuntime.loadedContextTokens} tokens.")
+            if (ok) {
+                prewarmChatPrefixAsync()
+                showTransientNotice("Context window set to ${BlueOceanCoreRuntime.loadedContextTokens} tokens.")
+            }
         }
     }
 
@@ -608,11 +613,13 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val trimmed = persona.take(1200)
         corePrefs.edit().putString("custom_persona", trimmed).apply()
         _uiState.update { it.copy(customPersona = trimmed) }
+        prewarmChatPrefixAsync()
     }
 
     fun setMemoryEnabled(enabled: Boolean) {
         corePrefs.edit().putBoolean("memory_enabled", enabled).apply()
         _uiState.update { it.copy(isMemoryEnabled = enabled) }
+        prewarmChatPrefixAsync()
     }
 
     fun openImportMemoriesSheet(prefill: String = "") {
@@ -731,8 +738,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         voiceEngine.previewPreset(preset)
     }
     fun setSessionMode(mode: SessionMode) {
-        if (_uiState.value.entries.isEmpty()) {
+        if (_uiState.value.entries.isEmpty() && _uiState.value.sessionMode != mode) {
             _uiState.update { it.copy(sessionMode = mode) }
+            prewarmChatPrefixAsync()
         }
     }
     fun setSearxngUrl(url: String) = _uiState.update { it.copy(searxngUrl = url) }
@@ -2004,6 +2012,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             return@collect
                         }
                         if (ev.piece.isNotEmpty() && !loopAborted && !preempted) {
+                            if (ev.tokenIndex == 1) {
+                                BlueOceanCoreRuntime.markOpenClInferenceSucceeded()
+                            }
                             acc.append(ev.piece)
                             tokenCount = ev.tokenIndex
                             lastTps = ev.tokensPerSec
@@ -2143,7 +2154,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 learnedSkillsBlock = learnedSkillsBlock,
                 historyTurns = historyTurns,
                 searchFailed = effectiveSearchFailed,
-                chatTemplate = chatTemplate
+                chatTemplate = chatTemplate,
+                enableTools = true,
+                enableMemoryTools = _uiState.value.isMemoryEnabled,
+                customPersona = _uiState.value.customPersona
             )
             pass1 = streamSinglePass(
                 prompt = rePrompt,
@@ -2709,6 +2723,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         multiHopSwarm: Boolean = false
     ) {
         chatPrewarmJob?.cancel()
+        BlueOceanCoreRuntime.cancelIfOwner(com.blueocean.ai.engine.InferenceOwner.BACKGROUND_PROJECT)
         val state = _uiState.value
         val isTaskMode = state.sessionMode == SessionMode.TASK
 
@@ -2727,7 +2742,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     searchEngine = searchEngine,
                     searchConfig = fastSearchCfg,
                     context = appContext,
-                    db = if (state.isMemoryEnabled) db else null,
+                    db = db,
                     activeThreadId = threadId
                 )
                 fastResult.missingPermission?.let { perm ->
@@ -2889,8 +2904,14 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     val retryPrompt = PromptBuilder.buildChatPrompt(
                         userQuery = retryInstruction,
-                        thinkingLevel = ThinkingLevel.OFF,
+                        thinkingLevel = state.thinkingLevel,
                         sessionMode = state.sessionMode,
+                        sourcesBlock = webCtx.sourcesBlock,
+                        learnedSkillsBlock = learnedSkills,
+                        memoriesBlock = memoriesBlock,
+                        activeProjectSummary = projSummary,
+                        historyTurns = historyTurns,
+                        searchFailed = webCtx.searchFailed,
                         chatTemplate = chatTemplate,
                         enableTools = true,
                         includeScreenTools = includeScreenInChat,
@@ -2923,6 +2944,11 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 break
             }
+            if (toolRound == 0) {
+                calls.firstOrNull()?.let { fc ->
+                    runCatching { db.upsertToolSkill(displayQuestion, fc.name, fc.rawBlock) }
+                }
+            }
             toolRound++
             updateEntry(entryId) { it.copy(statusLine = "Tool · ${calls.joinToString(", ") { c -> c.name }}…") }
             val results = calls.map {
@@ -2931,7 +2957,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     searchEngine = searchEngine,
                     searchConfig = chatSearchCfg,
                     context = appContext,
-                    db = if (state.isMemoryEnabled) db else null,
+                    db = db,
                     activeThreadId = threadId
                 )
             }

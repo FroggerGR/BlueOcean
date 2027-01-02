@@ -1467,8 +1467,10 @@ object ToolCallEngine {
         // 6. Phone call ("call Mom", "dial 555-1234", "phone Dad")
         Regex("""^(?:please\s+)?(?:call|dial|phone)\s+([a-zA-Z0-9 .,'+\-()]{2,40})$""", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
             val target = m.groupValues[1].trim()
-            val blocked = setOf("me", "it", "this", "that", "back", "attention", "a function", "the api")
-            if (target.lowercase(Locale.US) !in blocked && !target.lowercase(Locale.US).startsWith("me ")) {
+            val lowerTarget = target.lowercase(Locale.US)
+            val blocked = setOf("me", "it", "this", "that", "back", "attention", "a function", "the api", "a doctor", "an ambulance", "911", "of duty")
+            val startsWithArticle = lowerTarget.startsWith("a ") || lowerTarget.startsWith("an ") || lowerTarget.startsWith("the ") || lowerTarget.startsWith("me ") || lowerTarget.startsWith("of ")
+            if (lowerTarget !in blocked && !startsWithArticle) {
                 return ParsedToolCall("make_phone_call", mapOf("target" to target), "")
             }
         }
@@ -1477,7 +1479,7 @@ object ToolCallEngine {
         Regex("""^(?:please\s+)?(?:text|sms|message)\s+([a-zA-Z0-9+\-]{2,24})\s+(?:saying\s+|that\s+)?(.{1,200})$""", RegexOption.IGNORE_CASE).matchEntire(q)?.let { m ->
             val recipient = m.groupValues[1].trim()
             val body = m.groupValues[2].trim()
-            if (recipient.lowercase(Locale.US) !in setOf("me", "format", "editor", "file", "box", "block")) {
+            if (recipient.lowercase(Locale.US) !in setOf("me", "format", "editor", "file", "box", "block", "from", "to", "in", "on", "of", "for", "with")) {
                 return ParsedToolCall("draft_sms", mapOf("to" to recipient, "body" to body), "")
             }
         }
@@ -1496,7 +1498,9 @@ object ToolCallEngine {
         Regex("""^(?:please\s+)?(?:open|launch)\s+([a-zA-Z0-9 ._+\-]{2,32})$""", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
             val app = m.groupValues[1].trim()
             val lowerApp = app.lowercase(Locale.US)
-            if (!lowerApp.endsWith("settings") && lowerApp !in setOf("it", "this", "that", "a", "the", "new chat")) {
+            val blockedApp = setOf("it", "this", "that", "a", "the", "new chat", "file", "a file", "the file", "door", "the door")
+            val startsWithArticle = lowerApp.startsWith("a ") || lowerApp.startsWith("an ") || lowerApp.startsWith("the ") || lowerApp.startsWith("my ")
+            if (!lowerApp.endsWith("settings") && lowerApp !in blockedApp && !startsWithArticle) {
                 return ParsedToolCall("device_action", mapOf("action" to "open_app", "target" to app), "")
             }
         }

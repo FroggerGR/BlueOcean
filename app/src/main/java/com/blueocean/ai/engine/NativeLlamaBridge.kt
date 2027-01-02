@@ -66,6 +66,7 @@ class NativeLlamaBridge {
     external fun nativeGetSystemInfo(): String
     external fun nativeGetLastKvPrefixHits(): Int
     external fun nativeGetActiveGpuLayers(): Int
+    external fun nativeGetContextSize(): Int
     external fun nativeUpdateThreads(nThreads: Int, nThreadsBatch: Int)
     external fun nativeLoadModel(
         modelPath: String,
@@ -138,6 +139,10 @@ class NativeLlamaBridge {
 
     fun activeGpuLayers(): Int = if (ensureLoaded()) {
         runCatching { nativeGetActiveGpuLayers() }.getOrDefault(0)
+    } else 0
+
+    fun activeContextSize(): Int = if (ensureLoaded()) {
+        runCatching { nativeGetContextSize() }.getOrDefault(0)
     } else 0
 
     fun activeBackendLabel(): String {

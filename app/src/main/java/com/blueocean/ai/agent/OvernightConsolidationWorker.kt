@@ -40,11 +40,18 @@ class OvernightConsolidationWorker(
         val nowMs = System.currentTimeMillis()
 
         val db = BlueOceanDb(applicationContext)
+        try {
         val digest = buildOvernightDigest(db, lastWatermarkMs)
         if (digest.isBlank()) {
             val merged = runCatching { db.consolidateDuplicateMemories() }.getOrDefault(0)
-            prefs.edit().putLong(KEY_LAST_RUN_MS, nowMs).apply()
-            Log.i(TAG, "Overnight consolidation: no new threads since watermark; merged $merged duplicate memories.")
+            val indexedPhotos = runCatching {
+                DeviceToolsEngine.indexNewPhotosBatch(applicationContext, db, maxPerRun = 120)
+            }.getOrDefault(0)
+            prefs.edit()
+                .putLong(KEY_LAST_RUN_MS, nowMs)
+                .putInt("last_indexed_photos", indexedPhotos)
+                .apply()
+            Log.i(TAG, "Overnight consolidation: no new threads; merged=$merged duplicates, indexedPhotos=$indexedPhotos.")
             return Result.success()
         }
 
@@ -109,6 +116,9 @@ class OvernightConsolidationWorker(
 
         Log.i(TAG, "Overnight consolidation complete: saved=$savedCount new facts, merged=$merged duplicates, indexedPhotos=$indexedPhotos.")
         return Result.success()
+        } finally {
+            runCatching { db.close() }
+        }
     }
 
     private suspend fun buildOvernightDigest(db: BlueOceanDb, sinceMs: Long): String {

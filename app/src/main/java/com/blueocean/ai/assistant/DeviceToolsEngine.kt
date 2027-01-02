@@ -274,58 +274,65 @@ object DeviceToolsEngine {
             MediaStore.Images.Media.DATE_ADDED
         )
         var indexedCount = 0
-        runCatching {
-            context.contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                null,
-                null,
-                "${MediaStore.Images.Media.DATE_TAKEN} DESC, ${MediaStore.Images.Media.DATE_ADDED} DESC"
-            )?.use { c ->
-                val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                val nameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-                val bucketCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-                val takenCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
-                val addedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
-                while (c.moveToNext() && indexedCount < maxPerRun) {
-                    val id = c.getLong(idCol)
-                    if (id in alreadyIndexed) continue
-                    val name = c.getString(nameCol).orEmpty()
-                    val bucket = c.getString(bucketCol).orEmpty()
-                    val taken = c.getLong(takenCol).takeIf { it > 0L } ?: (c.getLong(addedCol) * 1000L)
-                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                    val bitmap = decodeDownscaledBitmap(context, uri, maxDim = 768) ?: continue
-                    try {
-                        val inputImage = InputImage.fromBitmap(bitmap, 0)
-                        val labels = runCatching { runMlKitLabels(inputImage) }.getOrDefault(emptyList())
-                        val ocr = runCatching { runMlKitOcr(inputImage) }.getOrDefault("")
-                        val exif = runCatching {
-                            context.contentResolver.openInputStream(uri)?.use { stream ->
-                                val e = ExifInterface(stream)
-                                listOfNotNull(
-                                    e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
-                                    e.getAttribute(ExifInterface.TAG_MODEL)
-                                ).joinToString(" ")
-                            }.orEmpty()
-                        }.getOrDefault("")
-                        db.upsertPhotoIndex(
-                            com.blueocean.ai.data.IndexedPhotoRecord(
-                                mediaId = id,
-                                uri = uri.toString(),
-                                displayName = name,
-                                bucket = bucket,
-                                dateTaken = taken,
-                                exifSummary = exif,
-                                labels = labels.joinToString(", "),
-                                ocrText = ocr.take(800)
+        try {
+            runCatching {
+                context.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    "${MediaStore.Images.Media.DATE_TAKEN} DESC, ${MediaStore.Images.Media.DATE_ADDED} DESC"
+                )?.use { c ->
+                    val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val nameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                    val bucketCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                    val takenCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+                    val addedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                    while (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isActive != false &&
+                        c.moveToNext() &&
+                        indexedCount < maxPerRun
+                    ) {
+                        val id = c.getLong(idCol)
+                        if (id in alreadyIndexed) continue
+                        val name = c.getString(nameCol).orEmpty()
+                        val bucket = c.getString(bucketCol).orEmpty()
+                        val taken = c.getLong(takenCol).takeIf { it > 0L } ?: (c.getLong(addedCol) * 1000L)
+                        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                        val bitmap = decodeDownscaledBitmap(context, uri, maxDim = 768) ?: continue
+                        try {
+                            val inputImage = InputImage.fromBitmap(bitmap, 0)
+                            val labels = runCatching { runMlKitLabels(inputImage) }.getOrDefault(emptyList())
+                            val ocr = runCatching { runMlKitOcr(inputImage) }.getOrDefault("")
+                            val exif = runCatching {
+                                context.contentResolver.openInputStream(uri)?.use { stream ->
+                                    val e = ExifInterface(stream)
+                                    listOfNotNull(
+                                        e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
+                                        e.getAttribute(ExifInterface.TAG_MODEL)
+                                    ).joinToString(" ")
+                                }.orEmpty()
+                            }.getOrDefault("")
+                            db.upsertPhotoIndex(
+                                com.blueocean.ai.data.IndexedPhotoRecord(
+                                    mediaId = id,
+                                    uri = uri.toString(),
+                                    displayName = name,
+                                    bucket = bucket,
+                                    dateTaken = taken,
+                                    exifSummary = exif,
+                                    labels = labels.joinToString(", "),
+                                    ocrText = ocr.take(800)
+                                )
                             )
-                        )
-                        indexedCount++
-                    } finally {
-                        if (!bitmap.isRecycled) bitmap.recycle()
+                            indexedCount++
+                        } finally {
+                            if (!bitmap.isRecycled) bitmap.recycle()
+                        }
                     }
                 }
             }
+        } finally {
+            releaseVisionClients()
         }
         indexedCount
     }
@@ -506,6 +513,9 @@ object DeviceToolsEngine {
             .addOnFailureListener {
                 if (cont.isActive) cont.resume("")
             }
+            .addOnCanceledListener {
+                if (cont.isActive) cont.resume("")
+            }
     }
 
     private suspend fun runMlKitLabels(
@@ -521,6 +531,9 @@ object DeviceToolsEngine {
                 if (cont.isActive) cont.resume(out)
             }
             .addOnFailureListener {
+                if (cont.isActive) cont.resume(emptyList())
+            }
+            .addOnCanceledListener {
                 if (cont.isActive) cont.resume(emptyList())
             }
     }
@@ -964,7 +977,7 @@ object DeviceToolsEngine {
             resolvedLabel = "${contact.displayName} ($dialNumber)"
         }
 
-        val telUri = Uri.parse("tel:${Uri.encode(dialNumber)}")
+        val telUri = android.net.Uri.fromParts("tel", dialNumber, null)
         val hasCallPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
         return if (hasCallPerm) {
             val callIntent = Intent(Intent.ACTION_CALL, telUri).apply {
@@ -1009,7 +1022,7 @@ object DeviceToolsEngine {
         }
         val intent = Intent(
             Intent.ACTION_SENDTO,
-            Uri.parse("smsto:${Uri.encode(number)}")
+            android.net.Uri.fromParts("smsto", number, null)
         ).apply {
             putExtra("sms_body", body.trim())
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1089,7 +1102,6 @@ object DeviceToolsEngine {
 
     private fun ensureTorchCallbackRegistered(cm: CameraManager, rearCameraId: String) {
         if (torchCallbackRegistered) return
-        torchCallbackRegistered = true
         runCatching {
             cm.registerTorchCallback(object : CameraManager.TorchCallback() {
                 override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
@@ -1097,7 +1109,8 @@ object DeviceToolsEngine {
                         lastKnownTorchState = enabled
                     }
                 }
-            }, null)
+            }, android.os.Handler(android.os.Looper.getMainLooper()))
+            torchCallbackRegistered = true
         }
     }
 
@@ -1239,15 +1252,23 @@ object DeviceToolsEngine {
         if (clean.isBlank()) return DeviceToolResult("Reminder text is required.")
         val clampedMins = delayMinutes.coerceIn(1L, 60L * 24L * 30L)
         val db = com.blueocean.ai.data.BlueOceanDb(context.applicationContext)
-        val taskId = db.insertTask(clean, "REMINDER", com.blueocean.ai.data.AgentTaskStatus.PENDING, progress = 0f, detail = "Due in $clampedMins min")
-        com.blueocean.ai.agent.SwarmBackgroundWorker.enqueueOneTime(
-            context = context.applicationContext,
-            taskId = taskId,
-            objective = clean,
-            delayMs = clampedMins * 60_000L,
-            isReminder = true
-        )
-        return DeviceToolResult("Scheduled local reminder '$clean' in $clampedMins minute(s).")
+        return try {
+            runCatching {
+                val taskId = db.insertTask(clean, "REMINDER", com.blueocean.ai.data.AgentTaskStatus.PENDING, progress = 0f, detail = "Due in $clampedMins min")
+                com.blueocean.ai.agent.SwarmBackgroundWorker.enqueueOneTime(
+                    context = context.applicationContext,
+                    taskId = taskId,
+                    objective = clean,
+                    delayMs = clampedMins * 60_000L,
+                    isReminder = true
+                )
+                DeviceToolResult("Scheduled local reminder '$clean' in $clampedMins minute(s).")
+            }.getOrElse { err ->
+                DeviceToolResult("Could not schedule reminder: ${err.message ?: "database error"}")
+            }
+        } finally {
+            runCatching { db.close() }
+        }
     }
 
     /** Reads recent local notifications from the opt-in NotificationContextBridge (100% offline). */

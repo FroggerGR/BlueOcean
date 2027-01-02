@@ -295,8 +295,7 @@ bool load_model_internal(const std::string & modelPath,
     const CoreTopology topo = detect_core_topology();
     const int maxDecode = std::max(2, topo.nonLittleCount);
     const int decodeThreads = std::max(2, std::min(nThreads > 0 ? nThreads : 6, maxDecode));
-    const int maxBatch = std::max(decodeThreads, std::min(8, topo.totalCount > 2 ? topo.totalCount - 1 : topo.totalCount));
-    const int batchThreads = maxBatch;
+    const int batchThreads = std::max(decodeThreads, topo.nonLittleCount);
 
     auto configure_cparams = [&](bool gpuOffloadActive, int activeKvType) {
         llama_context_params cp = llama_context_default_params();
@@ -710,7 +709,7 @@ int warmup_prefix_internal(const std::string & prompt) {
         }
     }
 
-    const int32_t nBatch = static_cast<int32_t>(llama_n_batch(g_ctx));
+    const int32_t nBatch = std::min<int32_t>(static_cast<int32_t>(llama_n_batch(g_ctx)), 128);
     for (size_t i = lcp; i < tokens.size(); i += static_cast<size_t>(nBatch)) {
         if (is_cancelled(myGenId)) return static_cast<int>(g_kv_tokens.size());
         int32_t chunk = static_cast<int32_t>(std::min<size_t>(static_cast<size_t>(nBatch), tokens.size() - i));
@@ -784,6 +783,13 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeUpdateThreads(
 JNIEXPORT jint JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetActiveGpuLayers(JNIEnv *, jobject) {
     return g_active_gpu_layers.load(std::memory_order_acquire);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetContextSize(JNIEnv *, jobject) {
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || g_ctx == nullptr) return 0;
+    return static_cast<jint>(llama_n_ctx(g_ctx));
 }
 
 JNIEXPORT jstring JNICALL
