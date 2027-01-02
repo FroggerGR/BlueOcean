@@ -51,6 +51,7 @@ class SwarmBackgroundWorker(
         if (objective.isBlank()) return Result.success()
 
         val db = BlueOceanDb(applicationContext)
+        try {
         if (isReminder) {
             if (taskId > 0) db.updateTask(taskId, AgentTaskStatus.VERIFIED, 1.0f, "Reminder delivered: $objective")
             postAgentNotification(
@@ -168,6 +169,9 @@ class SwarmBackgroundWorker(
             notificationId = (taskId.toInt().takeIf { it > 0 } ?: objective.hashCode())
         )
         return Result.success()
+        } finally {
+            runCatching { db.close() }
+        }
     }
 
     private fun postAgentNotification(title: String, body: String, notificationId: Int) {

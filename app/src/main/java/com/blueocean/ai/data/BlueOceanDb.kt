@@ -1178,7 +1178,7 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
 
     // ---- Offline Photo Semantic & OCR Index ----
 
-    fun getIndexedPhotoIds(limit: Int = 5000): Set<Long> {
+    fun getIndexedPhotoIds(limit: Int = 50_000): Set<Long> {
         val ids = HashSet<Long>()
         runCatching {
             readableDatabase.rawQuery(
@@ -1205,13 +1205,20 @@ class BlueOceanDb(context: Context) : SQLiteOpenHelper(context, "blueocean.db", 
             put("indexed_at", now)
         }
         runCatching {
-            writableDatabase.insertWithOnConflict("photo_index", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-            runCatching {
-                writableDatabase.execSQL("DELETE FROM photo_index_fts WHERE docid = ?", arrayOf(record.mediaId))
-                writableDatabase.execSQL(
-                    "INSERT INTO photo_index_fts(docid, display_name, bucket, labels, ocr_text, exif_summary) VALUES (?, ?, ?, ?, ?, ?)",
-                    arrayOf(record.mediaId, record.displayName, record.bucket, record.labels, record.ocrText, record.exifSummary)
-                )
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                db.insertWithOnConflict("photo_index", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                runCatching {
+                    db.execSQL("DELETE FROM photo_index_fts WHERE docid = ?", arrayOf(record.mediaId))
+                    db.execSQL(
+                        "INSERT INTO photo_index_fts(docid, display_name, bucket, labels, ocr_text, exif_summary) VALUES (?, ?, ?, ?, ?, ?)",
+                        arrayOf(record.mediaId, record.displayName, record.bucket, record.labels, record.ocrText, record.exifSummary)
+                    )
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
         }
     }

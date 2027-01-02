@@ -145,28 +145,35 @@ object BlueOceanCoreRuntime {
                 ?.putInt("opencl_in_flight_version", curVer)
                 ?.commit()
         }
-        val ok = try {
-            llamaBridge.loadModel(
-                modelPath = modelPath,
-                nCtx = nCtx,
-                nThreads = computeEffectiveThreads(profile),
-                nBatch = profile.generation.optimalBatchSize,
-                useMmap = profile.useMmapDefault,
-                nGpuLayers = if (useOpenCl) 99 else 0
-            )
-        } finally {
-            if (useOpenCl) {
-                prefs?.edit()?.putBoolean("opencl_in_flight", false)?.commit()
-            }
-        }
+        val ok = llamaBridge.loadModel(
+            modelPath = modelPath,
+            nCtx = nCtx,
+            nThreads = computeEffectiveThreads(profile),
+            nBatch = profile.generation.optimalBatchSize,
+            useMmap = profile.useMmapDefault,
+            nGpuLayers = if (useOpenCl) 99 else 0
+        )
         if (ok) {
             loadedModelId = modelId
-            loadedContextTokens = nCtx
+            loadedContextTokens = llamaBridge.activeContextSize().takeIf { it > 0 } ?: nCtx
+            if (!useOpenCl || llamaBridge.activeGpuLayers() == 0) {
+                prefs?.edit()?.putBoolean("opencl_in_flight", false)?.apply()
+            }
         } else {
+            if (useOpenCl) {
+                prefs?.edit()?.putBoolean("opencl_in_flight", false)?.apply()
+            }
             loadedModelId = null
             loadedContextTokens = 0
         }
         return ok
+    }
+
+    fun markOpenClInferenceSucceeded() {
+        val prefs = appContextRef?.getSharedPreferences("blueocean_core_prefs", Context.MODE_PRIVATE) ?: return
+        if (prefs.getBoolean("opencl_in_flight", false)) {
+            prefs.edit().putBoolean("opencl_in_flight", false).apply()
+        }
     }
 
     /** Acquires inference lock with interactive priority, cooperatively preempting any background project pass. */
