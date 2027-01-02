@@ -122,6 +122,22 @@ object BlueOceanCoreRuntime {
         return false
     }
 
+    @Volatile
+    private var openClFirstInferenceVerified: Boolean = false
+
+    @Volatile
+    private var loadedRequestedContextTokens: Int = 0
+
+    fun markOpenClInferenceSucceeded() {
+        if (openClFirstInferenceVerified) return
+        openClFirstInferenceVerified = true
+        val ctx = appContextRef ?: return
+        val prefs = ctx.getSharedPreferences("blueocean_core_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("opencl_in_flight", false)) {
+            prefs.edit().putBoolean("opencl_in_flight", false).apply()
+        }
+    }
+
     private suspend fun loadModelLocked(
         modelPath: String,
         modelId: String,
@@ -141,38 +157,45 @@ object BlueOceanCoreRuntime {
                 ?.putBoolean("opencl_in_flight", false)
                 ?.commit()
         }
-        val useOpenCl = (disabledVer != curVer) && !wasInFlight
+        val openClBlacklisted = (prefs?.getInt("opencl_disabled_version", -1) ?: -1) == curVer
+        val useOpenCl = !openClBlacklisted && !wasInFlight
         if (useOpenCl) {
+            openClFirstInferenceVerified = false
             prefs?.edit()
                 ?.putBoolean("opencl_in_flight", true)
                 ?.putInt("opencl_in_flight_version", curVer)
                 ?.commit()
         }
-        val ok = try {
-            llamaBridge.loadModel(
-                modelPath = modelPath,
-                nCtx = nCtx,
-                nThreads = computeEffectiveThreads(profile),
-                nBatch = profile.generation.optimalBatchSize,
-                useMmap = profile.useMmapDefault,
-                nGpuLayers = if (useOpenCl) 99 else 0
-            )
-        } finally {
-            if (useOpenCl) {
-                prefs?.edit()?.putBoolean("opencl_in_flight", false)?.commit()
-            }
+        val ok = llamaBridge.loadModel(
+            modelPath = modelPath,
+            nCtx = nCtx,
+            nThreads = computeEffectiveThreads(profile),
+            nBatch = profile.generation.optimalBatchSize,
+            useMmap = profile.useMmapDefault,
+            nGpuLayers = if (useOpenCl) 99 else 0
+        )
+        if (!ok && useOpenCl) {
+            prefs?.edit()?.putBoolean("opencl_in_flight", false)?.commit()
         }
         if (ok) {
             loadedModelId = modelId
-            loadedContextTokens = nCtx
-            if (profile.useMmapDefault) {
+            loadedRequestedContextTokens = nCtx
+            loadedContextTokens = llamaBridge.activeContextSize().takeIf { it > 0 } ?: nCtx
+            if (!useOpenCl) {
+                openClFirstInferenceVerified = true
+            }
+            if (profile.useMmapDefault && waitingInteractiveCount.get() == 0) {
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                    runCatching { llamaBridge.prewarmModelFilePages(java.io.File(modelPath)) }
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                    if (waitingInteractiveCount.get() == 0) {
+                        runCatching { llamaBridge.prewarmModelFilePages(java.io.File(modelPath)) }
+                    }
                 }
             }
         } else {
             loadedModelId = null
             loadedContextTokens = 0
+            loadedRequestedContextTokens = 0
         }
         return ok
     }
@@ -227,33 +250,69 @@ object BlueOceanCoreRuntime {
         context: Context,
         preferredModelId: String? = null,
         requestedContextTokens: Int? = null,
+        interactive: Boolean = true,
         onProgress: ((ModelInstallProgress) -> Unit)? = null
-    ): Boolean = inferenceMutex.withLock {
+    ): Boolean {
         val appCtx = context.applicationContext
         val profile = hardwareProfile(appCtx)
-        val installer = ModelInstaller(appCtx)
-        if (legacyPurgeDone.compareAndSet(false, true)) {
-            runCatching { installer.purgeUnsupportedModels() }
-        }
-
         val targetCtx = resolveTargetContextTokens(profile, requestedContextTokens)
-        val alreadyMatchesModel = llamaBridge.isModelLoaded() &&
-            (preferredModelId == null || loadedModelId == preferredModelId)
-        if (alreadyMatchesModel && loadedContextTokens >= targetCtx) {
-            return@withLock true
+        if (llamaBridge.isModelLoaded() &&
+            (preferredModelId == null || loadedModelId == preferredModelId) &&
+            (loadedContextTokens >= targetCtx || loadedRequestedContextTokens >= targetCtx)
+        ) {
+            return true
         }
 
-        val preferredSpec = preferredModelId?.let { ModelCatalog.findById(it) }?.takeIf { installer.isInstalled(it) }
-        val bestSpec = preferredSpec ?: installer.bestInstalledModel(profile)
-        val (modelFile, targetId) = if (bestSpec != null) {
-            installer.modelFile(bestSpec) to bestSpec.id
+        val runner: suspend (suspend () -> Boolean) -> Boolean = if (interactive) {
+            { block -> withInteractivePriority(block) }
         } else {
-            val starterFile = installer.ensureBundledModelExtracted { prog -> onProgress?.invoke(prog) }
-            val matched = ModelCatalog.allModels.firstOrNull { it.fileName == starterFile.name }
-            starterFile to (matched?.id ?: ModelCatalog.BUNDLED_MODEL_ID)
+            { block -> withBackgroundLock(block) }
         }
 
-        loadModelLocked(modelFile.absolutePath, targetId, targetCtx, profile)
+        return runner {
+            val installer = ModelInstaller(appCtx)
+            if (legacyPurgeDone.compareAndSet(false, true)) {
+                runCatching { installer.purgeUnsupportedModels() }
+            }
+
+            val alreadyMatchesModel = llamaBridge.isModelLoaded() &&
+                (preferredModelId == null || loadedModelId == preferredModelId)
+            if (alreadyMatchesModel && (loadedContextTokens >= targetCtx || loadedRequestedContextTokens >= targetCtx)) {
+                return@runner true
+            }
+
+            val preferredSpec = preferredModelId?.let { ModelCatalog.findById(it) }?.takeIf { installer.isInstalled(it) }
+            val bestSpec = preferredSpec ?: installer.bestInstalledModel(profile)
+            val (modelFile, targetId) = if (bestSpec != null) {
+                installer.modelFile(bestSpec) to bestSpec.id
+            } else {
+                val starterFile = installer.ensureBundledModelExtracted { prog -> onProgress?.invoke(prog) }
+                val matched = ModelCatalog.allModels.firstOrNull { it.fileName == starterFile.name }
+                starterFile to (matched?.id ?: ModelCatalog.BUNDLED_MODEL_ID)
+            }
+
+            loadModelLocked(modelFile.absolutePath, targetId, targetCtx, profile)
+        }
+    }
+
+    suspend fun loadCustomModel(
+        context: Context,
+        modelFile: java.io.File,
+        requestedContextTokens: Int? = null
+    ): Boolean = withInteractivePriority {
+        if (!modelFile.exists() || !modelFile.isFile || modelFile.length() <= 0L) {
+            return@withInteractivePriority false
+        }
+        val appCtx = context.applicationContext
+        val profile = hardwareProfile(appCtx)
+        val targetCtx = resolveTargetContextTokens(profile, requestedContextTokens)
+        val customId = "custom:${modelFile.name}"
+        if (loadedModelId == customId && llamaBridge.isModelLoaded() &&
+            (loadedContextTokens >= targetCtx || loadedRequestedContextTokens >= targetCtx)
+        ) {
+            return@withInteractivePriority true
+        }
+        loadModelLocked(modelFile.absolutePath, customId, targetCtx, profile)
     }
 
     /**

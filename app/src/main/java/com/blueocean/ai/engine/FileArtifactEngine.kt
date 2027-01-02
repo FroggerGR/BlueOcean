@@ -355,9 +355,8 @@ object FileArtifactEngine {
     }
 
     fun writeSingleArtifact(context: Context, fileName: String, content: String): GeneratedArtifact {
-        val safeFileName = sanitizeFileName(fileName)
+        val safeName = sanitizeFileName(fileName).ifBlank { "blueocean-canvas.html" }
         val dir = File(context.filesDir, "artifacts").apply { mkdirs() }
-        val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "blueocean-canvas.html" }
         val outFile = File(dir, safeName)
         outFile.writeText(content, Charsets.UTF_8)
         return GeneratedArtifact(

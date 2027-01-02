@@ -701,7 +701,7 @@ class WebSearchEngine(
     }
 
     fun parseWikipediaGeneratorJson(jsonBody: String, maxResults: Int): List<WebSource> {
-        val root = JSONObject(jsonBody)
+        val root = runCatching { JSONObject(jsonBody) }.getOrNull() ?: return emptyList()
         val pagesObj = root.optJSONObject("query")?.optJSONObject("pages") ?: return emptyList()
         val parsed = mutableListOf<Pair<Int, WebSource>>()
         val keys = pagesObj.keys()
@@ -733,7 +733,7 @@ class WebSearchEngine(
     }
 
     fun parseSearxngJson(jsonBody: String, maxResults: Int): List<WebSource> {
-        val root = JSONObject(jsonBody)
+        val root = runCatching { JSONObject(jsonBody) }.getOrNull() ?: return emptyList()
         val arr = root.optJSONArray("results") ?: return emptyList()
         val out = mutableListOf<WebSource>()
         for (i in 0 until minOf(arr.length(), maxResults)) {
@@ -1016,8 +1016,12 @@ class WebSearchEngine(
             if (out.size >= maxResults) break
             val decoded = HtmlContentExtractor.decodeEntities(match.groupValues[1])
             val obj = runCatching { JSONObject(decoded) }.getOrNull() ?: continue
-            val murl = obj.optString("murl").trim().replace("http://", "https://")
-            val turl = obj.optString("turl").trim().replace("http://", "https://")
+            val murl = obj.optString("murl").trim().let {
+                if (it.startsWith("http://", ignoreCase = true)) "https://" + it.substring(7) else it
+            }
+            val turl = obj.optString("turl").trim().let {
+                if (it.startsWith("http://", ignoreCase = true)) "https://" + it.substring(7) else it
+            }
             val rawImg = murl.takeIf { it.startsWith("https://", ignoreCase = true) }
                 ?: turl.takeIf { it.startsWith("https://", ignoreCase = true) }
                 ?: continue

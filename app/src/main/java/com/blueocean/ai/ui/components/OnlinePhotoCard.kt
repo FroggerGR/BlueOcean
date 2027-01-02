@@ -165,11 +165,11 @@ internal object WebPhotoLoader {
     ): ImageBitmap? = withContext(Dispatchers.IO) {
         if (!url.startsWith("https://")) return@withContext null
         val cacheKey = "$url@$maxWidthPx"
-        memoryCache.get(cacheKey)?.let { return@withContext it }
+        synchronized(memoryCache) { memoryCache.get(cacheKey) }?.let { return@withContext it }
 
         val decoded = loadBitmap(context, url, sourceDomain, maxWidthPx) ?: return@withContext null
         val imageBitmap = decoded.asImageBitmap()
-        memoryCache.put(cacheKey, imageBitmap)
+        synchronized(memoryCache) { memoryCache.put(cacheKey, imageBitmap) }
         imageBitmap
     }
 
@@ -274,7 +274,7 @@ internal object WebPhotoLoader {
 @Composable
 fun OnlinePhotoGallery(
     photos: List<WebPhoto>,
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     onTapPhoto: (WebPhoto) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -289,7 +289,7 @@ fun OnlinePhotoGallery(
         val photo = visible.first()
         OnlinePhotoCard(
             photo = photo,
-            gyro = gyro,
+            gyroState = gyroState,
             onTapPhoto = onTapPhoto,
             onLoadFailed = { failedUrls = failedUrls + photo.imageUrl },
             modifier = modifier
@@ -303,7 +303,7 @@ fun OnlinePhotoGallery(
             items(visible, key = { it.imageUrl }) { photo ->
                 OnlinePhotoCard(
                     photo = photo,
-                    gyro = gyro,
+                    gyroState = gyroState,
                     onTapPhoto = onTapPhoto,
                     onLoadFailed = { failedUrls = failedUrls + photo.imageUrl },
                     modifier = Modifier.width(248.dp)
@@ -321,7 +321,7 @@ fun OnlinePhotoGallery(
 @Composable
 fun OnlinePhotoCard(
     photo: WebPhoto,
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     onTapPhoto: (WebPhoto) -> Unit,
     modifier: Modifier = Modifier,
     onLoadFailed: () -> Unit = {}
@@ -366,7 +366,7 @@ fun OnlinePhotoCard(
                 modifier = modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
-                    .spatialTiltCard(gyro = gyro, depthMultiplier = 0.8f, onClick = { onTapPhoto(photo) })
+                    .spatialTiltCard(gyroState = gyroState, depthMultiplier = 0.8f, onClick = { onTapPhoto(photo) })
                     .clip(shape)
                     .background(Color(0xCC0A1830))
                     .border(
@@ -428,7 +428,7 @@ fun OnlinePhotoCard(
 @Composable
 fun OnlinePhotoLightbox(
     photo: WebPhoto,
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -451,7 +451,7 @@ fun OnlinePhotoLightbox(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 18.dp)
-            .spatialTiltCard(gyro = gyro, depthMultiplier = 1.2f, onClick = onDismiss)
+            .spatialTiltCard(gyroState = gyroState, depthMultiplier = 1.2f, onClick = onDismiss)
             .clip(shape)
             .background(Color(0xEE081427))
             .border(1.dp, BlueOceanColors.SpecularCyanRim, shape)

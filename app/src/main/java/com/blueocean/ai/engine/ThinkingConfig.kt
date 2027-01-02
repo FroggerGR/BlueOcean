@@ -160,30 +160,30 @@ object ContextWindowManager {
  */
 object ResponseCleaner {
     private val closedThinkRegex = Regex(
-        "(?:<(?:think|thought|reasoning)>[\\s\\S]*?</(?:think|thought|reasoning)>|<\\|channel>thought\\b[\\s\\S]*?<channel\\|>)",
+        "(?:<\\s*think\\s*>[\\s\\S]*?</\\s*think\\s*>|<\\s*thought\\s*>[\\s\\S]*?</\\s*thought\\s*>|<\\s*reasoning\\s*>[\\s\\S]*?</\\s*reasoning\\s*>|<\\|?channel\\|?>\\s*(?:thought|thinking|reasoning|analysis)\\b[\\s\\S]*?<\\|?\\s*channel\\s*\\|>|<\\|thought\\|>[\\s\\S]*?<\\|/thought\\|>)",
         RegexOption.IGNORE_CASE
     )
     private val openThinkTagRegex = Regex(
-        "(?:<(?:think|thought|reasoning)>|<\\|channel>thought\\b)",
+        "(?:<\\s*(?:think|thought|reasoning)\\s*>|<\\|?channel\\|?>\\s*(?:thought|thinking|reasoning|analysis)\\b|<\\|thought\\|>)",
         RegexOption.IGNORE_CASE
     )
     private val closeThinkTagRegex = Regex(
-        "(?:</(?:think|thought|reasoning)>|<channel\\|>)",
+        "(?:</\\s*(?:think|thought|reasoning)\\s*>|<\\|?\\s*channel\\s*\\|>|<\\|/thought\\|>)",
         RegexOption.IGNORE_CASE
     )
     private val anyThinkTagRegex = Regex(
-        "(?:</?(?:think|thought|reasoning)>|<\\|channel>thought\\b|<channel\\|>|<\\|think\\|>)",
+        "(?:</?\\s*(?:think|thought|reasoning)\\s*>|<\\|?channel\\|?>\\s*(?:thought|thinking|reasoning|analysis)?\\b|<\\|?\\s*channel\\s*\\|>|<\\|/?thought\\|?>|<\\|think\\|>)",
         RegexOption.IGNORE_CASE
     )
 
     private val specialTokenRegex = Regex(
-        "(?:<\\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|assistant|user|system|thought|/thought|begin_of_text|end_of_text|think)[^|]*\\|>|<\\|turn>(?:user|model|system|assistant)?\\b|<turn\\|>|<\\|\"\\|>|<(?:start_of_turn|end_of_turn)>(?:\\s*(?:user|model|system)\\b)?)",
+        "(?:<\\|(?:im_start|im_end|endoftext|eot_id|start_header_id|end_header_id|assistant|user|system|thought|/thought|begin_of_text|end_of_text|think|/?channel)[^|]*\\|>|<\\|turn>(?:user|model|system|assistant)?\\b|<turn\\|>|<channel\\|>|<\\|channel>[^\\n<]*|<\\|\"\\|>|<(?:start_of_turn|end_of_turn)>(?:\\s*(?:user|model|system)\\b)?)",
         RegexOption.IGNORE_CASE
     )
 
-    // Strips incomplete streaming tags at the tail so partial "<th", "</think", "<|im_", "<|ch", "<|tu", or "[SEARCH:" never flicker in UI
+    // Strips incomplete streaming tags at the tail so partial "<th", "<tho", "<chan", "</reas", "<|im_", or "[SEARCH:" never flicker in UI
     private val partialTagTailRegex = Regex(
-        "(?:</?(?:t(?:h(?:i(?:n(?:k)?)?)?)?|thought|reasoning|blueocean_file)?|<\\|[a-z_/|>]*|<(?:turn|channel)\\|?|<\\|(?:\")?|\\[S(?:E(?:A(?:R(?:C(?:H(?::[^\\]]*)?)?)?)?)?)?)\\s*$",
+        "(?:</?(?:t(?:h(?:i(?:n(?:k)?)?|o(?:u(?:g(?:h(?:t)?)?)?)?)?)?|r(?:e(?:a(?:s(?:o(?:n(?:i(?:n(?:g)?)?)?)?)?)?)?)?|c(?:h(?:a(?:n(?:n(?:e(?:l)?)?)?)?)?)?|b(?:l(?:u(?:e(?:o(?:c(?:e(?:a(?:n(?:_(?:f(?:i(?:l(?:e)?)?)?)?)?)?)?)?)?)?)?)?)?)?|<\\|[a-z0-9_/|>]*|<turn\\|?|<channel\\|?|<\\|(?:\")?|\\[S(?:E(?:A(?:R(?:C(?:H(?::[^\\]]*)?)?)?)?)?)?)\\s*$",
         RegexOption.IGNORE_CASE
     )
 
@@ -192,10 +192,15 @@ object ResponseCleaner {
         RegexOption.IGNORE_CASE
     )
 
+    private val bareThoughtHeaderRegex = Regex(
+        "^(?:thought|internal\\s*thought|thinking\\s*process|chain\\s*of\\s*thought|reasoning)\\s*(?:\\r?\\n|$)",
+        RegexOption.IGNORE_CASE
+    )
+
     // Detects untagged internal monologue lines that small local models occasionally leak outside <think>
     private val monologueLineStartRegex = Regex(
         "^(?:" +
-            "(?:(?:(?:okay|alright|hmm|wait)[,:\\s]+)?let'?s\\s+see|(?:(?:okay|alright|hmm|wait)[,:\\s]+)?let\\s+me\\s+(?:think|analyze|break\\s+down|figure\\s+out|review|consider|make\\s+sure))[,:.\\s]*" +
+            "(?:(?:(?:okay|alright|hmm|wait)[,:\\s]+)?let'?s\\s+see|(?:(?:okay|alright|hmm|wait)[,:\\s]+)?let\\s+me\\s+(?:think|analyze|break\\s+down|figure\\s+out|review|consider|make\\s+sure|check))[,:.\\s]*" +
             "|(?:the\\s+user\\s+(?:is\\s+asking|asked|wants|said|just\\s+said|needs|mentioned|is\\s+looking))" +
             "|(?:user\\s*(?:'s)?\\s*(?:query|request|question|prompt|input|message)\\s*[:\\-])" +
             "|(?:i\\s+(?:need\\s+to|should|will|must|want\\s+to)\\s+(?:answer|respond|reply|provide|explain|keep\\s+it|keep\\s+this|sound|make\\s+sure|check|search|summarize|give\\s+a))" +
@@ -226,19 +231,29 @@ object ResponseCleaner {
     private val partialToolTailRegex = Regex("(?:</?t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?|<\\|tool_call[a-z_|]*|<tool_call\\|?|<\\|tool_response[a-z_|]*|<tool_response\\|?)$", RegexOption.IGNORE_CASE)
     private val searchMarkerRegex = Regex("\\[SEARCH:\\s*([^\\]\\n]+)\\]", RegexOption.IGNORE_CASE)
     private val partialSearchMarkerRegex = Regex("\\[SEARCH:[^\\]]*$", RegexOption.IGNORE_CASE)
+    private val whitespaceRunRegex = Regex("\\s+")
+    private val multiSpaceRegex = Regex(" {2,}")
+    private val numberedBulletRegex = Regex("^\\d+\\.\\s+")
+    private val planningKeywordsRegex = Regex("(?:user|answer|tone|concise|contraction|markdown|bracket|search|mention|avoid|keep\\s+it|respond)", RegexOption.IGNORE_CASE)
+    private val streamingThoughtPrefixRegex = Regex("^t(?:h(?:o(?:u(?:g(?:h(?:t)?)?)?)?)?)?$", RegexOption.IGNORE_CASE)
 
     fun isThinkingHidden(raw: String, thinkingPreOpened: Boolean = false): Boolean {
-        val effective = if (thinkingPreOpened && !raw.trimStart().startsWith("<think>", ignoreCase = true)) {
+        val head = raw.trimStart().take(40)
+        val effective = if (thinkingPreOpened && !openThinkTagRegex.containsMatchIn(head)) {
             "<think>\n$raw"
         } else {
             raw
         }
         val withoutClosed = effective.replace(closedThinkRegex, "")
-        return openThinkTagRegex.containsMatchIn(withoutClosed)
+        if (openThinkTagRegex.containsMatchIn(withoutClosed)) return true
+        val noSpecial = withoutClosed.replace(specialTokenRegex, "").trimStart()
+        return bareThoughtHeaderRegex.containsMatchIn(noSpecial) &&
+            !finalAnswerSplitRegex.containsMatchIn(noSpecial)
     }
 
     fun extractBackendThinking(raw: String, thinkingPreOpened: Boolean = false): String {
-        val effective = if (thinkingPreOpened && !raw.trimStart().startsWith("<think>", ignoreCase = true)) {
+        val head = raw.trimStart().take(40)
+        val effective = if (thinkingPreOpened && !openThinkTagRegex.containsMatchIn(head)) {
             "<think>\n$raw"
         } else {
             raw
@@ -248,8 +263,15 @@ object ResponseCleaner {
             return closed.replace(anyThinkTagRegex, "").trim()
         }
         val openMatch = openThinkTagRegex.find(effective)
-        return if (openMatch != null) {
-            effective.substring(openMatch.range.last + 1).replace(anyThinkTagRegex, "").trim()
+        if (openMatch != null) {
+            return effective.substring(openMatch.range.last + 1).replace(anyThinkTagRegex, "").trim()
+        }
+        val noSpecial = effective.replace(specialTokenRegex, "").trimStart()
+        val bareMatch = bareThoughtHeaderRegex.find(noSpecial)
+        return if (bareMatch != null) {
+            val afterHeader = noSpecial.substring(bareMatch.range.last + 1)
+            val pivot = finalAnswerSplitRegex.find(afterHeader)
+            (if (pivot != null) afterHeader.substring(0, pivot.range.first) else afterHeader).trim()
         } else {
             ""
         }
@@ -260,14 +282,14 @@ object ResponseCleaner {
         val thinking = extractBackendThinking(raw, thinkingPreOpened)
         if (thinking.isBlank()) return null
         val match = searchMarkerRegex.find(thinking) ?: return null
-        val query = match.groupValues[1].trim().replace(Regex("\\s+"), " ").take(120)
+        val query = match.groupValues[1].trim().replace(whitespaceRunRegex, " ").take(120)
         return query.takeIf { it.length >= 2 }
     }
 
     fun stripSearchMarkers(text: String): String =
         text.replace(searchMarkerRegex, "")
             .replace(partialSearchMarkerRegex, "")
-            .replace(Regex(" {2,}"), " ")
+            .replace(multiSpaceRegex, " ")
             .trim()
 
     fun stripLeadingMonologue(text: String): String {
@@ -283,13 +305,22 @@ object ResponseCleaner {
             }
         }
 
-        // Strip leading labels like "Thinking Process:" or "Answer:"
-        current = current.replace(leadingMetaLabelRegex, "").trimStart()
+        // Strip leading bare "thought\n" or "Thinking Process:" headers
+        var strippedAny = false
+        val bareMatch = bareThoughtHeaderRegex.find(current)
+        if (bareMatch != null) {
+            current = current.substring(bareMatch.range.last + 1).trimStart()
+            strippedAny = true
+        }
+        val afterLabel = current.replace(leadingMetaLabelRegex, "").trimStart()
+        if (afterLabel != current) {
+            current = afterLabel
+            strippedAny = true
+        }
 
         // Strip leading paragraph/lines that are pure untagged self-talk ("The user is asking...", "Let me think...")
         val lines = current.lines()
         var idx = 0
-        var strippedAny = false
         while (idx < lines.size) {
             val trimmedLine = lines[idx].trim()
             if (trimmedLine.isEmpty()) {
@@ -302,8 +333,8 @@ object ResponseCleaner {
                 continue
             }
             // Also skip indented/bulleted planning lines immediately following a stripped monologue header
-            if (strippedAny && (trimmedLine.startsWith("- ") || trimmedLine.startsWith("* ") || Regex("^\\d+\\.\\s+").containsMatchIn(trimmedLine)) &&
-                Regex("(?:user|answer|tone|concise|contraction|markdown|bracket|search|mention|avoid|keep\\s+it|respond)", RegexOption.IGNORE_CASE).containsMatchIn(trimmedLine)
+            if (strippedAny && (trimmedLine.startsWith("- ") || trimmedLine.startsWith("* ") || numberedBulletRegex.containsMatchIn(trimmedLine)) &&
+                planningKeywordsRegex.containsMatchIn(trimmedLine)
             ) {
                 idx++
                 continue
@@ -331,7 +362,7 @@ object ResponseCleaner {
     }
 
     fun cleanForStreaming(raw: String, thinkingPreOpened: Boolean = false): String {
-        val visible = extractFrontendOnly(raw, thinkingPreOpened)
+        val visible = extractFrontendOnly(raw, thinkingPreOpened, streaming = true)
         if (visible.isBlank()) return ""
         val withoutTools = visible
             .replace(closedToolCallBlockRegex, "")
@@ -339,13 +370,17 @@ object ResponseCleaner {
             .replace(partialToolTailRegex, "")
         val withoutSpecial = withoutTools.replace(specialTokenRegex, "")
         val withoutPartialTail = withoutSpecial.replace(partialTagTailRegex, "")
+        val trimmedHead = withoutPartialTail.trimStart()
+        if (streamingThoughtPrefixRegex.matches(trimmedHead)) {
+            return ""
+        }
         val withoutFiles = hideFileBlocksForStreaming(withoutPartialTail)
         val withoutSearch = stripSearchMarkers(withoutFiles)
         return stripLeadingMonologue(withoutSearch)
     }
 
     fun cleanForFinal(raw: String, thinkingPreOpened: Boolean = false): String {
-        val visible = extractFrontendOnly(raw, thinkingPreOpened)
+        val visible = extractFrontendOnly(raw, thinkingPreOpened, streaming = false)
         val withoutTools = visible
             .replace(closedToolCallBlockRegex, "")
             .replace(unclosedToolCallTailRegex, "")
@@ -363,9 +398,23 @@ object ResponseCleaner {
         return ""
     }
 
+    /** Strips thinking blocks, tool calls, special tokens, and search markers without suppressing valid short spoken clauses. */
+    fun cleanForSpeech(raw: String): String {
+        val visible = extractFrontendOnly(raw, thinkingPreOpened = false, streaming = false)
+        return stripSearchMarkers(
+            visible
+                .replace(closedToolCallBlockRegex, "")
+                .replace(unclosedToolCallTailRegex, "")
+                .replace(partialToolTailRegex, "")
+                .replace(specialTokenRegex, "")
+                .replace(anyThinkTagRegex, "")
+                .trim()
+        ).replace(bareThoughtHeaderRegex, "").trim()
+    }
+
     /**
-     * Last-resort recovery if a turn ended without closing </think>/<channel|> or had stray tags,
-     * salvaging clean answer text so valid voice/chat requests never drop to a blank error stub.
+     * Recover ONLY an explicitly separated Final Answer when a stream ended inside an unclosed
+     * thinking block; never leak raw private thinking sentences to the user.
      */
     fun extractLooseFallback(raw: String, thinkingPreOpened: Boolean = false): String {
         val direct = cleanForFinal(raw, thinkingPreOpened)
@@ -377,30 +426,36 @@ object ResponseCleaner {
             .replace(searchMarkerRegex, "")
             .trim()
         if (notes.isBlank()) return ""
-        val split = finalAnswerSplitRegex.findAll(notes).lastOrNull()
-        val candidate = if (split != null) {
-            notes.substring(split.range.last + 1).trim()
-        } else {
-            val sentences = notes.split(Regex("(?<=[.!?])\\s+")).filter { it.length > 8 }
-            sentences.takeLast(2).joinToString(" ").trim()
-        }
+        val split = finalAnswerSplitRegex.findAll(notes).lastOrNull() ?: return ""
+        val candidate = notes.substring(split.range.last + 1).trim()
         val cleaned = stripLeadingMonologue(candidate)
         return if (cleaned.isNotBlank() && !isMeaninglessOutput(cleaned)) RepetitionGuard.sanitize(cleaned) else ""
     }
 
-    private fun extractFrontendOnly(raw: String, thinkingPreOpened: Boolean): String {
+    private fun extractFrontendOnly(raw: String, thinkingPreOpened: Boolean, streaming: Boolean = false): String {
         if (thinkingPreOpened) {
-            val closeMatch = closeThinkTagRegex.find(raw) ?: return ""
+            val closeMatch = closeThinkTagRegex.findAll(raw).lastOrNull() ?: return ""
             val afterClose = raw.substring(closeMatch.range.last + 1)
             return stripAnyThinkBlocks(afterClose)
         }
-        val closeMatch = closeThinkTagRegex.find(raw)
+        val closeMatch = closeThinkTagRegex.findAll(raw).lastOrNull()
         val openMatch = openThinkTagRegex.find(raw)
-        if (closeMatch != null && (openMatch == null || closeMatch.range.first < openMatch.range.first)) {
+        if (closeMatch != null && (openMatch == null || closeMatch.range.first > openMatch.range.first || closeMatch.range.first < openMatch.range.first)) {
             val afterClose = raw.substring(closeMatch.range.last + 1)
             return stripAnyThinkBlocks(afterClose)
         }
-        return stripAnyThinkBlocks(raw)
+        val stripped = stripAnyThinkBlocks(raw)
+        if (streaming && bareThoughtHeaderRegex.containsMatchIn(stripped.replace(specialTokenRegex, "").trimStart()) &&
+            !finalAnswerSplitRegex.containsMatchIn(stripped)
+        ) {
+            val afterHeader = bareThoughtHeaderRegex.replace(stripped.replace(specialTokenRegex, "").trimStart(), "")
+            val paraSplit = afterHeader.indexOf("\n\n")
+            if (paraSplit < 0) return ""
+            val postPara = afterHeader.substring(paraSplit + 2).trimStart()
+            if (postPara.isEmpty() || monologueLineStartRegex.containsMatchIn(postPara)) return ""
+            return postPara
+        }
+        return stripped
     }
 
     private fun stripAnyThinkBlocks(text: String): String {
@@ -808,17 +863,20 @@ object PromptBuilder {
             append(userQuery.trim())
         }
         appendMessage(sb, chatTemplate, "user", userMsg)
+        val sanitizedNotes = thinkingNotes
+            .replace(Regex("<\\|?channel\\|?>\\s*(?:thought|thinking|reasoning|analysis)?|<\\|?\\s*channel\\s*\\|?>|<\\|?turn\\|?>|</?\\s*(?:think|thought|reasoning)\\s*>|<\\|/?thought\\|?>", RegexOption.IGNORE_CASE), "")
+            .trim()
         when (chatTemplate) {
             ChatTemplate.LLAMA3 -> sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
             ChatTemplate.GEMMA4 -> {
                 sb.append("<|turn>model\n")
-                if (thinkingNotes.isNotBlank()) {
-                    sb.append("<|channel>thought\n").append(thinkingNotes.take(1600)).append("<channel|>\n")
+                if (sanitizedNotes.isNotBlank()) {
+                    sb.append("<|channel>thought\n").append(sanitizedNotes.take(1600)).append("<channel|>\n")
                 }
             }
             ChatTemplate.CHATML -> {
                 sb.append("<|im_start|>assistant\n<think>\n")
-                sb.append(thinkingNotes.take(1800))
+                sb.append(sanitizedNotes.take(1800))
                 sb.append("\n</think>\n")
             }
         }

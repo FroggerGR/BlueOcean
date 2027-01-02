@@ -50,7 +50,7 @@ fun AskBarCapsule(
     text: String,
     isGenerating: Boolean,
     isListening: Boolean,
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     onTextChange: (String) -> Unit,
     onToggleMic: () -> Unit,
     onStartVoiceCall: () -> Unit,
@@ -69,7 +69,7 @@ fun AskBarCapsule(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 12.dp)
-            .spatialTiltCard(gyro = gyro, depthMultiplier = 0.8f)
+            .spatialTiltCard(gyroState = gyroState, depthMultiplier = 0.8f)
             .clip(shape)
             .background(
                 Brush.verticalGradient(

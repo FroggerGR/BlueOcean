@@ -47,11 +47,12 @@ half4 main(float2 fragCoord) {
 
 @Composable
 fun AlienGalaxyBackdrop(
-    parallaxX: Float,
-    parallaxY: Float,
+    parallaxX: Float = 0f,
+    parallaxY: Float = 0f,
     activityLevel: Float,
     paused: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    parallaxState: androidx.compose.runtime.State<com.blueocean.ai.ui.motion.GyroParallax>? = null
 ) {
     val timeState = remember { mutableFloatStateOf(0f) }
 
@@ -86,9 +87,11 @@ fun AlienGalaxyBackdrop(
     Canvas(modifier = modifier.fillMaxSize()) {
         val drewShader = if (shader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching {
+                val px = parallaxState?.value?.x ?: parallaxX
+                val py = parallaxState?.value?.y ?: parallaxY
                 shader.setFloatUniform("uRes", size.width.coerceAtLeast(1f), size.height.coerceAtLeast(1f))
                 shader.setFloatUniform("uTime", timeState.floatValue)
-                shader.setFloatUniform("uParallax", parallaxX, parallaxY)
+                shader.setFloatUniform("uParallax", px, py)
                 shader.setFloatUniform("uActivity", activityLevel.coerceIn(0f, 1f))
                 drawRect(brush = ShaderBrush(shader))
                 true

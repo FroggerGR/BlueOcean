@@ -120,7 +120,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
     val state by viewModel.uiState.collectAsState()
     val voiceState by viewModel.voiceState.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
-    val gyro by rememberGyroParallax(enabled = !state.thermalBand.pauseAmbientShader)
+    val gyroState = rememberGyroParallax(enabled = !state.thermalBand.pauseAmbientShader)
     val listState = rememberLazyListState()
     val isOverlayOpen = state.showControlPanel || state.showImportMemoriesSheet || state.peekedSource != null || state.peekedPhoto != null || (voiceState.isVoiceCallActive && !state.isVoiceCallMinimized)
     val isBusy = state.isInitializingModel || state.isGenerating || (state.activeProject?.isRunning == true)
@@ -313,17 +313,16 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
     Box(modifier = Modifier.fillMaxSize().background(BlueOceanColors.VoidBlack)) {
         // Plane 0: AGSL Alien Galaxy Nebula + Pelagic Bottom Horizon Glow
         AlienGalaxyBackdrop(
-            parallaxX = gyro.x,
-            parallaxY = gyro.y,
             activityLevel = if (isBusy || voiceState.isListening || voiceState.isSpeaking) 1.0f else 0.15f,
-            paused = state.thermalBand.pauseAmbientShader
+            paused = state.thermalBand.pauseAmbientShader,
+            parallaxState = gyroState
         )
 
         // Plane 1: True Full-Screen Reading Canvas (cutout-safe, edge-to-edge)
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .spatialDepthRecede(receded = isOverlayOpen, gyro = gyro)
+                .spatialDepthRecede(receded = isOverlayOpen, gyroState = gyroState)
                 .displayCutoutPadding()
                 .navigationBarsPadding()
                 .imePadding()
@@ -571,7 +570,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                 Spacer(Modifier.height(10.dp))
                                 SourceCardStrip(
                                     sources = entry.sources,
-                                    gyro = gyro,
+                                    gyroState = gyroState,
                                     onSelectSource = { viewModel.peekSource(it) }
                                 )
                             }
@@ -580,7 +579,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                                 Spacer(Modifier.height(10.dp))
                                 OnlinePhotoGallery(
                                     photos = entryPhotos,
-                                    gyro = gyro,
+                                    gyroState = gyroState,
                                     onTapPhoto = { viewModel.peekPhoto(it) }
                                 )
                             }
@@ -595,7 +594,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                             RichMarkdownAnswer(
                                 text = cleanedAnswerText.ifBlank { if (entry.isStreaming) "…" else "" },
                                 sources = entry.sources,
-                                gyro = gyro,
+                                gyroState = gyroState,
                                 onSelectSource = { viewModel.peekSource(it) },
                                 onTapPhoto = { viewModel.peekPhoto(it) }
                             )
@@ -831,7 +830,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 text = state.inputText,
                 isGenerating = state.isGenerating,
                 isListening = voiceState.isListening && !voiceState.isVoiceCallActive,
-                gyro = gyro,
+                gyroState = gyroState,
                 hasAttachment = state.attachedImageUri != null,
                 onToggleAttachMenu = { showAttachMenu = !showAttachMenu },
                 onTextChange = viewModel::onInputChange,
@@ -875,7 +874,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 contentAlignment = Alignment.Center
             ) {
                 SpatialControlPanel(
-                    gyro = gyro,
+                    gyroState = gyroState,
                     hardwareProfile = state.hardwareProfile,
                     thermalBand = state.thermalBand,
                     thinkingLevel = state.thinkingLevel,
@@ -956,7 +955,10 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                     onGithubTokenChange = viewModel::setGithubUpdateToken,
                     onCheckForUpdates = viewModel::checkForUpdatesNow,
                     onClose = { viewModel.setShowControlPanel(false) },
-                    modifier = Modifier.clickable(enabled = false) {}
+                    modifier = Modifier.clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null
+                    ) {}
                 )
             }
         }
@@ -980,7 +982,10 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                     prefillText = state.prefillImportText,
                     onImport = viewModel::importMemoriesBatch,
                     onDismiss = viewModel::closeImportMemoriesSheet,
-                    modifier = Modifier.clickable(enabled = false) {}
+                    modifier = Modifier.clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null
+                    ) {}
                 )
             }
         }
@@ -1002,7 +1007,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 ) {
                     CitationPrismPeek(
                         source = src,
-                        gyro = gyro,
+                        gyroState = gyroState,
                         onDismiss = { viewModel.peekSource(null) }
                     )
                 }
@@ -1026,7 +1031,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 ) {
                     OnlinePhotoLightbox(
                         photo = photo,
-                        gyro = gyro,
+                        gyroState = gyroState,
                         onDismiss = { viewModel.peekPhoto(null) }
                     )
                 }
@@ -1057,7 +1062,7 @@ fun BlueOceanScreen(viewModel: BlueOceanViewModel) {
                 previewSources = latestSources,
                 swarmWorkers = state.activeSwarmWorkers,
                 previewCanvas = latestEntry?.canvasPayload,
-                gyro = gyro,
+                gyroState = gyroState,
                 savedArtifactPaths = state.savedArtifactPaths,
                 isCameraEnabled = state.isVoiceCallCameraEnabled,
                 liveCameraVisionSummary = state.liveCallVisionSummary,
@@ -1228,56 +1233,6 @@ private fun DownloadableArtifactCard(
         }
     }
 }
-
-@Composable
-private fun CitedAnswerText(
-    answer: String,
-    sources: List<WebSource>,
-    onCitationTap: (WebSource) -> Unit
-) {
-    val byIndex = sources.associateBy { it.index }
-    val regex = Regex("\\[(\\d{1,2})]")
-    val annotated = buildAnnotatedString {
-        var cursor = 0
-        for (m in regex.findAll(answer)) {
-            if (m.range.first > cursor) {
-                append(answer.substring(cursor, m.range.first))
-            }
-            val idx = m.groupValues[1].toIntOrNull()
-            val src = if (idx != null) byIndex[idx] else null
-            if (src != null) {
-                withLink(
-                    LinkAnnotation.Clickable(
-                        tag = "cite_$idx",
-                        linkInteractionListener = { onCitationTap(src) }
-                    )
-                ) {
-                    withStyle(
-                        SpanStyle(
-                            color = BlueOceanColors.StarlightCyan,
-                            fontWeight = FontWeight.SemiBold,
-                            background = Color(0x2A0EA5E9)
-                        )
-                    ) {
-                        append(" [$idx] ")
-                    }
-                }
-            } else {
-                append(m.value)
-            }
-            cursor = m.range.last + 1
-        }
-        if (cursor < answer.length) {
-            append(answer.substring(cursor))
-        }
-    }
-
-    Text(
-        text = annotated,
-        style = MaterialTheme.typography.bodyLarge
-    )
-}
-
 
 @Composable
 private fun MessageActionChip(label: String, onClick: () -> Unit) {

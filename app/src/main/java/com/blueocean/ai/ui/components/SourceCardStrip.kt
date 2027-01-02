@@ -42,7 +42,7 @@ import com.blueocean.ai.ui.theme.BlueOceanColors
 @Composable
 fun SourceCardStrip(
     sources: List<WebSource>,
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     onSelectSource: (WebSource) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -58,7 +58,7 @@ fun SourceCardStrip(
             Column(
                 modifier = Modifier
                     .width(164.dp)
-                    .spatialTiltCard(gyro = gyro, depthMultiplier = 1.0f, onClick = { onSelectSource(src) })
+                    .spatialTiltCard(gyroState = gyroState, depthMultiplier = 1.0f, onClick = { onSelectSource(src) })
                     .clip(shape)
                     .background(
                         Brush.verticalGradient(
@@ -123,7 +123,7 @@ fun SourceCardStrip(
 @Composable
 fun CitationPrismPeek(
     source: WebSource,
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -132,7 +132,7 @@ fun CitationPrismPeek(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp)
-            .spatialTiltCard(gyro = gyro, depthMultiplier = 1.5f, onClick = onDismiss)
+            .spatialTiltCard(gyroState = gyroState, depthMultiplier = 1.5f, onClick = onDismiss)
             .clip(shape)
             .background(
                 Brush.verticalGradient(

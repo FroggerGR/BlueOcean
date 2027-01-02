@@ -16,12 +16,20 @@ object KokoroTextNormalizer {
 
     private val zeroWidthRegex = Regex("[\\u200B-\\u200D\\uFEFF\\u00AD]")
     private val whitespaceRegex = Regex("\\s+")
+    private val markdownLinkRegex = Regex("\\[([^\\]]+)]\\(https?://[^\\s)]+\\)")
+    private val dollarAmountRegex = Regex("\\$(\\d+(?:\\.\\d+)?)")
+    private val fahrenheitRegex = Regex("(\\d)\\s*°\\s*F\\b")
+    private val celsiusRegex = Regex("(\\d)\\s*°\\s*C\\b")
+    private val percentRegex = Regex("(\\d)%")
+    private val wordAmpersandRegex = Regex("(?<=\\w)&(?=\\w)")
+    private val markdownSymbolRegex = Regex("[*_`~#]")
+    private val spaceBeforePunctRegex = Regex(" ([.,?!;:])")
 
     fun normalizeForTts(raw: String): String {
         if (raw.isBlank()) return ""
         var s = raw
             .replace(zeroWidthRegex, "")
-            .replace(Regex("\\[([^\\]]+)]\\(https?://[^\\s)]+\\)"), "$1")
+            .replace(markdownLinkRegex, "$1")
             .replace('\u2018', '\'')
             .replace('\u2019', '\'')
             .replace('\u201C', '"')
@@ -31,18 +39,18 @@ object KokoroTextNormalizer {
             .replace("\u2013", ", ")
             .replace("→", " to ")
             .replace("•", " ")
-            .replace(Regex("\\$(\\d+(?:\\.\\d+)?)"), "$1 dollars")
-            .replace(Regex("(\\d)\\s*°\\s*F\\b"), "$1 degrees Fahrenheit")
-            .replace(Regex("(\\d)\\s*°\\s*C\\b"), "$1 degrees Celsius")
+            .replace(dollarAmountRegex, "$1 dollars")
+            .replace(fahrenheitRegex, "$1 degrees Fahrenheit")
+            .replace(celsiusRegex, "$1 degrees Celsius")
             .replace("°", " degrees ")
-            .replace(Regex("(\\d)%"), "$1 percent")
+            .replace(percentRegex, "$1 percent")
             .replace(" & ", " and ")
-            .replace(Regex("(?<=\\w)&(?=\\w)"), " and ")
+            .replace(wordAmpersandRegex, " and ")
             .replace(" = ", " equals ")
             .replace(" + ", " plus ")
-            .replace(Regex("[*_`~#]"), "")
+            .replace(markdownSymbolRegex, "")
             .replace(whitespaceRegex, " ")
-            .replace(Regex(" ([.,?!;:])"), "$1")
+            .replace(spaceBeforePunctRegex, "$1")
             .trim()
         // Strip leading stray punctuation left by removed markdown
         s = s.trimStart(',', ';', ':', '-')
@@ -107,6 +115,7 @@ class VoiceSpeechSegmenter {
         )
         private val TRAILING_CLOSERS = setOf('"', '\'', ')', ']')
         private val WORD_TOKEN_REGEX = Regex("[\\p{L}\\p{N}]+")
+        private val SEGMENT_WHITESPACE_REGEX = Regex("\\s+")
     }
 
     private val emitted = mutableListOf<String>()
@@ -130,7 +139,7 @@ class VoiceSpeechSegmenter {
             val tail = sanitizedVisibleWithParagraphs.substring(rawConsumedIndex)
             val split = findNextBoundary(tail, allowEarlyFirstClause = emitted.isEmpty()) ?: break
             val rawCandidate = tail.substring(0, split.endExclusive)
-                .replace(Regex("\\s+"), " ")
+                .replace(SEGMENT_WHITESPACE_REGEX, " ")
                 .trim()
             val sliceStart = rawConsumedIndex
             rawConsumedIndex += split.consumeLength
@@ -156,7 +165,7 @@ class VoiceSpeechSegmenter {
         val ready = drainReady(sanitizedFinalWithParagraphs).toMutableList()
         val start = rawConsumedIndex.coerceIn(0, sanitizedFinalWithParagraphs.length)
         val remainder = sanitizedFinalWithParagraphs.substring(start)
-            .replace(Regex("\\s+"), " ")
+            .replace(SEGMENT_WHITESPACE_REGEX, " ")
             .trim()
         rawConsumedIndex = sanitizedFinalWithParagraphs.length
         if (remainder.isNotBlank()) {

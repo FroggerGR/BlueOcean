@@ -348,24 +348,37 @@ object DeviceToolsEngine {
                 missingPermission = Manifest.permission.READ_MEDIA_IMAGES
             )
         }
-        val targetUri: Uri? = uriString.trim().takeIf { it.startsWith("content://") }?.let { Uri.parse(it) }
-            ?: findMostRecentPhotoUri(context, queryFallback)
+        val targetUri = (uriString.trim().takeIf { it.startsWith("content://") }?.let { Uri.parse(it) }
+            ?: findMostRecentPhotoUri(context, queryFallback))
+            ?: return@withContext DeviceToolResult("No photo found to inspect.")
+        inspectTargetUri(context, targetUri, useMediaLocation = true, includeUri = true, maxOcrChars = 1200)
+    }
 
-        if (targetUri == null) {
-            return@withContext DeviceToolResult("No photo found to inspect.")
-        }
+    /**
+     * Directly inspects a user-picked or camera-captured image Uri (Android Photo Picker / FileProvider)
+     * without requiring broad READ_MEDIA_IMAGES permission. Runs 100% on-device Exif + ML Kit OCR + Labeling.
+     */
+    suspend fun inspectPhotoUri(context: Context, targetUri: Uri): DeviceToolResult = withContext(Dispatchers.IO) {
+        inspectTargetUri(context, targetUri, useMediaLocation = false, includeUri = false, maxOcrChars = 1500)
+    }
 
-        // 1. Read EXIF metadata (safe setRequireOriginal fallback for GPS)
+    private suspend fun inspectTargetUri(
+        context: Context,
+        targetUri: Uri,
+        useMediaLocation: Boolean,
+        includeUri: Boolean,
+        maxOcrChars: Int
+    ): DeviceToolResult {
         val exifSummary = runCatching {
-            val exifUri = try {
-                if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-                    MediaStore.setRequireOriginal(targetUri)
-                } else {
+            val exifUri = if (useMediaLocation) {
+                try {
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                        MediaStore.setRequireOriginal(targetUri)
+                    } else targetUri
+                } catch (_: UnsupportedOperationException) {
                     targetUri
                 }
-            } catch (_: UnsupportedOperationException) {
-                targetUri
-            }
+            } else targetUri
             context.contentResolver.openInputStream(exifUri)?.use { stream ->
                 val exif = ExifInterface(stream)
                 val dt = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
@@ -375,79 +388,25 @@ object DeviceToolsEngine {
                 val latLong = exif.latLong
                 buildString {
                     if (!dt.isNullOrBlank()) append("Captured: $dt\n")
-                    if (make.isNotBlank() || model.isNotBlank()) append("Camera: $make $model\n".trim() + "\n")
-                    if (latLong != null) {
-                        append(String.format(Locale.US, "GPS: %.5f, %.5f\n", latLong[0], latLong[1]))
-                    }
-                }
-            }.orEmpty()
-        }.getOrDefault("")
-
-        // 2. Decode downscaled bitmap (<= 1024px) for fast, low-RAM on-device ML Kit OCR + Labeling
-        val bitmap = decodeDownscaledBitmap(context, targetUri, maxDim = 1024)
-            ?: return@withContext DeviceToolResult("Could not decode image at $targetUri.")
-
-        return@withContext try {
-            val inputImage = InputImage.fromBitmap(bitmap, 0)
-            val ocrText = runMlKitOcr(inputImage)
-            val labels = runMlKitLabels(inputImage)
-
-            val summary = buildString {
-                append("Photo URI: $targetUri\n")
-                if (exifSummary.isNotBlank()) append(exifSummary)
-                if (labels.isNotEmpty()) {
-                    append("Detected Objects/Scenes: ${labels.joinToString(", ")}\n")
-                }
-                if (ocrText.isNotBlank()) {
-                    append("Extracted Text (OCR):\n${ocrText.take(1200)}")
-                } else {
-                    append("Extracted Text (OCR): (no readable text detected)")
-                }
-            }.trim()
-            DeviceToolResult(summary)
-        } finally {
-            if (!bitmap.isRecycled) bitmap.recycle()
-        }
-    }
-
-    /**
-     * Directly inspects a user-picked or camera-captured image Uri (Android Photo Picker / FileProvider)
-     * without requiring broad READ_MEDIA_IMAGES permission. Runs 100% on-device Exif + ML Kit OCR + Labeling.
-     */
-    suspend fun inspectPhotoUri(context: Context, targetUri: Uri): DeviceToolResult = withContext(Dispatchers.IO) {
-        val exifSummary = runCatching {
-            context.contentResolver.openInputStream(targetUri)?.use { stream ->
-                val exif = ExifInterface(stream)
-                val dt = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
-                    ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
-                val make = exif.getAttribute(ExifInterface.TAG_MAKE).orEmpty()
-                val model = exif.getAttribute(ExifInterface.TAG_MODEL).orEmpty()
-                val latLong = exif.latLong
-                buildString {
-                    if (!dt.isNullOrBlank()) append("Captured: $dt\n")
                     if (make.isNotBlank() || model.isNotBlank()) append("Camera: $make $model".trim() + "\n")
-                    if (latLong != null) {
-                        append(String.format(Locale.US, "GPS: %.5f, %.5f\n", latLong[0], latLong[1]))
-                    }
+                    if (latLong != null) append(String.format(Locale.US, "GPS: %.5f, %.5f\n", latLong[0], latLong[1]))
                 }
             }.orEmpty()
         }.getOrDefault("")
 
         val bitmap = decodeDownscaledBitmap(context, targetUri, maxDim = 1024)
-            ?: return@withContext DeviceToolResult("Could not decode attached image.")
+            ?: return DeviceToolResult(if (includeUri) "Could not decode image at $targetUri." else "Could not decode attached image.")
 
-        return@withContext try {
+        return try {
             val inputImage = InputImage.fromBitmap(bitmap, 0)
             val ocrText = runMlKitOcr(inputImage)
             val labels = runMlKitLabels(inputImage)
-
             val summary = buildString {
+                if (includeUri) append("Photo URI: $targetUri\n")
                 if (exifSummary.isNotBlank()) append(exifSummary)
-                if (labels.isNotEmpty()) {
-                    append("Detected Objects/Scenes: ${labels.joinToString(", ")}\n")
-                }
+                if (labels.isNotEmpty()) append("Detected Objects/Scenes: ${labels.joinToString(", ")}\n")
                 if (ocrText.isNotBlank()) {
-                    append("Extracted Text (OCR):\n${ocrText.take(1500)}")
+                    append("Extracted Text (OCR):\n${ocrText.take(maxOcrChars)}")
                 } else {
                     append("Extracted Text (OCR): (no readable text detected)")
                 }
@@ -564,6 +523,9 @@ object DeviceToolsEngine {
             CalendarContract.Instances.ALL_DAY
         )
         val df = SimpleDateFormat("EEE MMM d, h:mm a", Locale.US)
+        val allDayDf = SimpleDateFormat("EEE MMM d (All day)", Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }
         val qLower = query.trim().lowercase(Locale.US)
         val events = mutableListOf<String>()
 
@@ -587,7 +549,7 @@ object DeviceToolsEngine {
                     if (qLower.isNotBlank() && !title.lowercase(Locale.US).contains(qLower) && !loc.lowercase(Locale.US).contains(qLower)) {
                         continue
                     }
-                    val timeStr = if (allDay) SimpleDateFormat("EEE MMM d (All day)", Locale.US).format(Date(begin)) else df.format(Date(begin))
+                    val timeStr = if (allDay) allDayDf.format(Date(begin)) else df.format(Date(begin))
                     val locPart = if (loc.isNotBlank()) " @ $loc" else ""
                     events += "- $timeStr: $title$locPart"
                 }
@@ -619,59 +581,62 @@ object DeviceToolsEngine {
         }
         val byLookup = linkedMapOf<String, MutableList<String>>()
         val names = HashMap<String, String>()
+        val likeArg = "%${query.trim()}%"
 
-        runCatching {
+        fun scanContactField(
+            uri: Uri,
+            keyColName: String,
+            nameColName: String,
+            valueColName: String,
+            prefix: String,
+            sortOrder: String?,
+            maxContacts: Int
+        ) {
+            val selection = "$nameColName LIKE ? OR $valueColName LIKE ?"
+            val args = arrayOf(likeArg, likeArg)
             context.contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                arrayOf(
-                    ContactsContract.CommonDataKinds.Phone.LOOKUP_KEY,
-                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                    ContactsContract.CommonDataKinds.Phone.NUMBER
-                ),
-                null,
-                null,
-                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
+                uri,
+                arrayOf(keyColName, nameColName, valueColName),
+                selection,
+                args,
+                sortOrder
             )?.use { c ->
-                val keyCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.LOOKUP_KEY)
-                val nameCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-                val numCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                while (c.moveToNext() && byLookup.size < 10) {
+                val keyCol = c.getColumnIndexOrThrow(keyColName)
+                val nameCol = c.getColumnIndexOrThrow(nameColName)
+                val valCol = c.getColumnIndexOrThrow(valueColName)
+                while (c.moveToNext() && byLookup.size < maxContacts) {
                     val name = c.getString(nameCol).orEmpty()
-                    val num = c.getString(numCol).orEmpty()
-                    if (name.lowercase(Locale.US).contains(q) || num.contains(q)) {
-                        val key = c.getString(keyCol).orEmpty().ifBlank { name }
-                        names[key] = name
-                        val list = byLookup.getOrPut(key) { mutableListOf() }
-                        if (num.isNotBlank() && "Phone: $num" !in list) list += "Phone: $num"
-                    }
-                }
-            }
-
-            context.contentResolver.query(
-                ContactsContract.CommonDataKinds.Email.CONTENT_URI,
-                arrayOf(
-                    ContactsContract.CommonDataKinds.Email.LOOKUP_KEY,
-                    ContactsContract.CommonDataKinds.Email.DISPLAY_NAME,
-                    ContactsContract.CommonDataKinds.Email.ADDRESS
-                ),
-                null,
-                null,
-                null
-            )?.use { c ->
-                val keyCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Email.LOOKUP_KEY)
-                val nameCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Email.DISPLAY_NAME)
-                val mailCol = c.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Email.ADDRESS)
-                while (c.moveToNext() && byLookup.size < 12) {
-                    val name = c.getString(nameCol).orEmpty()
-                    val mail = c.getString(mailCol).orEmpty()
-                    if (name.lowercase(Locale.US).contains(q) || mail.lowercase(Locale.US).contains(q)) {
+                    val v = c.getString(valCol).orEmpty()
+                    if (name.lowercase(Locale.US).contains(q) || v.lowercase(Locale.US).contains(q)) {
                         val key = c.getString(keyCol).orEmpty().ifBlank { name }
                         names.putIfAbsent(key, name)
                         val list = byLookup.getOrPut(key) { mutableListOf() }
-                        if (mail.isNotBlank() && "Email: $mail" !in list) list += "Email: $mail"
+                        val entry = "$prefix$v"
+                        if (v.isNotBlank() && entry !in list) list += entry
                     }
                 }
             }
+        }
+
+        runCatching {
+            scanContactField(
+                uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                keyColName = ContactsContract.CommonDataKinds.Phone.LOOKUP_KEY,
+                nameColName = ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                valueColName = ContactsContract.CommonDataKinds.Phone.NUMBER,
+                prefix = "Phone: ",
+                sortOrder = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC",
+                maxContacts = 10
+            )
+            scanContactField(
+                uri = ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+                keyColName = ContactsContract.CommonDataKinds.Email.LOOKUP_KEY,
+                nameColName = ContactsContract.CommonDataKinds.Email.DISPLAY_NAME,
+                valueColName = ContactsContract.CommonDataKinds.Email.ADDRESS,
+                prefix = "Email: ",
+                sortOrder = null,
+                maxContacts = 12
+            )
         }.onFailure { err ->
             return@withContext DeviceToolResult("Unable to read contacts: ${err.message}")
         }

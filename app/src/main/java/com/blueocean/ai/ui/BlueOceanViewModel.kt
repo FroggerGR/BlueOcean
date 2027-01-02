@@ -301,26 +301,36 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun buildCurrentMemoriesBlock(query: String): String {
+    private fun buildCurrentMemoriesBlock(query: String, deferUsageTracking: Boolean = true): String {
         if (!_uiState.value.isMemoryEnabled) return ""
         return runCatching {
             val all = db.listMemories()
             if (all.isEmpty()) return ""
             val (block, usedIds) = MemoryManager.buildMemoriesPromptBlock(all, query, BlueOceanCoreRuntime.loadedContextTokens)
-            if (usedIds.isNotEmpty()) db.recordMemoryUsage(usedIds)
+            if (usedIds.isNotEmpty()) {
+                if (deferUsageTracking) {
+                    pendingMemoryUsageIds.addAll(usedIds)
+                } else {
+                    db.recordMemoryUsage(usedIds)
+                }
+            }
             block
         }.getOrDefault("")
     }
 
-    private fun refreshStateFromDb() {
+    private fun refreshStateFromDb(includeModels: Boolean = true) {
         runCatching {
-            val installed = ModelCatalog.allModels.filter { installer.isInstalled(it) }.map { it.id }.toSet()
+            val installed = if (includeModels) {
+                ModelCatalog.allModels.filter { installer.isInstalled(it) }.map { it.id }.toSet()
+            } else {
+                null
+            }
             val tasks = db.listTasks()
             val threads = db.listThreads()
             val memories = db.listMemories()
             _uiState.update {
                 it.copy(
-                    installedModelIds = installed,
+                    installedModelIds = installed ?: it.installedModelIds,
                     tasks = tasks,
                     threads = threads,
                     memories = memories,
@@ -542,16 +552,21 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
     private var chatPrewarmJob: kotlinx.coroutines.Job? = null
     private var shadowPrefillJob: kotlinx.coroutines.Job? = null
+    private val pendingMemoryUsageIds = java.util.Collections.synchronizedSet(LinkedHashSet<Long>())
 
     private fun kvSnapshotFileFor(
         modelId: String,
         mode: SessionMode,
+        thinkingLevel: ThinkingLevel,
         includeScreen: Boolean,
         enableMemory: Boolean,
         persona: String
     ): java.io.File {
         val dir = java.io.File(appContext.cacheDir, "kv_snapshots").apply { mkdirs() }
-        val key = "${modelId}_${mode.name}_${includeScreen}_${enableMemory}_${persona.hashCode()}_v260"
+        val gpuLayers = llamaBridge.activeGpuLayers()
+        val ctx = BlueOceanCoreRuntime.loadedContextTokens
+        val ver = com.blueocean.ai.BuildConfig.VERSION_CODE
+        val key = "${modelId}_${mode.name}_${thinkingLevel.name}_g${gpuLayers}_c${ctx}_v${ver}_${includeScreen}_${enableMemory}_${persona.hashCode()}"
             .replace(Regex("[^a-zA-Z0-9._-]"), "_")
         return java.io.File(dir, "$key.kvstate")
     }
@@ -581,13 +596,17 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val snapFile = kvSnapshotFileFor(
                 modelId = st.activeModelId,
                 mode = st.sessionMode,
+                thinkingLevel = st.thinkingLevel,
                 includeScreen = includeScreen,
                 enableMemory = st.isMemoryEnabled,
                 persona = st.customPersona
             )
             runCatching {
                 BlueOceanCoreRuntime.withBackgroundLock {
-                    if (!_uiState.value.isGenerating && !voiceState.value.isVoiceCallActive) {
+                    val stillIdle = !_uiState.value.isGenerating &&
+                        !voiceState.value.isVoiceCallActive &&
+                        BlueOceanCoreRuntime.waitingInteractiveCount.get() == 0
+                    if (stillIdle) {
                         val restored = if (snapFile.exists() && snapFile.length() > 1024L) {
                             llamaBridge.loadKvState(snapFile.absolutePath)
                         } else {
@@ -595,7 +614,11 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                         if (restored <= 0) {
                             val warmed = llamaBridge.warmupPrefix(prefix)
-                            if (warmed > 0) {
+                            if (warmed > 0 &&
+                                !_uiState.value.isGenerating &&
+                                !voiceState.value.isVoiceCallActive &&
+                                BlueOceanCoreRuntime.waitingInteractiveCount.get() == 0
+                            ) {
                                 llamaBridge.saveKvState(snapFile.absolutePath)
                             }
                         }
@@ -606,17 +629,25 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     /**
-     * Shadow / incremental prefill while the user types: after a 300 ms pause on drafts >= 12 chars,
-     * pre-evaluates the growing user prompt into KV memory so Send feels instantaneous.
+     * Shadow / incremental prefill while the user types: ONLY pre-evaluates on clean Turn 1 when
+     * no conversation history, memories, or learned skills alter the prefix — avoiding KV eviction
+     * on follow-up turns while accelerating cold first-turn Send.
      */
     fun onDraftInputChanged(draftText: String) {
         shadowPrefillJob?.cancel()
         val trimmed = draftText.trim()
         if (trimmed.length < 12) return
+        val snap = _uiState.value
+        if (snap.entries.isNotEmpty() || snap.memories.isNotEmpty() || snap.isGenerating || voiceState.value.isVoiceCallActive) {
+            return
+        }
         shadowPrefillJob = viewModelScope.launch(Dispatchers.IO) {
-            kotlinx.coroutines.delay(300L)
+            kotlinx.coroutines.delay(320L)
             val st = _uiState.value
-            if (st.isGenerating || voiceState.value.isVoiceCallActive || !llamaBridge.isModelLoaded()) return@launch
+            if (st.entries.isNotEmpty() || st.memories.isNotEmpty() || st.isGenerating || voiceState.value.isVoiceCallActive || !llamaBridge.isModelLoaded()) {
+                return@launch
+            }
+            if (db.listLearnedSkills().isNotEmpty()) return@launch
             val template = PromptBuilder.chatTemplateForModel(st.activeModelId)
             val prefix = PromptBuilder.buildChatWarmupPrefix(
                 thinkingLevel = st.thinkingLevel,
@@ -635,7 +666,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             }
             runCatching {
                 BlueOceanCoreRuntime.withBackgroundLock {
-                    if (!_uiState.value.isGenerating && !voiceState.value.isVoiceCallActive) {
+                    if (!_uiState.value.isGenerating && !voiceState.value.isVoiceCallActive && BlueOceanCoreRuntime.waitingInteractiveCount.get() == 0) {
                         llamaBridge.warmupPrefix(shadowPrompt)
                     }
                 }
@@ -1024,6 +1055,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun submitVoiceCallTurn(spokenQuery: String) {
+        shadowPrefillJob?.cancel()
+        chatPrewarmJob?.cancel()
         if (interactiveGenJob?.isActive == true) {
             stopInteractiveGeneration()
         }
@@ -1058,7 +1091,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             val taskIds = NeonAgentOrchestrator.buildGauntletSteps(parsedCmd.objective, parsedCmd.maxCycles).map { step ->
                 db.insertTask(step.title, step.role, step.initialStatus, 0.15f)
             }
-            refreshStateFromDb()
+            refreshStateFromDb(includeModels = false)
             launchBackgroundGauntletProject(threadId, entryId, spokenQuery, parsedCmd.objective, parsedCmd.maxCycles, taskIds)
             speakInstantConfirmation(
                 spokenQuery,
@@ -1101,6 +1134,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         )
+        voiceEngine.armInterruptListeningForThinking()
 
         interactiveGenJob = viewModelScope.launch(Dispatchers.IO) {
             var threadId = _uiState.value.activeThreadId ?: 0L
@@ -1150,7 +1184,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
             val voiceTemplate = PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId)
             val allowVoiceTools = true
-            val voiceMemoriesBlock = buildCurrentMemoriesBlock(spokenQuery)
+            val voiceMemoriesBlock = buildCurrentMemoriesBlock(spokenQuery, deferUsageTracking = true)
             val liveCamCtx = if (_uiState.value.isVoiceCallCameraEnabled && _uiState.value.liveCallVisionSummary.isNotBlank()) {
                 "Live Phone Camera Feed (what the user is pointing their camera at right now):\n" + _uiState.value.liveCallVisionSummary
             } else ""
@@ -1357,58 +1391,51 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
 
-            // Recovery pass if thinking/tools left blank visible text
+            // Recovery pass if thinking/tools left blank visible text (never leak raw private thinking)
             var recoveredText = pass.frontendText
             if (recoveredText.isBlank() && !interactiveCancelled) {
-                val loose = ResponseCleaner.extractLooseFallback(pass.rawText, thinkingPreOpened = voiceThinkPreOpened)
-                if (loose.isNotBlank()) {
-                    recoveredText = loose
-                } else {
-                    val notes = ResponseCleaner.extractBackendThinking(pass.rawText, thinkingPreOpened = voiceThinkPreOpened)
-                    val synthPrompt = if (notes.isNotBlank()) {
-                        PromptBuilder.buildThinkingToAnswerPrompt(
-                            userQuery = spokenQuery,
-                            thinkingNotes = notes,
-                            sourcesBlock = activeWebCtx.sourcesBlock,
-                            searchFailed = activeWebCtx.searchFailed,
-                            isVoiceCall = true,
-                            chatTemplate = voiceTemplate
-                        )
-                    } else {
-                        PromptBuilder.buildChatPrompt(
-                            userQuery = spokenQuery,
-                            thinkingLevel = ThinkingLevel.OFF,
-                            sessionMode = SessionMode.CHAT,
-                            sourcesBlock = activeWebCtx.sourcesBlock,
-                            learnedSkillsBlock = learnedSkills,
-                            historyTurns = historyTurns,
-                            isVoiceCall = true,
-                            screenContext = liveCamCtx,
-                            searchFailed = activeWebCtx.searchFailed,
-                            activeProjectSummary = projSummary,
-                            chatTemplate = voiceTemplate,
-                            enableTools = false,
-                            customPersona = state.customPersona,
-                            memoriesBlock = voiceMemoriesBlock
-                        )
-                    }
-                    segmenter.reset()
-                    pass = streamSinglePass(
-                        prompt = synthPrompt,
-                        maxTokens = 380,
-                        temperature = voiceTemp,
-                        topP = voiceTopP,
-                        topK = voiceTopK,
-                        thinkingPreOpened = false,
-                        entryId = entryId,
-                        statusPrefix = "Voice Call",
-                        isBackgroundProject = false,
-                        onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
+                val notes = ResponseCleaner.extractBackendThinking(pass.rawText, thinkingPreOpened = voiceThinkPreOpened)
+                val synthPrompt = if (notes.isNotBlank()) {
+                    PromptBuilder.buildThinkingToAnswerPrompt(
+                        userQuery = spokenQuery,
+                        thinkingNotes = notes,
+                        sourcesBlock = activeWebCtx.sourcesBlock,
+                        searchFailed = activeWebCtx.searchFailed,
+                        isVoiceCall = true,
+                        chatTemplate = voiceTemplate
                     )
-                    recoveredText = pass.frontendText.ifBlank {
-                        ResponseCleaner.extractLooseFallback(pass.rawText, thinkingPreOpened = false)
-                    }
+                } else {
+                    PromptBuilder.buildChatPrompt(
+                        userQuery = spokenQuery,
+                        thinkingLevel = ThinkingLevel.OFF,
+                        sessionMode = SessionMode.CHAT,
+                        sourcesBlock = activeWebCtx.sourcesBlock,
+                        learnedSkillsBlock = learnedSkills,
+                        historyTurns = historyTurns,
+                        isVoiceCall = true,
+                        screenContext = liveCamCtx,
+                        searchFailed = activeWebCtx.searchFailed,
+                        activeProjectSummary = projSummary,
+                        chatTemplate = voiceTemplate,
+                        enableTools = false,
+                        customPersona = state.customPersona,
+                        memoriesBlock = voiceMemoriesBlock
+                    )
                 }
+                segmenter.reset()
+                pass = streamSinglePass(
+                    prompt = synthPrompt,
+                    maxTokens = 380,
+                    temperature = voiceTemp,
+                    topP = voiceTopP,
+                    topK = voiceTopK,
+                    thinkingPreOpened = false,
+                    entryId = entryId,
+                    statusPrefix = "Voice Call",
+                    isBackgroundProject = false,
+                    onVisibleProgress = { visibleNow -> enqueueReadySentences(visibleNow) }
+                )
+                recoveredText = pass.frontendText
             }
 
             val verifiedAnswer = if (activeWebCtx.sources.isNotEmpty()) {
@@ -1786,10 +1813,21 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun stopInteractiveGeneration() {
         interactiveCancelled = true
+        shadowPrefillJob?.cancel()
         if (BlueOceanCoreRuntime.activeInferenceOwner == com.blueocean.ai.engine.InferenceOwner.INTERACTIVE) {
             llamaBridge.cancel()
         }
         interactiveGenJob?.cancel()
+        val hasChatSwarm = _uiState.value.entries.any {
+            it.isStreaming && it.swarmWorkers.isNotEmpty() && it.id != _uiState.value.activeProject?.entryId
+        }
+        if (hasChatSwarm) {
+            backgroundCancelled = true
+            if (BlueOceanCoreRuntime.activeInferenceOwner == com.blueocean.ai.engine.InferenceOwner.BACKGROUND_PROJECT) {
+                llamaBridge.cancel()
+            }
+            backgroundProjectJob?.cancel()
+        }
         _uiState.update { state ->
             state.copy(
                 isGenerating = false,
@@ -1837,6 +1875,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val attachedAnalysis = stateSnap.attachedImageAnalysis
         val rawInput = stateSnap.inputText.trim()
         if ((rawInput.isEmpty() && attachedUri == null) || stateSnap.isGenerating) return
+        shadowPrefillJob?.cancel()
+        chatPrewarmJob?.cancel()
         val raw = rawInput.ifEmpty { "Analyze this image and describe what you see, including any readable text." }
         if (attachedUri != null) clearAttachedImage()
         if (voiceState.value.isListening) voiceEngine.stopListening()
@@ -2057,7 +2097,12 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         runCatching {
-            BlueOceanCoreRuntime.ensureModelLoaded(appContext) { prog ->
+            BlueOceanCoreRuntime.ensureModelLoaded(
+                context = appContext,
+                preferredModelId = activeModelId,
+                requestedContextTokens = computeTargetContextTokens(),
+                interactive = !isBackgroundProject
+            ) { prog ->
                 _uiState.update { it.copy(downloadProgress = prog, initStatusText = prog.stage) }
             }
             _uiState.update { it.copy(downloadProgress = null) }
@@ -2077,6 +2122,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             return@collect
                         }
                         if (ev.piece.isNotEmpty() && !loopAborted && !preempted) {
+                            BlueOceanCoreRuntime.markOpenClInferenceSucceeded()
                             acc.append(ev.piece)
                             tokenCount = ev.tokenIndex
                             lastTps = ev.tokensPerSec
@@ -2269,30 +2315,35 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var wasLoopAborted = pass1.loopAborted && accumulatedFrontend.isNotBlank()
 
         val hasToolCallsInPass1 = ToolCallEngine.parseToolCalls(pass1.rawText).isNotEmpty()
-        if (accumulatedFrontend.isBlank() && !hasToolCallsInPass1 && thinkingPreOpened && !isCancelledCheck()) {
-            val thinkingNotes = ResponseCleaner.extractBackendThinking(pass1.rawText, thinkingPreOpened = true)
-            val synthPrompt = PromptBuilder.buildThinkingToAnswerPrompt(
-                userQuery = userQuery,
-                thinkingNotes = thinkingNotes,
-                sourcesBlock = effectiveSourcesBlock,
-                searchFailed = effectiveSearchFailed,
-                chatTemplate = chatTemplate
-            )
-            val synthPass = streamSinglePass(
-                prompt = synthPrompt,
-                maxTokens = thinkingLevel.maxOutputTokens,
-                temperature = thinkingLevel.temperature,
-                topP = thinkingLevel.topP,
-                topK = thinkingLevel.topK,
-                thinkingPreOpened = false,
-                entryId = entryId,
-                statusPrefix = statusPrefix,
-                isBackgroundProject = isBackgroundProject
-            )
-            accumulatedFrontend = synthPass.frontendText
-            if (synthPass.lastTps > 0.1) lastTps = synthPass.lastTps
-            lastPassTokens = synthPass.tokensGenerated
-            wasLoopAborted = synthPass.loopAborted
+        if (accumulatedFrontend.isBlank() && !hasToolCallsInPass1 && !isCancelledCheck()) {
+            val thinkingNotes = ResponseCleaner.extractBackendThinking(pass1.rawText, thinkingPreOpened = thinkingPreOpened)
+            if (thinkingNotes.isNotBlank() || thinkingPreOpened) {
+                val synthPrompt = PromptBuilder.buildThinkingToAnswerPrompt(
+                    userQuery = userQuery,
+                    thinkingNotes = thinkingNotes,
+                    sourcesBlock = effectiveSourcesBlock,
+                    searchFailed = effectiveSearchFailed,
+                    chatTemplate = chatTemplate
+                )
+                val synthPass = streamSinglePass(
+                    prompt = synthPrompt,
+                    maxTokens = thinkingLevel.maxOutputTokens,
+                    temperature = thinkingLevel.temperature,
+                    topP = thinkingLevel.topP,
+                    topK = thinkingLevel.topK,
+                    thinkingPreOpened = false,
+                    entryId = entryId,
+                    statusPrefix = statusPrefix,
+                    isBackgroundProject = isBackgroundProject
+                )
+                accumulatedFrontend = synthPass.frontendText
+                if (synthPass.lastTps > 0.1) lastTps = synthPass.lastTps
+                lastPassTokens = synthPass.tokensGenerated
+                wasLoopAborted = synthPass.loopAborted
+                if (synthPass.rawText.isNotBlank()) {
+                    pass1 = pass1.copy(rawText = synthPass.rawText)
+                }
+            }
         }
 
         val continuationThreshold = (BlueOceanCoreRuntime.loadedContextTokens - 768).coerceAtLeast(1536)
@@ -2583,6 +2634,61 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 tps = lastTps,
                 clearInteractiveGenerating = false
             )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            taskIds.forEach { wid ->
+                runCatching {
+                    val existing = db.listTasks().firstOrNull { it.id == wid }
+                    if (existing != null && (existing.status == AgentTaskStatus.PENDING || existing.status == AgentTaskStatus.RUNNING)) {
+                        db.updateTask(wid, AgentTaskStatus.CANCELLED, existing.progress, "Cancelled by user")
+                    }
+                }
+            }
+            _uiState.update { st ->
+                st.copy(
+                    activeProject = st.activeProject?.copy(
+                        phase = ProjectPhase.STOPPED,
+                        statusText = "Cancelled",
+                        isRunning = false,
+                        isPaused = false
+                    )
+                )
+            }
+            refreshStateFromDb(includeModels = false)
+            throw ce
+        } catch (t: Throwable) {
+            taskIds.forEach { wid ->
+                runCatching {
+                    val existing = db.listTasks().firstOrNull { it.id == wid }
+                    if (existing != null && (existing.status == AgentTaskStatus.PENDING || existing.status == AgentTaskStatus.RUNNING)) {
+                        db.updateTask(wid, AgentTaskStatus.FAILED, existing.progress, t.message ?: "Error")
+                    }
+                }
+            }
+            _uiState.update { st ->
+                st.copy(
+                    activeProject = st.activeProject?.copy(
+                        phase = ProjectPhase.STOPPED,
+                        statusText = "Error: ${t.message ?: t.javaClass.simpleName}",
+                        isRunning = false,
+                        isPaused = false
+                    )
+                )
+            }
+            refreshStateFromDb(includeModels = false)
+            runCatching {
+                finishAndPersist(
+                    threadId = threadId,
+                    entryId = entryId,
+                    question = displayQuestion,
+                    answer = "Background project stopped due to an error: ${t.message ?: t.javaClass.simpleName}.",
+                    sources = emptyList(),
+                    artifacts = emptyList(),
+                    heroPhoto = null,
+                    status = "Gauntlet Error",
+                    tps = 0.0,
+                    clearInteractiveGenerating = false
+                )
+            }
         } finally {
             runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
         }
@@ -2848,11 +2954,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             WebContextResult(emptyList(), null, emptyList(), "", searchAttempted = false, searchFailed = false)
         }
 
-        if (!multiHopSwarm) {
+        if (!multiHopSwarm && swarmTaskIds.isNotEmpty()) {
             swarmTaskIds.forEachIndexed { i, id ->
                 db.updateTask(id, AgentTaskStatus.RUNNING, when (i) { 0 -> 1.0f; 1 -> 0.85f; else -> 0.45f })
             }
-            refreshStateFromDb()
         }
 
         val learnedSkills = db.listLearnedSkills().joinToString("\n") { "- $it" }
@@ -3089,9 +3194,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 interceptSearchMarker = false,
                 isBackgroundProject = false
             )
-            frontendAnswer = forcedPass.frontendText.ifBlank {
-                ResponseCleaner.extractLooseFallback(forcedPass.rawText, thinkingPreOpened = false)
-            }.ifBlank { lastChatToolSummary }
+            frontendAnswer = forcedPass.frontendText.ifBlank { lastChatToolSummary }
             if (forcedPass.lastTps > 0.1) lastTps = forcedPass.lastTps
         }
 
@@ -3213,7 +3316,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         val workers = NeonAgentOrchestrator.decomposeSwarmWorkers(objective)
         val canvasIntent = CanvasPreviewEngine.detectCanvasIntent(objective)
-        val entryId = existingEntryId ?: System.currentTimeMillis()
+        val entryId = existingEntryId ?: nextEntryId()
         val isVoice = origin == SwarmOrigin.VOICE_CALL
 
         val initialStates = workers.map { w ->
@@ -3353,21 +3456,26 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         } else {
                             activeThinking.maxOutputTokens.coerceAtLeast(modelProfile.synthesisMaxTokens)
                         }
+                        val thinkPreOpened = !isBuilder && workerThinking.allowsThinking && template == ChatTemplate.CHATML
                         val pass = streamSinglePass(
                             prompt = prompt,
                             maxTokens = if (isBuilder) builderBudget else synthBudget,
                             temperature = if (isBuilder) modelProfile.builderTemperature else workerThinking.temperature,
                             topP = if (isBuilder) modelProfile.topP else workerThinking.topP,
                             topK = if (isBuilder) modelProfile.topK else workerThinking.topK,
-                            thinkingPreOpened = !isBuilder && workerThinking.allowsThinking && template == ChatTemplate.CHATML,
+                            thinkingPreOpened = thinkPreOpened,
                             entryId = entryId,
                             statusPrefix = "Swarm · ${worker.title}",
                             streamToUi = !isBuilder,
                             interceptSearchMarker = false,
                             isBackgroundProject = isVoice
                         )
-                        val rawOut = pass.rawText.ifBlank { pass.frontendText }
-                        rawOut to pass.lastTps
+                        val outText = if (isBuilder) {
+                            pass.rawText.ifBlank { pass.frontendText }
+                        } else {
+                            pass.frontendText.ifBlank { ResponseCleaner.cleanForFinal(pass.rawText, thinkingPreOpened = thinkPreOpened) }
+                        }
+                        outText to pass.lastTps
                     },
                     repairFn = { worker, brokenDraft, defect, sourcesBlock, _ ->
                         val repairQuery = CanvasPreviewEngine.buildCanvasRepairPrompt(
@@ -3402,7 +3510,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             interceptSearchMarker = false,
                             isBackgroundProject = isVoice
                         )
-                        val rawOut = pass.rawText.ifBlank { pass.frontendText }
+                        val rawOut = pass.frontendText.ifBlank { ResponseCleaner.cleanForFinal(pass.rawText, thinkingPreOpened = false) }
+                            .ifBlank { pass.rawText }
                         rawOut to pass.lastTps
                     },
                     gapQueryFn = { obj, wave1Summary ->
@@ -3496,10 +3605,11 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 } else null
 
+                val preCleanedSwarm = ResponseCleaner.cleanForFinal(result.finalAnswer, thinkingPreOpened = false)
                 val verifiedSwarmText = if (result.sources.isNotEmpty()) {
-                    CitationVerifier.verify(result.finalAnswer, result.sources).sanitizedText
+                    CitationVerifier.verify(preCleanedSwarm, result.sources).sanitizedText
                 } else {
-                    result.finalAnswer
+                    preCleanedSwarm
                 }
                 val cleanChatAnswer = CanvasPreviewEngine.stripCanvasTagsForChatText(verifiedSwarmText)
                     .ifBlank {
@@ -3515,7 +3625,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }
 
-                val materialized = FileArtifactEngine.extractAndMaterialize(appContext, result.finalAnswer, userPrompt = objective, isTaskMode = true)
+                val materialized = FileArtifactEngine.extractAndMaterialize(appContext, preCleanedSwarm, userPrompt = objective, isTaskMode = true)
 
                 finishAndPersist(
                     threadId = threadId,
@@ -3611,6 +3721,14 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         canvasPayload: CanvasPayload? = null
     ) {
         db.saveMessage(threadId, question, answer, sources, artifacts, heroPhoto, status, tps, canvasPayload)
+        if (pendingMemoryUsageIds.isNotEmpty()) {
+            val toFlush = synchronized(pendingMemoryUsageIds) {
+                pendingMemoryUsageIds.toList().also { pendingMemoryUsageIds.clear() }
+            }
+            if (toFlush.isNotEmpty()) {
+                runCatching { db.recordMemoryUsage(toFlush) }
+            }
+        }
         _uiState.update { state ->
             state.copy(
                 isGenerating = if (clearInteractiveGenerating) false else state.isGenerating,

@@ -320,18 +320,22 @@ class SwarmExecutor(
                 0.45f,
                 if (isDeepResearch) "Synthesizing cited research dossier…" else "Synthesizing response…"
             )
-            val (synth, tps) = generateFn(synthesisWorker, sourcesBlock, extractedFactsBlock, buildOutput)
+            val (rawSynth, tps) = generateFn(synthesisWorker, sourcesBlock, extractedFactsBlock, buildOutput)
             if (tps > 0.1) lastTps = tps
+            val cleanSynth = com.blueocean.ai.engine.ResponseCleaner.cleanForFinal(rawSynth, thinkingPreOpened = false)
+                .ifBlank { com.blueocean.ai.engine.ResponseCleaner.cleanForFinal(buildOutput, thinkingPreOpened = false) }
+            val hasValidOutput = cleanSynth.isNotBlank()
             updateWorker(
                 synthesisWorker.id,
-                AgentTaskStatus.VERIFIED,
+                if (hasValidOutput) AgentTaskStatus.VERIFIED else AgentTaskStatus.DEGRADED,
                 1.0f,
-                "Complete",
+                if (hasValidOutput) "Complete" else "No synthesized answer",
                 notifyDone = true
             )
-            synth.ifBlank { buildOutput }
+            cleanSynth
         } else {
-            buildOutput
+            com.blueocean.ai.engine.ResponseCleaner.cleanForFinal(buildOutput, thinkingPreOpened = false)
+                .ifBlank { buildOutput }
         }
 
         return SwarmExecutionResult(

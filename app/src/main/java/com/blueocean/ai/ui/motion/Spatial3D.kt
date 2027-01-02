@@ -55,7 +55,10 @@ fun rememberGyroParallax(enabled: Boolean = true): State<GyroParallax> {
                 val targetY = (orientation[1] * 1.2f).coerceIn(-1f, 1f)
                 smoothX += (targetX - smoothX) * 0.10f
                 smoothY += (targetY - smoothY) * 0.10f
-                state.value = GyroParallax(smoothX, smoothY)
+                val prev = state.value
+                if (kotlin.math.abs(smoothX - prev.x) > 0.004f || kotlin.math.abs(smoothY - prev.y) > 0.004f) {
+                    state.value = GyroParallax(smoothX, smoothY)
+                }
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -73,22 +76,17 @@ fun rememberGyroParallax(enabled: Boolean = true): State<GyroParallax> {
  */
 fun Modifier.spatialDepthRecede(
     receded: Boolean,
-    gyro: GyroParallax
+    gyroState: androidx.compose.runtime.State<GyroParallax>
 ): Modifier = composed {
     val scale by animateFloatAsState(
         targetValue = if (receded) 0.91f else 1.0f,
         animationSpec = spring(dampingRatio = 0.80f, stiffness = 360f),
         label = "recedeScale"
     )
-    val rotY by animateFloatAsState(
-        targetValue = if (receded) -8.5f else gyro.x * 1.4f,
+    val recedeMix by animateFloatAsState(
+        targetValue = if (receded) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.80f, stiffness = 340f),
-        label = "recedeRotY"
-    )
-    val rotX by animateFloatAsState(
-        targetValue = if (receded) 2.5f else -gyro.y * 1.1f,
-        animationSpec = spring(dampingRatio = 0.80f, stiffness = 340f),
-        label = "recedeRotX"
+        label = "recedeMix"
     )
     val alphaVal by animateFloatAsState(
         targetValue = if (receded) 0.48f else 1.0f,
@@ -98,44 +96,55 @@ fun Modifier.spatialDepthRecede(
 
     this
         .graphicsLayer {
+            val g = gyroState.value
+            val gx = g.x * 1.4f
+            val gy = -g.y * 1.1f
             scaleX = scale
             scaleY = scale
-            rotationY = rotY
-            rotationX = rotX
+            rotationY = gx + (-8.5f - gx) * recedeMix
+            rotationX = gy + (2.5f - gy) * recedeMix
             alpha = alphaVal
             cameraDistance = 18f * density
         }
         .then(if (receded) Modifier.blur(6.dp) else Modifier)
 }
 
+fun Modifier.spatialDepthRecede(
+    receded: Boolean,
+    gyro: GyroParallax
+): Modifier = composed {
+    spatialDepthRecede(receded, androidx.compose.runtime.rememberUpdatedState(gyro))
+}
+
 /**
- * Fingertip-tracked 3D tilt for glass source cards & floating panels.
+ * Fingertip-tracked 3D tilt for glass source cards & floating panels (zero composition reads on sensor tick).
  */
 fun Modifier.spatialTiltCard(
-    gyro: GyroParallax,
+    gyroState: androidx.compose.runtime.State<GyroParallax>,
     depthMultiplier: Float = 1.0f,
     onClick: (() -> Unit)? = null
 ): Modifier = composed {
     var pressTiltX by remember { mutableFloatStateOf(0f) }
     var pressTiltY by remember { mutableFloatStateOf(0f) }
 
-    val animRotX by animateFloatAsState(
-        targetValue = pressTiltX - gyro.y * 3.0f * depthMultiplier,
+    val animPressX by animateFloatAsState(
+        targetValue = pressTiltX,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
-        label = "cardRotX"
+        label = "cardPressX"
     )
-    val animRotY by animateFloatAsState(
-        targetValue = pressTiltY + gyro.x * 3.5f * depthMultiplier,
+    val animPressY by animateFloatAsState(
+        targetValue = pressTiltY,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
-        label = "cardRotY"
+        label = "cardPressY"
     )
 
     this
         .graphicsLayer {
-            rotationX = animRotX
-            rotationY = animRotY
-            translationX = gyro.x * 6f * depthMultiplier
-            translationY = gyro.y * 4f * depthMultiplier
+            val g = gyroState.value
+            rotationX = animPressX - g.y * 3.0f * depthMultiplier
+            rotationY = animPressY + g.x * 3.5f * depthMultiplier
+            translationX = g.x * 6f * depthMultiplier
+            translationY = g.y * 4f * depthMultiplier
             cameraDistance = 16f * density
         }
         .pointerInput(onClick) {
@@ -152,4 +161,12 @@ fun Modifier.spatialTiltCard(
                 onTap = { onClick?.invoke() }
             )
         }
+}
+
+fun Modifier.spatialTiltCard(
+    gyro: GyroParallax,
+    depthMultiplier: Float = 1.0f,
+    onClick: (() -> Unit)? = null
+): Modifier = composed {
+    spatialTiltCard(androidx.compose.runtime.rememberUpdatedState(gyro), depthMultiplier, onClick)
 }

@@ -245,7 +245,7 @@ fun CanvasPreviewCard(
                     }
                 }
             }
-        } else {
+        } else if (!showFullscreen) {
             SandboxedCanvasWebView(
                 html = payload.html,
                 reloadNonce = reloadNonce,
@@ -254,6 +254,20 @@ fun CanvasPreviewCard(
                     .fillMaxWidth()
                     .height(previewHeight)
             )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(previewHeight)
+                    .background(Color(0xFF040B18)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Viewing in fullscreen…",
+                    color = BlueOceanColors.TextMuted,
+                    fontSize = 12.sp
+                )
+            }
         }
     }
 
@@ -437,11 +451,25 @@ private fun SandboxedCanvasWebView(
                         return null
                     }
                 }
-                // Prevent LazyColumn parent from hijacking touch drags on interactive time sliders / canvas
+                // Prevent LazyColumn parent from hijacking horizontal drags/pinches on interactive canvases while keeping vertical scroll smooth
+                var downX = 0f
+                var downY = 0f
+                val touchSlop = android.view.ViewConfiguration.get(ctx).scaledTouchSlop
                 setOnTouchListener { v, event ->
                     when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = event.x
+                            downY = event.y
+                        }
+                        MotionEvent.ACTION_POINTER_DOWN ->
                             v.parent?.requestDisallowInterceptTouchEvent(true)
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = kotlin.math.abs(event.x - downX)
+                            val dy = kotlin.math.abs(event.y - downY)
+                            if (event.pointerCount > 1 || (dx > touchSlop && dx >= dy * 0.8f)) {
+                                v.parent?.requestDisallowInterceptTouchEvent(true)
+                            }
+                        }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
                             v.parent?.requestDisallowInterceptTouchEvent(false)
                     }

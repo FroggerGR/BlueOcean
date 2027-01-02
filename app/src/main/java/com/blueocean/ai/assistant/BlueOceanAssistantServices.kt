@@ -149,9 +149,11 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var voiceEngine: VoiceEngine? = null
     private var db: BlueOceanDb? = null
     private var genJob: Job? = null
+    private var photoLoadJob: Job? = null
 
     private var glowView: PelagicGlowView? = null
     private var sheetContainerView: FrameLayout? = null
@@ -362,12 +364,17 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         }
         sheetContainerView?.animate()?.cancel()
         glowView?.stopAnimation()
+        mainHandler.removeCallbacksAndMessages(null)
+        photoLoadJob?.cancel()
+        photoLoadJob = null
         if (genJob?.isActive == true) {
             BlueOceanCoreRuntime.llamaBridge.cancel()
         }
         genJob?.cancel()
         voiceEngine?.release()
         voiceEngine = null
+        runCatching { db?.close() }
+        db = null
         scope.cancel()
         super.onDestroy()
     }
@@ -1030,17 +1037,19 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
     }
 
     private fun renderInlinePhotos(photos: List<WebPhoto>) {
+        photoLoadJob?.cancel()
+        photoLoadJob = null
         val row = visualGalleryRow ?: return
         val scroll = visualGalleryScroll ?: return
         row.removeAllViews()
         scroll.visibility = View.GONE
         if (photos.isEmpty()) return
 
-        photos.take(6).forEach { photo ->
-            scope.launch {
+        photoLoadJob = scope.launch {
+            photos.take(6).forEach { photo ->
                 val bmp = WebPhotoLoader.loadBitmap(context, photo.imageUrl, photo.sourceDomain, maxWidthPx = 640)
                 // If an image fails to load or is blocked on the web, omit it completely — never show a text fallback.
-                if (bmp == null) return@launch
+                if (bmp == null) return@forEach
                 val card = ImageView(context).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
                     setImageBitmap(bmp)
@@ -1175,38 +1184,44 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
         responseView?.text = if (forceWebSearch) "Searching live web…" else "Thinking…"
 
         genJob = scope.launch {
-            val screenCtx = capturedScreenContext.ifBlank {
-                ScreenInteractionBridge.readActiveScreenSummary(2400)
-            }
-            var liveSources = emptyList<WebSource>()
-            var sourcesBlock = ""
-            val searchNeed = WebSearchEngine.classifySearchNeed(query)
-            if (forceWebSearch || searchNeed == SearchDecision.AUTO_SEARCH) {
-                val searchQ = explicitSearchQuery ?: WebSearchEngine.extractSearchKeywords(query).ifBlank { query }
-                val outcome = withContext(Dispatchers.IO) {
-                    BlueOceanCoreRuntime.searchEngine.searchAndFetch(searchQ, SearchConfig(maxResults = 4), prePlanned = true)
-                }
-                liveSources = outcome.sources
-                if (liveSources.isNotEmpty()) {
-                    sourcesBlock = liveSources.joinToString("\n\n") { s ->
-                        "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(450)}"
-                    }
-                    renderInlineSources(liveSources)
-                }
-            }
-
+            var usedMemoryIds: List<Long> = emptyList()
             val prefs = context.getSharedPreferences("blueocean_core_prefs", Context.MODE_PRIVATE)
             val customPersona = prefs.getString("custom_persona", "").orEmpty()
             val memoryEnabled = prefs.getBoolean("memory_enabled", true)
-            val memoriesBlock = if (memoryEnabled) {
-                withContext(Dispatchers.IO) {
-                    val database = db ?: return@withContext ""
-                    val all = database.listMemories()
-                    val (block, usedIds) = MemoryManager.buildMemoriesPromptBlock(all, query, BlueOceanCoreRuntime.loadedContextTokens)
-                    if (usedIds.isNotEmpty()) database.recordMemoryUsage(usedIds)
-                    block
+
+            var screenCtx = ""
+            var liveSources = emptyList<WebSource>()
+            var sourcesBlock = ""
+            var memoriesBlock = ""
+            withContext(Dispatchers.IO) {
+                runCatching { BlueOceanCoreRuntime.ensureModelLoaded(context, interactive = true) }
+                screenCtx = capturedScreenContext.ifBlank {
+                    ScreenInteractionBridge.readActiveScreenSummary(2400)
                 }
-            } else ""
+                val searchNeed = WebSearchEngine.classifySearchNeed(query)
+                if (forceWebSearch || searchNeed == SearchDecision.AUTO_SEARCH) {
+                    val searchQ = explicitSearchQuery ?: WebSearchEngine.extractSearchKeywords(query).ifBlank { query }
+                    val outcome = BlueOceanCoreRuntime.searchEngine.searchAndFetch(searchQ, SearchConfig(maxResults = 4), prePlanned = true)
+                    liveSources = outcome.sources
+                    if (liveSources.isNotEmpty()) {
+                        sourcesBlock = liveSources.joinToString("\n\n") { s ->
+                            "[${s.index}] ${s.title} (${s.domain})\n${s.fullText.ifBlank { s.snippet }.take(450)}"
+                        }
+                    }
+                }
+                if (memoryEnabled) {
+                    val database = db
+                    if (database != null) {
+                        val all = database.listMemories()
+                        val (block, usedIds) = MemoryManager.buildMemoriesPromptBlock(all, query, BlueOceanCoreRuntime.loadedContextTokens)
+                        usedMemoryIds = usedIds
+                        memoriesBlock = block
+                    }
+                }
+            }
+            if (liveSources.isNotEmpty()) {
+                renderInlineSources(liveSources)
+            }
 
             val overlayTemplate = PromptBuilder.chatTemplateForModel(BlueOceanCoreRuntime.loadedModelId)
             val allowTools = true
@@ -1227,7 +1242,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
             var lastToolSummary = ""
             withContext(Dispatchers.IO) {
                 runCatching {
-                    BlueOceanCoreRuntime.ensureModelLoaded(context)
+                    BlueOceanCoreRuntime.ensureModelLoaded(context, interactive = true)
                     var round = 0
                     while (round < 3) {
                         round++
@@ -1242,6 +1257,7 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                                 topK = ThinkingLevel.LOW.topK
                             ).collect { ev ->
                                 if (ev.piece.isNotEmpty()) {
+                                    BlueOceanCoreRuntime.markOpenClInferenceSucceeded()
                                     acc.append(ev.piece)
                                     val now = System.currentTimeMillis()
                                     if (now - lastUiMs >= 45L) {
@@ -1328,13 +1344,18 @@ class BlueOceanAssistantSession(context: Context) : VoiceInteractionSession(cont
                                 topP = ThinkingLevel.OFF.topP,
                                 topK = ThinkingLevel.OFF.topK
                             ).collect { ev ->
-                                if (ev.piece.isNotEmpty()) recoverAcc.append(ev.piece)
+                                if (ev.piece.isNotEmpty()) {
+                                    BlueOceanCoreRuntime.markOpenClInferenceSucceeded()
+                                    recoverAcc.append(ev.piece)
+                                }
                             }
                         }
                         val recoverRaw = recoverAcc.toString()
                         finalClean = ResponseCleaner.cleanForFinal(recoverRaw, thinkingPreOpened = false)
-                            .ifBlank { ResponseCleaner.extractLooseFallback(recoverRaw, thinkingPreOpened = false) }
                             .ifBlank { lastToolSummary }
+                    }
+                    if (usedMemoryIds.isNotEmpty()) {
+                        runCatching { db?.recordMemoryUsage(usedMemoryIds) }
                     }
                 }.onFailure { err ->
                     withContext(Dispatchers.Main.immediate) {

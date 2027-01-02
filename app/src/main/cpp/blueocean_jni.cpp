@@ -4,6 +4,7 @@
 #include <atomic>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -32,6 +33,7 @@
 
 #define LOG_TAG "BlueOceanJNI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
@@ -43,6 +45,7 @@ constexpr jint CAP_EMBEDDINGS         = 1 << 5;
 constexpr jint CAP_REPEAT_PENALTY     = 1 << 6;
 constexpr jint CAP_BIG_CORE_AFFINITY  = 1 << 7;
 constexpr jint CAP_OPENCL_GPU         = 1 << 10;
+constexpr jint CAP_HEXAGON_NPU        = 1 << 11;
 
 std::mutex g_mutex;
 llama_model * g_model = nullptr;
@@ -56,7 +59,7 @@ std::unordered_set<llama_adapter_lora *> g_loaded_loras;
 std::atomic<uint64_t> g_active_gen_id{0};
 std::atomic<uint64_t> g_cancel_gen_id{0};
 bool g_backend_initialized = false;
-int g_last_kv_prefix_hits = 0;
+std::atomic<int> g_last_kv_prefix_hits{0};
 std::atomic<int> g_active_gpu_layers{0};
 
 struct SamplerGuard {
@@ -108,7 +111,7 @@ int find_ngram_draft(const std::vector<llama_token> & history,
 
 void free_locked() {
     g_kv_tokens.clear();
-    g_last_kv_prefix_hits = 0;
+    g_last_kv_prefix_hits.store(0, std::memory_order_release);
     g_active_gpu_layers.store(0, std::memory_order_release);
     if (g_ctx != nullptr) {
         llama_set_adapters_lora(g_ctx, nullptr, 0, nullptr);
@@ -199,48 +202,52 @@ struct CoreTopology {
 };
 
 CoreTopology detect_core_topology() {
-    struct CoreFreq { int cpu; long freq; };
-    std::vector<CoreFreq> cores;
-    long ncpus = sysconf(_SC_NPROCESSORS_CONF);
-    if (ncpus <= 0 || ncpus > 64) ncpus = 8;
-    long maxFreq = 0;
-    for (int i = 0; i < static_cast<int>(ncpus); ++i) {
-        std::string onlinePath = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/online";
-        std::ifstream of(onlinePath);
-        if (of.is_open()) {
-            int isOnline = 1;
-            of >> isOnline;
-            if (isOnline == 0) continue;
-        }
-        std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq";
-        std::ifstream f(path);
-        long freq = 0;
-        if (f.is_open()) {
-            f >> freq;
-        }
-        if (freq > maxFreq) maxFreq = freq;
-        cores.push_back({i, freq});
-    }
-    if (cores.empty()) {
+    static const CoreTopology cached = []() {
+        struct CoreFreq { int cpu; long freq; };
+        std::vector<CoreFreq> cores;
+        long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+        if (ncpus <= 0 || ncpus > 64) ncpus = 8;
+        long maxFreq = 0;
         for (int i = 0; i < static_cast<int>(ncpus); ++i) {
-            cores.push_back({i, 0});
+            std::string onlinePath = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/online";
+            std::ifstream of(onlinePath);
+            if (of.is_open()) {
+                int isOnline = 1;
+                of >> isOnline;
+                if (isOnline == 0) continue;
+            }
+            std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq";
+            std::ifstream f(path);
+            long freq = 0;
+            if (f.is_open()) {
+                f >> freq;
+            }
+            if (freq > maxFreq) maxFreq = freq;
+            cores.push_back({i, freq});
         }
-    }
-    std::sort(cores.begin(), cores.end(), [](const CoreFreq & a, const CoreFreq & b) {
-        if (a.freq != b.freq) return a.freq > b.freq;
-        return a.cpu > b.cpu;
-    });
-    CoreTopology topo;
-    topo.totalCount = static_cast<int>(cores.size());
-    int nonLittle = 0;
-    for (const auto & c : cores) {
-        topo.rankedCpus.push_back(c.cpu);
-        if (maxFreq <= 0 || c.freq >= (maxFreq * 55) / 100) {
-            nonLittle++;
+        if (cores.empty()) {
+            for (int i = 0; i < static_cast<int>(ncpus); ++i) {
+                cores.push_back({i, 0});
+            }
         }
-    }
-    topo.nonLittleCount = std::max(2, std::min(nonLittle, topo.totalCount));
-    return topo;
+        std::sort(cores.begin(), cores.end(), [](const CoreFreq & a, const CoreFreq & b) {
+            if (a.freq != b.freq) return a.freq > b.freq;
+            return a.cpu > b.cpu;
+        });
+        CoreTopology topo;
+        topo.totalCount = static_cast<int>(cores.size());
+        int nonLittle = 0;
+        for (const auto & c : cores) {
+            topo.rankedCpus.push_back(c.cpu);
+            // Exclude LITTLE cores (~2.27 GHz = 68.8% of 3.30 GHz on 8 Gen 3) while keeping 8 Elite Perf cores (~81%)
+            if (maxFreq <= 0 || c.freq >= (maxFreq * 72) / 100) {
+                nonLittle++;
+            }
+        }
+        topo.nonLittleCount = std::max(2, std::min(nonLittle, topo.totalCount));
+        return topo;
+    }();
+    return cached;
 }
 
 void pin_to_performance_cores(int desiredThreads) {
@@ -508,7 +515,7 @@ int generate_stream_internal(JNIEnv * env,
 
     // Preserve static system prefix while trimming oldest middle history turns on overflow
     if (tokens.size() > maxPromptTokens && maxPromptTokens > 128) {
-        const size_t prefixKeep = std::min<size_t>(maxPromptTokens / 3, 512);
+        const size_t prefixKeep = std::min<size_t>(maxPromptTokens / 2, 1600);
         const size_t tailKeep = maxPromptTokens - prefixKeep;
         std::vector<llama_token> trimmed;
         trimmed.reserve(maxPromptTokens);
@@ -540,7 +547,7 @@ int generate_stream_internal(JNIEnv * env,
         }
     }
     outKvHits = static_cast<int>(lcp);
-    g_last_kv_prefix_hits = outKvHits;
+    g_last_kv_prefix_hits.store(outKvHits, std::memory_order_release);
     LOGI("Prompt tokens=%zu, KV prefix hits=%zu, delta prefill=%zu",
          tokens.size(), lcp, tokens.size() - lcp);
 
@@ -573,7 +580,7 @@ int generate_stream_internal(JNIEnv * env,
         llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
     }
 
-    const int32_t nBatch = std::min<int32_t>(static_cast<int32_t>(llama_n_batch(g_ctx)), 128);
+    const int32_t nBatch = std::max<int32_t>(1, static_cast<int32_t>(llama_n_batch(g_ctx)));
     for (size_t i = lcp; i < tokens.size(); i += static_cast<size_t>(nBatch)) {
         if (is_cancelled(myGenId)) {
             return 0;
@@ -705,8 +712,9 @@ int generate_stream_internal(JNIEnv * env,
         // Lossless zero-RAM prompt-lookup / n-gram speculative verification
         llama_token draftTokens[kMaxDraft];
         int nDraft = 0;
-        if (allowSpeculative && (g_kv_tokens.size() + kMaxDraft + 2 < nCtx) && (generated + 1 < maxTokens)) {
-            nDraft = find_ngram_draft(g_kv_tokens, nextToken, vocab, draftTokens, kMaxDraft);
+        const int maxDraftAllowed = std::min(kMaxDraft, maxTokens - generated - 1);
+        if (allowSpeculative && maxDraftAllowed > 0 && (g_kv_tokens.size() + kMaxDraft + 2 < nCtx)) {
+            nDraft = find_ngram_draft(g_kv_tokens, nextToken, vocab, draftTokens, maxDraftAllowed);
         }
 
         if (nDraft > 0) {
@@ -728,6 +736,9 @@ int generate_stream_internal(JNIEnv * env,
             const int rc = llama_decode(g_ctx, sb);
             if (rc != 0) {
                 LOGE("Speculative llama_decode failed at token %d (rc=%d)", generated, rc);
+                llama_memory_clear(mem, true);
+                g_kv_tokens.clear();
+                if (generated == 0) return -6;
                 break;
             }
             g_kv_tokens.push_back(nextToken);
@@ -735,9 +746,18 @@ int generate_stream_internal(JNIEnv * env,
 
             int accepted = 0;
             bool stopNow = false;
+            auto rollbackDraftKv = [&]() {
+                if (!llama_memory_seq_rm(mem, 0, basePos + 1 + accepted, -1)) {
+                    llama_memory_clear(mem, true);
+                    g_kv_tokens.clear();
+                    return false;
+                }
+                return true;
+            };
+
             for (int k = 0; k < nDraft; ++k) {
                 if (generated >= maxTokens || is_cancelled(myGenId)) {
-                    llama_memory_seq_rm(mem, 0, basePos + 1 + accepted, -1);
+                    rollbackDraftKv();
                     stopNow = true;
                     break;
                 }
@@ -747,16 +767,19 @@ int generate_stream_internal(JNIEnv * env,
                     g_kv_tokens.push_back(verified);
                     generated++;
                     if (!emit_token_piece(verified)) {
+                        rollbackDraftKv();
                         if (callbackError) return -9;
-                        llama_memory_seq_rm(mem, 0, basePos + 1 + accepted, -1);
                         stopNow = true;
                         break;
                     }
                 } else {
                     // Roll back unaccepted draft KV entries and carry the exact sampled correction token
-                    llama_memory_seq_rm(mem, 0, basePos + 1 + accepted, -1);
-                    pendingToken = verified;
-                    hasPendingToken = true;
+                    if (!rollbackDraftKv()) {
+                        stopNow = true;
+                    } else {
+                        pendingToken = verified;
+                        hasPendingToken = true;
+                    }
                     break;
                 }
             }
@@ -771,6 +794,9 @@ int generate_stream_internal(JNIEnv * env,
             const int rc = llama_decode(g_ctx, nextBatch);
             if (rc != 0) {
                 LOGE("llama_decode failed at token %d (rc=%d)", generated, rc);
+                llama_memory_clear(mem, true);
+                g_kv_tokens.clear();
+                if (generated == 0) return -6;
                 break;
             }
             g_kv_tokens.push_back(nextToken);
@@ -857,6 +883,7 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeSetCacheDir(JNIEnv * env, j
     const char * dirChars = env->GetStringUTFChars(jCacheDir, nullptr);
     if (dirChars == nullptr) return;
     if (dirChars[0] != '\0') {
+        std::lock_guard<std::mutex> lock(g_mutex);
         setenv("GGML_OPENCL_KERNEL_CACHE_DIR", dirChars, 1);
         setenv("XDG_CACHE_HOME", dirChars, 0);
         LOGI("Configured OpenCL kernel cache dir: %s", dirChars);
@@ -927,8 +954,7 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetSystemInfo(JNIEnv * env,
 
 JNIEXPORT jint JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetLastKvPrefixHits(JNIEnv *, jobject) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_last_kv_prefix_hits;
+    return g_last_kv_prefix_hits.load(std::memory_order_acquire);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1116,15 +1142,21 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeSaveKvState(
 
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_ctx == nullptr || g_kv_tokens.empty()) return JNI_FALSE;
+    const std::string tmpPath = filePath + ".tmp";
     const size_t written = llama_state_seq_save_file(
         g_ctx,
-        filePath.c_str(),
+        tmpPath.c_str(),
         0,
         g_kv_tokens.data(),
         g_kv_tokens.size()
     );
+    if (written == 0 || std::rename(tmpPath.c_str(), filePath.c_str()) != 0) {
+        std::remove(tmpPath.c_str());
+        LOGW("Failed to save KV snapshot atomically: %s (written=%zu)", filePath.c_str(), written);
+        return JNI_FALSE;
+    }
     LOGI("Saved KV snapshot: %s (%zu bytes, %zu tokens)", filePath.c_str(), written, g_kv_tokens.size());
-    return written > 0 ? JNI_TRUE : JNI_FALSE;
+    return JNI_TRUE;
 }
 
 JNIEXPORT jint JNICALL
@@ -1141,6 +1173,13 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeLoadKvState(
     const size_t capacity = static_cast<size_t>(llama_n_ctx(g_ctx));
     if (capacity == 0) return 0;
 
+    llama_memory_t mem = llama_get_memory(g_ctx);
+    if (mem != nullptr) {
+        llama_memory_clear(mem, true);
+    }
+    g_kv_tokens.clear();
+    g_last_kv_prefix_hits.store(0, std::memory_order_release);
+
     std::vector<llama_token> loadedTokens(capacity);
     size_t nLoaded = 0;
     const size_t readBytes = llama_state_seq_load_file(
@@ -1152,13 +1191,17 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeLoadKvState(
         &nLoaded
     );
     if (readBytes == 0 || nLoaded == 0) {
+        if (mem != nullptr) {
+            llama_memory_clear(mem, true);
+        }
+        g_kv_tokens.clear();
+        g_last_kv_prefix_hits.store(0, std::memory_order_release);
         return 0;
     }
     loadedTokens.resize(nLoaded);
     g_kv_tokens = std::move(loadedTokens);
-    g_last_kv_prefix_hits = static_cast<int>(nLoaded);
+    g_last_kv_prefix_hits.store(static_cast<int>(nLoaded), std::memory_order_release);
     LOGI("Restored KV snapshot: %s (%zu bytes, %zu tokens)", filePath.c_str(), readBytes, nLoaded);
     return static_cast<jint>(nLoaded);
 }
-
 } // extern "C"
