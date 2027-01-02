@@ -41,6 +41,7 @@ class NativeLlamaBridge {
         const val CAP_REPEAT_PENALTY = 1 shl 6
         const val CAP_BIG_CORE_AFFINITY = 1 shl 7
         const val CAP_OPENCL_GPU = 1 shl 10
+        const val CAP_HEXAGON_NPU = 1 shl 11
 
         @Volatile
         private var nativeLoaded = false
@@ -235,7 +236,7 @@ class NativeLlamaBridge {
                     nThreads = nThreads,
                     nBatch = nBatch,
                     useMmap = useMmap,
-                    nGpuLayers = if (hasCapability(CAP_OPENCL_GPU)) nGpuLayers else 0,
+                    nGpuLayers = if (hasCapability(CAP_OPENCL_GPU) || hasCapability(CAP_HEXAGON_NPU)) nGpuLayers else 0,
                     flashAttn = flashAttn,
                     kvCacheType = kvCacheType
                 )

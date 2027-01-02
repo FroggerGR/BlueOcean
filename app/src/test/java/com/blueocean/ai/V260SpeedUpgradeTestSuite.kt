@@ -33,8 +33,8 @@ class V260SpeedUpgradeTestSuite {
 
     @Test
     fun lazyToolDiscoveryShrinksSystemPromptAndExpandsCategoriesOnDemand() {
-        val lazyBlock = ToolCallEngine.buildLazyToolsPromptBlock(ChatTemplate.GEMMA4)
-        val fullBlock = ToolCallEngine.buildToolsPromptBlock(ChatTemplate.GEMMA4, lazyDiscovery = false)
+        val lazyBlock = ToolCallEngine.buildLazyToolsPromptBlock(chatTemplate = ChatTemplate.GEMMA4)
+        val fullBlock = ToolCallEngine.buildToolsPromptBlock(chatTemplate = ChatTemplate.GEMMA4, lazyDiscovery = false)
 
         assertTrue("Lazy prompt must declare get_tools", lazyBlock.contains("declaration:get_tools"))
         assertTrue("Lazy prompt must be far smaller than full 28-tool catalog", lazyBlock.length * 4 < fullBlock.length)
@@ -92,7 +92,7 @@ class V260SpeedUpgradeTestSuite {
         assertTrue(jni.contains("llama_state_seq_save_file"))
         assertTrue(jni.contains("llama_state_seq_load_file"))
         assertTrue(jni.contains("GGML_USE_HEXAGON"))
-        assertEquals(1 shl 8, NativeLlamaBridge.CAP_HEXAGON_NPU)
+        assertEquals(1 shl 11, NativeLlamaBridge.CAP_HEXAGON_NPU)
 
         val manifestFile = File("src/main/AndroidManifest.xml").takeIf { it.exists() }
             ?: File("app/src/main/AndroidManifest.xml")
