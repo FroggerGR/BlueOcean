@@ -31,11 +31,11 @@ class V231PremierOverhaulTestSuite {
         )
         assertTrue(voicePrompt.contains("<|turn>system\n"))
         assertTrue(voicePrompt.contains("<|turn>user\n"))
-        assertTrue(voicePrompt.endsWith("<|turn>model\n"))
+        assertTrue(voicePrompt.endsWith("<|turn>model\n<|channel>thought\n<channel|>\n"))
         assertTrue(voicePrompt.contains("<turn|>\n"))
         assertFalse(voicePrompt.contains("<start_of_turn>"))
         assertFalse(voicePrompt.contains("<end_of_turn>"))
-        assertFalse(voicePrompt.contains("<|think|>"))
+        assertTrue(voicePrompt.contains("<|think|>"))
 
         val thinkingPrompt = PromptBuilder.buildChatPrompt(
             userQuery = "Compare RISC-V and ARMv9 memory models.",
@@ -133,7 +133,7 @@ class V231PremierOverhaulTestSuite {
             chatTemplate = ChatTemplate.GEMMA4
         )
         assertTrue(auditGemma.contains("<|turn>system\n"))
-        assertTrue(auditGemma.endsWith("<|turn>model\n"))
+        assertTrue(auditGemma.endsWith("<|turn>model\n<|channel>thought\n<channel|>\n"))
         assertFalse(auditGemma.contains("<|im_start|>"))
 
         val fixGemma = PromptBuilder.buildGauntletFixPrompt(

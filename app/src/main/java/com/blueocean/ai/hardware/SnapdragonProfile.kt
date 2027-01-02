@@ -134,7 +134,7 @@ object SnapdragonProfileDetector {
             recommendedContextTokens = interactiveCtx,
             longFormContextTokens = longFormCtx,
             recommendedPrimaryModelId = recommendedPrimary,
-            useMmapDefault = totalRamGb >= 10.5
+            useMmapDefault = true
         )
     }
 

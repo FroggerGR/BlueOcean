@@ -67,7 +67,7 @@ class V213OverhaulTestSuite {
             ThinkingLevel.XHIGH.maxThinkTokens(16384) >= 8000
         )
         assertEquals(ThinkingLevel.XHIGH, ThinkingLevel.fromName("XHIGH"))
-        assertEquals(ThinkingLevel.LOW, ThinkingLevel.fromName("UNKNOWN_TIER"))
+        assertEquals(ThinkingLevel.OFF, ThinkingLevel.fromName("UNKNOWN_TIER"))
     }
 
     @Test

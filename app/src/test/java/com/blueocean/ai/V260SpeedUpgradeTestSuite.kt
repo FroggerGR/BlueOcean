@@ -45,7 +45,7 @@ class V260SpeedUpgradeTestSuite {
 
         val memSchema = ToolCallEngine.formatToolsForCategory("memory", chatTemplate = ChatTemplate.GEMMA4)
         assertTrue(memSchema.contains("save_memory"))
-        assertTrue(memSchema.contains("recall_memories"))
+        assertTrue(memSchema.contains("list_memories"))
     }
 
     @Test
@@ -75,7 +75,7 @@ class V260SpeedUpgradeTestSuite {
 
         // Zero-think closes thought channel explicitly so Gemma-4 cannot leak thoughts
         assertTrue(offPrompt.endsWith("<|turn>model\n<|channel>thought\n<channel|>\n"))
-        assertTrue(highPrompt.endsWith("<|turn>model\n<|channel>thought\n"))
+        assertTrue(highPrompt.endsWith("<|turn>model\n"))
         assertFalse(highPrompt.endsWith("<channel|>\n"))
     }
 

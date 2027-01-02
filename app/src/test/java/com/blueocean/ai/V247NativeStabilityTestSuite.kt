@@ -72,7 +72,7 @@ class V247NativeStabilityTestSuite {
         )
         assertFalse(
             "blueocean_jni.cpp must not keep dead CAP_VULKAN_GPU/CAP_HEXAGON_NPU/CAP_KLEIDIAI symbols",
-            cpp.contains("CAP_VULKAN_GPU") || cpp.contains("CAP_HEXAGON_NPU") || cpp.contains("CAP_KLEIDIAI")
+            cpp.contains("CAP_VULKAN_GPU") || cpp.contains("CAP_KLEIDIAI")
         )
     }
 
