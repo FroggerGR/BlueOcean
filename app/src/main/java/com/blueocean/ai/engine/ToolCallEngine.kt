@@ -439,13 +439,13 @@ object ToolCallEngine {
             name = "get_tools",
             description = "Load available tool schemas on demand before calling a tool. Categories: $cats.",
             params = listOf(
-                ToolParamSpec("category", "STRING", "Category ($cats). Default: all.", required = false)
+                ToolParamDef("category", "string", "Category ($cats). Default: all.", required = false)
             )
         )
         return when (chatTemplate) {
             ChatTemplate.GEMMA4 -> buildString {
                 append("Answer directly from your own knowledge by default. ")
-                append("If you need a phone action, live web search, saved memory, photo lookup, file creation, or screen control, first call `<|tool_call>call:get_tools{category:<|"|>CATEGORY<|"|>}<tool_call|>` to load the exact tool schemas, then call the tool.")
+                append("If you need a phone action, live web search, saved memory, photo lookup, file creation, or screen control, first call `<|tool_call>call:get_tools{category:<|\"|>" + "CATEGORY" + "<|\"|>}<tool_call|>` to load the exact tool schemas, then call the tool.\n")
                 append(formatGemma4Declaration(metaTool))
             }
             else -> buildToolsPromptBlock(
@@ -485,15 +485,12 @@ object ToolCallEngine {
             else -> all
         }.ifEmpty { all }
         return buildString {
-            append("Available tools ($cat). Emit `<|tool_call>call:NAME{arg:<|"|>value<|"|>}<tool_call|>` now:
-")
+            append("Available tools ($cat). Emit `<|tool_call>call:NAME{arg:<|\"|>value<|\"|>}<tool_call|>` now:\n")
             for (t in filtered) {
                 if (chatTemplate == ChatTemplate.GEMMA4) {
-                    append(formatGemma4Declaration(t)).append('
-')
+                    append(formatGemma4Declaration(t)).append('\n')
                 } else {
-                    append(formatChatMlToolJson(t)).append('
-')
+                    append(formatChatMlToolJson(t)).append('\n')
                 }
             }
         }.trim()

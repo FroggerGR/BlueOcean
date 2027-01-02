@@ -629,11 +629,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 customPersona = st.customPersona
             )
             val shadowPrompt = if (template == ChatTemplate.GEMMA4) {
-                "$prefix<|turn>user
-$trimmed"
+                "$prefix<|turn>user\n$trimmed"
             } else {
-                "$prefix<|im_start|>user
-$trimmed"
+                "$prefix<|im_start|>user\n$trimmed"
             }
             runCatching {
                 BlueOceanCoreRuntime.withBackgroundLock {

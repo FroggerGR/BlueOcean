@@ -39,11 +39,11 @@ class V260SpeedUpgradeTestSuite {
         assertTrue("Lazy prompt must declare get_tools", lazyBlock.contains("declaration:get_tools"))
         assertTrue("Lazy prompt must be far smaller than full 28-tool catalog", lazyBlock.length * 4 < fullBlock.length)
 
-        val webSchema = ToolCallEngine.formatToolsForCategory("web", ChatTemplate.GEMMA4)
+        val webSchema = ToolCallEngine.formatToolsForCategory("web", chatTemplate = ChatTemplate.GEMMA4)
         assertTrue(webSchema.contains("web_search"))
-        assertTrue(webSchema.contains("fetch_webpage"))
+        assertTrue(webSchema.contains("fetch_url"))
 
-        val memSchema = ToolCallEngine.formatToolsForCategory("memory", ChatTemplate.GEMMA4)
+        val memSchema = ToolCallEngine.formatToolsForCategory("memory", chatTemplate = ChatTemplate.GEMMA4)
         assertTrue(memSchema.contains("save_memory"))
         assertTrue(memSchema.contains("recall_memories"))
     }
