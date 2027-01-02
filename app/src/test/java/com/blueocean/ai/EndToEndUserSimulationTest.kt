@@ -264,8 +264,8 @@ class EndToEndUserSimulationTest {
         """.trimIndent()
         assertFalse(RepetitionGuard.checkStreaming(validCode).tripped)
 
-        // All 4 catalog models resolve cleanly
+        // Both curated Gemma 4 E2B catalog models resolve cleanly
         assertNotNull(ModelCatalog.findById(ModelCatalog.BUNDLED_MODEL_ID))
-        assertNotNull(ModelCatalog.findById(ModelCatalog.LFM3_FAST_MODEL_ID))
+        assertNotNull(ModelCatalog.findById(ModelCatalog.SMART_MODEL_ID))
     }
 }

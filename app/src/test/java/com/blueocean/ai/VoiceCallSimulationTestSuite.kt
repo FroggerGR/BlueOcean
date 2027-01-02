@@ -210,15 +210,9 @@ class VoiceCallSimulationTestSuite {
         assertEquals(listOf(ModelCatalog.BUNDLED_MODEL_ID), midModels)
 
         val elite16Gb = SnapdragonProfileDetector.buildProfile("SM8750", 16L * 1024 * 1024 * 1024)
-        assertEquals(ModelCatalog.FLAGSHIP_9B_MODEL_ID, elite16Gb.recommendedPrimaryModelId)
+        assertEquals(ModelCatalog.BUNDLED_MODEL_ID, elite16Gb.recommendedPrimaryModelId)
         val eliteModels = ModelCatalog.requiredStartupModels(elite16Gb).map { it.id }
-        assertEquals(
-            listOf(
-                ModelCatalog.BUNDLED_MODEL_ID,
-                ModelCatalog.FLAGSHIP_9B_MODEL_ID
-            ),
-            eliteModels
-        )
+        assertEquals(listOf(ModelCatalog.BUNDLED_MODEL_ID), eliteModels)
     }
 
     @Test
@@ -263,14 +257,15 @@ class VoiceCallSimulationTestSuite {
 
     @Test
     fun scenario9_abliteratedDistilledFlagshipAndSnapdragon8Gen3BandwidthTuning() {
-        val flagship = ModelCatalog.byId(ModelCatalog.FLAGSHIP_4B_MODEL_ID)
-        assertTrue(flagship.fileName.contains("Uncensored", ignoreCase = true))
-        assertTrue(flagship.fileName.contains("Qwen3.5-4B", ignoreCase = true))
-        assertTrue(flagship.sizeMb in 2400..2700)
+        val fastDefault = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID)
+        assertTrue(fastDefault.fileName.contains("Uncensored", ignoreCase = true))
+        assertTrue(fastDefault.fileName.contains("Q4_K_P", ignoreCase = true))
+        assertTrue(fastDefault.sizeMb in 3000..3600)
 
-        val fastVoice = ModelCatalog.byId(ModelCatalog.LFM3_FAST_MODEL_ID)
-        assertTrue(fastVoice.fileName.contains("LFM3-1.7B", ignoreCase = true))
-        assertTrue(fastVoice.sizeMb < 1300)
+        val smartModel = ModelCatalog.byId(ModelCatalog.SMART_MODEL_ID)
+        assertTrue(smartModel.fileName.contains("Uncensored", ignoreCase = true))
+        assertTrue(smartModel.fileName.contains("Q6_K_P", ignoreCase = true))
+        assertTrue(smartModel.sizeMb in 3600..4000)
 
         val s24 = SnapdragonProfileDetector.buildProfile("SM8650", 12L * 1024 * 1024 * 1024)
         assertEquals(4096, s24.recommendedContextTokens)

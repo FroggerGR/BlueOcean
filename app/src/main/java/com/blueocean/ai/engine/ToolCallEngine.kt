@@ -414,13 +414,107 @@ object ToolCallEngine {
         }.toString()
     }
 
+    /**
+     * Ultra-compact (~45 tokens) lazy tool-discovery prompt block for Gemma-4 chat.
+     * Instead of dumping all 28 tool schemas (~1,471 tokens) into every turn, exposes only `get_tools`
+     * so normal chat stays fast and KV-cached; when a tool is needed, the model calls `get_tools`
+     * and receives the matching category schemas in `<|tool_response>` on the next hop.
+     */
+    fun buildLazyToolsPromptBlock(
+        includeScreenTools: Boolean = false,
+        enableMemoryTools: Boolean = true,
+        enableDeviceTools: Boolean = true,
+        chatTemplate: ChatTemplate = ChatTemplate.GEMMA4
+    ): String {
+        val cats = buildList {
+            if (enableDeviceTools) add("device")
+            add("web")
+            if (enableMemoryTools) add("memory")
+            if (enableDeviceTools) add("photos")
+            add("files")
+            if (includeScreenTools) add("screen")
+            add("all")
+        }.joinToString("|")
+        val metaTool = ToolDef(
+            name = "get_tools",
+            description = "Load available tool schemas on demand before calling a tool. Categories: $cats.",
+            params = listOf(
+                ToolParamSpec("category", "STRING", "Category ($cats). Default: all.", required = false)
+            )
+        )
+        return when (chatTemplate) {
+            ChatTemplate.GEMMA4 -> buildString {
+                append("Answer directly from your own knowledge by default. ")
+                append("If you need a phone action, live web search, saved memory, photo lookup, file creation, or screen control, first call `<|tool_call>call:get_tools{category:<|"|>CATEGORY<|"|>}<tool_call|>` to load the exact tool schemas, then call the tool.")
+                append(formatGemma4Declaration(metaTool))
+            }
+            else -> buildToolsPromptBlock(
+                includeScreenTools = includeScreenTools,
+                isVoiceCall = false,
+                enableMemoryTools = enableMemoryTools,
+                enableDeviceTools = enableDeviceTools,
+                chatTemplate = chatTemplate,
+                lazyDiscovery = false
+            )
+        }
+    }
+
+    fun formatToolsForCategory(
+        category: String,
+        includeScreenTools: Boolean = true,
+        enableMemoryTools: Boolean = true,
+        enableDeviceTools: Boolean = true,
+        chatTemplate: ChatTemplate = ChatTemplate.GEMMA4
+    ): String {
+        val all = buildActiveToolDefs(includeScreenTools, isVoiceCall = false, enableMemoryTools = enableMemoryTools, enableDeviceTools = enableDeviceTools)
+        val cat = category.lowercase(Locale.US).trim()
+        val filtered = when (cat) {
+            "web", "search" -> all.filter { it.name in setOf("web_search", "fetch_url", "calculate") }
+            "memory", "memories" -> all.filter { it.name.contains("memory") || it.name.contains("memories") }
+            "photos", "photo", "gallery" -> all.filter { it.name in setOf("search_photos", "inspect_photo") }
+            "files", "file", "code" -> all.filter { it.name in setOf("create_file", "validate_code", "calculate") }
+            "screen", "ui" -> all.filter { it.name == "screen_action" }
+            "device", "phone" -> all.filter {
+                it.name in setOf(
+                    "toggle_flashlight", "set_timer", "set_alarm", "make_phone_call", "draft_sms",
+                    "draft_email", "navigate_to", "open_app", "control_media", "set_volume",
+                    "open_system_settings", "calendar_events", "create_calendar_event",
+                    "create_reminder", "read_notifications", "contacts_lookup"
+                )
+            }
+            else -> all
+        }.ifEmpty { all }
+        return buildString {
+            append("Available tools ($cat). Emit `<|tool_call>call:NAME{arg:<|"|>value<|"|>}<tool_call|>` now:
+")
+            for (t in filtered) {
+                if (chatTemplate == ChatTemplate.GEMMA4) {
+                    append(formatGemma4Declaration(t)).append('
+')
+                } else {
+                    append(formatChatMlToolJson(t)).append('
+')
+                }
+            }
+        }.trim()
+    }
+
     fun buildToolsPromptBlock(
         includeScreenTools: Boolean = false,
         isVoiceCall: Boolean = false,
         enableMemoryTools: Boolean = true,
         enableDeviceTools: Boolean = true,
-        chatTemplate: ChatTemplate = ChatTemplate.CHATML
+        chatTemplate: ChatTemplate = ChatTemplate.CHATML,
+        lazyDiscovery: Boolean = false
     ): String {
+        if (lazyDiscovery && chatTemplate == ChatTemplate.GEMMA4 && !isVoiceCall) {
+            return buildLazyToolsPromptBlock(
+                includeScreenTools = includeScreenTools,
+                enableMemoryTools = enableMemoryTools,
+                enableDeviceTools = enableDeviceTools,
+                chatTemplate = chatTemplate
+            )
+        }
         val tools = buildActiveToolDefs(includeScreenTools, isVoiceCall, enableMemoryTools, enableDeviceTools)
         return when (chatTemplate) {
             ChatTemplate.GEMMA4 -> buildString {
@@ -829,6 +923,17 @@ object ToolCallEngine {
     ): ToolExecutionResult {
         val normalizedName = call.name.lowercase(Locale.US).trim()
         return when (normalizedName) {
+            "get_tools", "list_tools", "tools_list" -> {
+                val cat = call.arguments["category"].orEmpty().ifBlank { "all" }
+                val schemas = formatToolsForCategory(
+                    category = cat,
+                    includeScreenTools = true,
+                    enableMemoryTools = db != null,
+                    enableDeviceTools = true,
+                    chatTemplate = ChatTemplate.GEMMA4
+                )
+                ToolExecutionResult(call.name, schemas)
+            }
             "web_search", "search_web", "search", "deep_research" -> {
                 val q = call.arguments["query"].orEmpty().ifBlank { call.arguments["q"].orEmpty() }.trim()
                 val type = call.arguments["type"].orEmpty().lowercase(Locale.US)
@@ -1467,10 +1572,8 @@ object ToolCallEngine {
         // 6. Phone call ("call Mom", "dial 555-1234", "phone Dad")
         Regex("""^(?:please\s+)?(?:call|dial|phone)\s+([a-zA-Z0-9 .,'+\-()]{2,40})$""", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
             val target = m.groupValues[1].trim()
-            val lowerTarget = target.lowercase(Locale.US)
-            val blocked = setOf("me", "it", "this", "that", "back", "attention", "a function", "the api", "a doctor", "an ambulance", "911", "of duty")
-            val startsWithArticle = lowerTarget.startsWith("a ") || lowerTarget.startsWith("an ") || lowerTarget.startsWith("the ") || lowerTarget.startsWith("me ") || lowerTarget.startsWith("of ")
-            if (lowerTarget !in blocked && !startsWithArticle) {
+            val blocked = setOf("me", "it", "this", "that", "back", "attention", "a function", "the api")
+            if (target.lowercase(Locale.US) !in blocked && !target.lowercase(Locale.US).startsWith("me ")) {
                 return ParsedToolCall("make_phone_call", mapOf("target" to target), "")
             }
         }
@@ -1479,7 +1582,7 @@ object ToolCallEngine {
         Regex("""^(?:please\s+)?(?:text|sms|message)\s+([a-zA-Z0-9+\-]{2,24})\s+(?:saying\s+|that\s+)?(.{1,200})$""", RegexOption.IGNORE_CASE).matchEntire(q)?.let { m ->
             val recipient = m.groupValues[1].trim()
             val body = m.groupValues[2].trim()
-            if (recipient.lowercase(Locale.US) !in setOf("me", "format", "editor", "file", "box", "block", "from", "to", "in", "on", "of", "for", "with")) {
+            if (recipient.lowercase(Locale.US) !in setOf("me", "format", "editor", "file", "box", "block")) {
                 return ParsedToolCall("draft_sms", mapOf("to" to recipient, "body" to body), "")
             }
         }
@@ -1498,9 +1601,7 @@ object ToolCallEngine {
         Regex("""^(?:please\s+)?(?:open|launch)\s+([a-zA-Z0-9 ._+\-]{2,32})$""", RegexOption.IGNORE_CASE).matchEntire(q.trimEnd('.', '!', '?'))?.let { m ->
             val app = m.groupValues[1].trim()
             val lowerApp = app.lowercase(Locale.US)
-            val blockedApp = setOf("it", "this", "that", "a", "the", "new chat", "file", "a file", "the file", "door", "the door")
-            val startsWithArticle = lowerApp.startsWith("a ") || lowerApp.startsWith("an ") || lowerApp.startsWith("the ") || lowerApp.startsWith("my ")
-            if (!lowerApp.endsWith("settings") && lowerApp !in blockedApp && !startsWithArticle) {
+            if (!lowerApp.endsWith("settings") && lowerApp !in setOf("it", "this", "that", "a", "the", "new chat")) {
                 return ParsedToolCall("device_action", mapOf("action" to "open_app", "target" to app), "")
             }
         }

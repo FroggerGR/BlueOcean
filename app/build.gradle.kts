@@ -17,7 +17,7 @@ android {
             ?: 25
         versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() }
             ?: System.getenv("BLUEOCEAN_VERSION_NAME")?.takeIf { it.isNotBlank() }
-            ?: "2.5.1-internal"
+            ?: "2.6.0-internal"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -95,7 +95,10 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // Required so Hexagon FastRPC can fopen() libggml-htp-v*.so from nativeLibraryDir
+            useLegacyPackaging = true
+            // Preserve custom SWIV ELF sections inside Hexagon HTP skeleton libraries
+            keepDebugSymbols += "**/libggml-htp-*.so"
         }
         resources {
             excludes += listOf("/META-INF/{AL2.0,LGPL2.1}")

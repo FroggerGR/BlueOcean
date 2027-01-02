@@ -141,7 +141,7 @@ data class BlueOceanUiState(
     val activeModelLabel: String = ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID).displayName,
     val installedModelIds: Set<String> = emptySet(),
     val downloadProgress: ModelInstallProgress? = null,
-    val thinkingLevel: ThinkingLevel = ThinkingLevel.LOW,
+    val thinkingLevel: ThinkingLevel = ThinkingLevel.OFF,
     val sessionMode: SessionMode = SessionMode.CHAT,
     val searxngUrl: String = "",
     val braveApiKey: String = "",
@@ -414,7 +414,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             initStatusText = "Ready · ${primary.displayName}"
                         )
                     }
-                    prewarmChatPrefixAsync()
                 }
                 return@launch
             }
@@ -448,7 +447,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                                 initStatusText = "Ready · ${spec.displayName}"
                             )
                         }
-                        prewarmChatPrefixAsync()
                         showTransientNotice("Upgraded to ${spec.displayName} automatically.")
                     }
                 }
@@ -458,7 +456,10 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun onInputChange(value: String) = _uiState.update { it.copy(inputText = value) }
+    fun onInputChange(value: String) {
+        _uiState.update { it.copy(inputText = value) }
+        onDraftInputChanged(value)
+    }
 
     fun clearAttachedImage() = _uiState.update {
         it.copy(
@@ -540,10 +541,24 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
     private var chatPrewarmJob: kotlinx.coroutines.Job? = null
+    private var shadowPrefillJob: kotlinx.coroutines.Job? = null
+
+    private fun kvSnapshotFileFor(
+        modelId: String,
+        mode: SessionMode,
+        includeScreen: Boolean,
+        enableMemory: Boolean,
+        persona: String
+    ): java.io.File {
+        val dir = java.io.File(appContext.cacheDir, "kv_snapshots").apply { mkdirs() }
+        val key = "${modelId}_${mode.name}_${includeScreen}_${enableMemory}_${persona.hashCode()}_v260"
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return java.io.File(dir, "$key.kvstate")
+    }
 
     /**
-     * Pre-warms the static Chat system + tools + calibration KV prefix in the background while the user
-     * is reading or typing on a New Chat screen, eliminating the multi-second cold prefill on Turn 1.
+     * Restores the pre-computed static Chat KV snapshot from UFS storage in ~150 ms, or warms and
+     * saves it once per model/mode/persona combination — eliminating cold-start prefill stalls.
      */
     private fun prewarmChatPrefixAsync() {
         chatPrewarmJob?.cancel()
@@ -551,6 +566,57 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             if (_uiState.value.isGenerating || voiceState.value.isVoiceCallActive) return@launch
             if (!llamaBridge.isModelLoaded()) return@launch
             val st = _uiState.value
+            val includeScreen = ScreenInteractionBridge.isConnected()
+            val template = PromptBuilder.chatTemplateForModel(st.activeModelId)
+            val prefix = PromptBuilder.buildChatWarmupPrefix(
+                thinkingLevel = st.thinkingLevel,
+                sessionMode = st.sessionMode,
+                chatTemplate = template,
+                enableTools = true,
+                includeScreenTools = includeScreen,
+                enableMemoryTools = st.isMemoryEnabled,
+                enableDeviceTools = true,
+                customPersona = st.customPersona
+            )
+            val snapFile = kvSnapshotFileFor(
+                modelId = st.activeModelId,
+                mode = st.sessionMode,
+                includeScreen = includeScreen,
+                enableMemory = st.isMemoryEnabled,
+                persona = st.customPersona
+            )
+            runCatching {
+                BlueOceanCoreRuntime.withBackgroundLock {
+                    if (!_uiState.value.isGenerating && !voiceState.value.isVoiceCallActive) {
+                        val restored = if (snapFile.exists() && snapFile.length() > 1024L) {
+                            llamaBridge.loadKvState(snapFile.absolutePath)
+                        } else {
+                            0
+                        }
+                        if (restored <= 0) {
+                            val warmed = llamaBridge.warmupPrefix(prefix)
+                            if (warmed > 0) {
+                                llamaBridge.saveKvState(snapFile.absolutePath)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Shadow / incremental prefill while the user types: after a 300 ms pause on drafts >= 12 chars,
+     * pre-evaluates the growing user prompt into KV memory so Send feels instantaneous.
+     */
+    fun onDraftInputChanged(draftText: String) {
+        shadowPrefillJob?.cancel()
+        val trimmed = draftText.trim()
+        if (trimmed.length < 12) return
+        shadowPrefillJob = viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(300L)
+            val st = _uiState.value
+            if (st.isGenerating || voiceState.value.isVoiceCallActive || !llamaBridge.isModelLoaded()) return@launch
             val template = PromptBuilder.chatTemplateForModel(st.activeModelId)
             val prefix = PromptBuilder.buildChatWarmupPrefix(
                 thinkingLevel = st.thinkingLevel,
@@ -562,10 +628,17 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 enableDeviceTools = true,
                 customPersona = st.customPersona
             )
+            val shadowPrompt = if (template == ChatTemplate.GEMMA4) {
+                "$prefix<|turn>user
+$trimmed"
+            } else {
+                "$prefix<|im_start|>user
+$trimmed"
+            }
             runCatching {
                 BlueOceanCoreRuntime.withBackgroundLock {
                     if (!_uiState.value.isGenerating && !voiceState.value.isVoiceCallActive) {
-                        llamaBridge.warmupPrefix(prefix)
+                        llamaBridge.warmupPrefix(shadowPrompt)
                     }
                 }
             }
@@ -602,10 +675,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     initStatusText = if (ok) "Context: ${BlueOceanCoreRuntime.loadedContextTokens} tokens" else "Ready"
                 )
             }
-            if (ok) {
-                prewarmChatPrefixAsync()
-                showTransientNotice("Context window set to ${BlueOceanCoreRuntime.loadedContextTokens} tokens.")
-            }
+            if (ok) showTransientNotice("Context window set to ${BlueOceanCoreRuntime.loadedContextTokens} tokens.")
         }
     }
 
@@ -613,13 +683,11 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         val trimmed = persona.take(1200)
         corePrefs.edit().putString("custom_persona", trimmed).apply()
         _uiState.update { it.copy(customPersona = trimmed) }
-        prewarmChatPrefixAsync()
     }
 
     fun setMemoryEnabled(enabled: Boolean) {
         corePrefs.edit().putBoolean("memory_enabled", enabled).apply()
         _uiState.update { it.copy(isMemoryEnabled = enabled) }
-        prewarmChatPrefixAsync()
     }
 
     fun openImportMemoriesSheet(prefill: String = "") {
@@ -738,9 +806,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         voiceEngine.previewPreset(preset)
     }
     fun setSessionMode(mode: SessionMode) {
-        if (_uiState.value.entries.isEmpty() && _uiState.value.sessionMode != mode) {
+        if (_uiState.value.entries.isEmpty()) {
             _uiState.update { it.copy(sessionMode = mode) }
-            prewarmChatPrefixAsync()
         }
     }
     fun setSearxngUrl(url: String) = _uiState.update { it.copy(searxngUrl = url) }
@@ -2012,9 +2079,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                             return@collect
                         }
                         if (ev.piece.isNotEmpty() && !loopAborted && !preempted) {
-                            if (ev.tokenIndex == 1) {
-                                BlueOceanCoreRuntime.markOpenClInferenceSucceeded()
-                            }
                             acc.append(ev.piece)
                             tokenCount = ev.tokenIndex
                             lastTps = ev.tokensPerSec
@@ -2154,10 +2218,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 learnedSkillsBlock = learnedSkillsBlock,
                 historyTurns = historyTurns,
                 searchFailed = effectiveSearchFailed,
-                chatTemplate = chatTemplate,
-                enableTools = true,
-                enableMemoryTools = _uiState.value.isMemoryEnabled,
-                customPersona = _uiState.value.customPersona
+                chatTemplate = chatTemplate
             )
             pass1 = streamSinglePass(
                 prompt = rePrompt,
@@ -2723,7 +2784,6 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         multiHopSwarm: Boolean = false
     ) {
         chatPrewarmJob?.cancel()
-        BlueOceanCoreRuntime.cancelIfOwner(com.blueocean.ai.engine.InferenceOwner.BACKGROUND_PROJECT)
         val state = _uiState.value
         val isTaskMode = state.sessionMode == SessionMode.TASK
 
@@ -2742,7 +2802,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     searchEngine = searchEngine,
                     searchConfig = fastSearchCfg,
                     context = appContext,
-                    db = db,
+                    db = if (state.isMemoryEnabled) db else null,
                     activeThreadId = threadId
                 )
                 fastResult.missingPermission?.let { perm ->
@@ -2891,7 +2951,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         var lastRawForTools = capturedRawText.ifBlank { frontendAnswer }
         var lastChatToolSummary = ""
         var retriedUnfulfilledClaim = false
-        while (allowChatTools && toolRound < 4 && !interactiveCancelled) {
+        while (allowChatTools && toolRound < 5 && !interactiveCancelled) {
             val calls = ToolCallEngine.parseToolCalls(lastRawForTools, maxCalls = 3)
             if (calls.isEmpty()) {
                 if (toolRound == 0 && !retriedUnfulfilledClaim && ToolCallEngine.looksLikeUnfulfilledToolClaim(displayQuestion, frontendAnswer)) {
@@ -2904,14 +2964,8 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     val retryPrompt = PromptBuilder.buildChatPrompt(
                         userQuery = retryInstruction,
-                        thinkingLevel = state.thinkingLevel,
+                        thinkingLevel = ThinkingLevel.OFF,
                         sessionMode = state.sessionMode,
-                        sourcesBlock = webCtx.sourcesBlock,
-                        learnedSkillsBlock = learnedSkills,
-                        memoriesBlock = memoriesBlock,
-                        activeProjectSummary = projSummary,
-                        historyTurns = historyTurns,
-                        searchFailed = webCtx.searchFailed,
                         chatTemplate = chatTemplate,
                         enableTools = true,
                         includeScreenTools = includeScreenInChat,
@@ -2944,20 +2998,20 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 break
             }
-            if (toolRound == 0) {
-                calls.firstOrNull()?.let { fc ->
-                    runCatching { db.upsertToolSkill(displayQuestion, fc.name, fc.rawBlock) }
-                }
-            }
             toolRound++
-            updateEntry(entryId) { it.copy(statusLine = "Tool · ${calls.joinToString(", ") { c -> c.name }}…") }
+            val statusLabel = if (calls.all { it.name.equals("get_tools", ignoreCase = true) }) {
+                "Loading tools…"
+            } else {
+                "Tool · ${calls.joinToString(", ") { c -> c.name }}…"
+            }
+            updateEntry(entryId) { it.copy(statusLine = statusLabel) }
             val results = calls.map {
                 ToolCallEngine.executeToolCall(
                     call = it,
                     searchEngine = searchEngine,
                     searchConfig = chatSearchCfg,
                     context = appContext,
-                    db = db,
+                    db = if (state.isMemoryEnabled) db else null,
                     activeThreadId = threadId
                 )
             }

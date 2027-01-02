@@ -45,7 +45,18 @@ class NativeLlamaBridge {
         @Volatile
         private var nativeLoaded = false
 
-        fun ensureLoaded(): Boolean {
+        fun configureDspLibraryPath(nativeLibDir: String?) {
+            if (nativeLibDir.isNullOrBlank()) return
+            runCatching {
+                val vendorDspPaths = "/odm/lib/rfsa/adsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"
+                android.system.Os.setenv("ADSP_LIBRARY_PATH", "$nativeLibDir;$vendorDspPaths", true)
+            }
+        }
+
+        fun ensureLoaded(nativeLibDir: String? = null): Boolean {
+            if (!nativeLibDir.isNullOrBlank()) {
+                configureDspLibraryPath(nativeLibDir)
+            }
             if (!nativeLoaded) {
                 synchronized(this) {
                     if (!nativeLoaded) {
@@ -66,7 +77,6 @@ class NativeLlamaBridge {
     external fun nativeGetSystemInfo(): String
     external fun nativeGetLastKvPrefixHits(): Int
     external fun nativeGetActiveGpuLayers(): Int
-    external fun nativeGetContextSize(): Int
     external fun nativeUpdateThreads(nThreads: Int, nThreadsBatch: Int)
     external fun nativeLoadModel(
         modelPath: String,
@@ -112,6 +122,8 @@ class NativeLlamaBridge {
     external fun nativeClearLoraAdapters()
     external fun nativeFreeLoraAdapter(adapterHandle: Long)
     external fun nativeWarmupPrefix(prompt: String): Int
+    external fun nativeSaveKvState(filePath: String): Boolean
+    external fun nativeLoadKvState(filePath: String): Int
 
     fun setCacheDir(cacheDir: String) {
         if (cacheDir.isNotBlank() && ensureLoaded()) {
@@ -141,10 +153,6 @@ class NativeLlamaBridge {
         runCatching { nativeGetActiveGpuLayers() }.getOrDefault(0)
     } else 0
 
-    fun activeContextSize(): Int = if (ensureLoaded()) {
-        runCatching { nativeGetContextSize() }.getOrDefault(0)
-    } else 0
-
     fun activeBackendLabel(): String {
         val gpuLayers = activeGpuLayers()
         val loaded = isModelLoaded()
@@ -158,6 +166,29 @@ class NativeLlamaBridge {
     suspend fun warmupPrefix(prompt: String): Int = withContext(Dispatchers.IO) {
         if (prompt.isBlank() || !ensureLoaded() || loadedPath == null) return@withContext 0
         runCatching { nativeWarmupPrefix(prompt) }.getOrDefault(0)
+    }
+
+    suspend fun saveKvState(filePath: String): Boolean = withContext(Dispatchers.IO) {
+        if (filePath.isBlank() || !ensureLoaded() || loadedPath == null) return@withContext false
+        runCatching { nativeSaveKvState(filePath) }.getOrDefault(false)
+    }
+
+    suspend fun loadKvState(filePath: String): Int = withContext(Dispatchers.IO) {
+        if (filePath.isBlank() || !ensureLoaded() || loadedPath == null) return@withContext 0
+        runCatching { nativeLoadKvState(filePath) }.getOrDefault(0)
+    }
+
+    /** Sequentially touches GGUF pages on IO dispatcher so UFS 4.0 pages are hot in OS page cache. */
+    suspend fun prewarmModelFilePages(modelFile: java.io.File) = withContext(Dispatchers.IO) {
+        if (!modelFile.exists() || !modelFile.isFile) return@withContext
+        runCatching {
+            val buf = ByteArray(2 * 1024 * 1024)
+            modelFile.inputStream().use { ins ->
+                while (ins.read(buf) > 0) {
+                    // Populate kernel page cache sequentially
+                }
+            }
+        }
     }
 
     fun systemInfo(): String {

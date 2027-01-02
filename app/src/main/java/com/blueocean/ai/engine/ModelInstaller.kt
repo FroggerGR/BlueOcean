@@ -33,7 +33,7 @@ class ModelInstaller(private val context: Context) {
 
     companion object {
         private const val TAG = "BlueOceanModelInstaller"
-        const val DEFAULT_MODEL_EXACT_BYTES: Long = 3_866_957_760L
+        const val DEFAULT_MODEL_EXACT_BYTES: Long = 3_450_277_824L
         const val MIN_VALID_GGUF_BYTES: Long = 200_000_000L
         private const val FREE_SPACE_SAFETY_MARGIN_BYTES: Long = 512L * 1024L * 1024L
     }
@@ -127,8 +127,7 @@ class ModelInstaller(private val context: Context) {
         val priorityOrder = listOf(
             ModelCatalog.byId(profile.recommendedPrimaryModelId),
             ModelCatalog.byId(ModelCatalog.BUNDLED_MODEL_ID),
-            ModelCatalog.byId(ModelCatalog.FLAGSHIP_4B_MODEL_ID),
-            ModelCatalog.byId(ModelCatalog.LFM3_FAST_MODEL_ID)
+            ModelCatalog.byId(ModelCatalog.SMART_MODEL_ID)
         ).distinctBy { it.id }
         return priorityOrder.firstOrNull { isInstalled(it) }
     }

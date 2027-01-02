@@ -255,7 +255,7 @@ bool load_model_internal(const std::string & modelPath,
     llama_model_params mparams = llama_model_default_params();
     // Never use mlock on non-root Android (Samsung One UI lmkd hazard)
     mparams.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-#if defined(GGML_USE_OPENCL)
+#if defined(GGML_USE_OPENCL) || defined(GGML_USE_HEXAGON)
     const bool runtimeGpuAvailable = has_runtime_gpu_device();
     mparams.n_gpu_layers = (runtimeGpuAvailable && nGpuLayers > 0) ? nGpuLayers : 0;
     if (!runtimeGpuAvailable && nGpuLayers > 0) {
@@ -295,7 +295,8 @@ bool load_model_internal(const std::string & modelPath,
     const CoreTopology topo = detect_core_topology();
     const int maxDecode = std::max(2, topo.nonLittleCount);
     const int decodeThreads = std::max(2, std::min(nThreads > 0 ? nThreads : 6, maxDecode));
-    const int batchThreads = std::max(decodeThreads, topo.nonLittleCount);
+    const int maxBatch = std::max(decodeThreads, std::min(8, topo.totalCount > 2 ? topo.totalCount - 1 : topo.totalCount));
+    const int batchThreads = maxBatch;
 
     auto configure_cparams = [&](bool gpuOffloadActive, int activeKvType) {
         llama_context_params cp = llama_context_default_params();
@@ -306,6 +307,8 @@ bool load_model_internal(const std::string & modelPath,
         cp.n_threads_batch = batchThreads;
         cp.offload_kqv = gpuOffloadActive;
         cp.op_offload = gpuOffloadActive;
+        // Keep full SWA history inside context cap so llama_memory_seq_rm never silently wipes Gemma-4 KV prefix cache.
+        cp.swa_full = true;
         if (gpuOffloadActive) {
             // Upstream llama.cpp OPENCL.md: disable FlashAttn for Gemma 4 on Adreno OpenCL
             // and cap context to 4096 so non-FA attention scratch + F16 KV never exceeds Adreno alloc limits.
@@ -364,8 +367,9 @@ bool load_model_internal(const std::string & modelPath,
         int cpu = topo.rankedCpus[i];
         if (cpu >= 0 && cpu < GGML_MAX_N_THREADS) tppDecode.cpumask[cpu] = true;
     }
-    tppDecode.strict_cpu = false;
-    tppDecode.poll = 50;
+    // Pin decode workers tightly with aggressive polling to eliminate Snapdragon 8 Elite Oryon cross-cluster stalls.
+    tppDecode.strict_cpu = true;
+    tppDecode.poll = 100;
     tppDecode.prio = GGML_SCHED_PRIO_NORMAL;
     g_threadpool_decode = ggml_threadpool_new(&tppDecode);
 
@@ -709,7 +713,7 @@ int warmup_prefix_internal(const std::string & prompt) {
         }
     }
 
-    const int32_t nBatch = std::min<int32_t>(static_cast<int32_t>(llama_n_batch(g_ctx)), 128);
+    const int32_t nBatch = static_cast<int32_t>(llama_n_batch(g_ctx));
     for (size_t i = lcp; i < tokens.size(); i += static_cast<size_t>(nBatch)) {
         if (is_cancelled(myGenId)) return static_cast<int>(g_kv_tokens.size());
         int32_t chunk = static_cast<int32_t>(std::min<size_t>(static_cast<size_t>(nBatch), tokens.size() - i));
@@ -749,6 +753,8 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeInitBackend(JNIEnv *, jobje
 #if defined(GGML_USE_OPENCL)
         setenv("GGML_OPENCL_PIN_DRIVER_CORES", "1", 1);
         setenv("GGML_OPENCL_ADRENO_USE_LARGE_BUFFER", "1", 1);
+        setenv("GGML_OPENCL_ADRENO_XMEM_GEMM", "1", 0);
+        setenv("GGML_OPENCL_FA_GMEM", "1", 0);
 #endif
         llama_backend_init();
         g_backend_initialized = true;
@@ -763,6 +769,9 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetCapabilities(JNIEnv *, j
                 CAP_LORA_ADAPTERS | CAP_EMBEDDINGS | CAP_REPEAT_PENALTY | CAP_BIG_CORE_AFFINITY;
 #if defined(GGML_USE_OPENCL)
     caps |= CAP_OPENCL_GPU;
+#endif
+#if defined(GGML_USE_HEXAGON)
+    caps |= CAP_HEXAGON_NPU;
 #endif
     return caps;
 }
@@ -783,13 +792,6 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeUpdateThreads(
 JNIEXPORT jint JNICALL
 Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetActiveGpuLayers(JNIEnv *, jobject) {
     return g_active_gpu_layers.load(std::memory_order_acquire);
-}
-
-JNIEXPORT jint JNICALL
-Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeGetContextSize(JNIEnv *, jobject) {
-    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
-    if (!lock.owns_lock() || g_ctx == nullptr) return 0;
-    return static_cast<jint>(llama_n_ctx(g_ctx));
 }
 
 JNIEXPORT jstring JNICALL
@@ -976,6 +978,62 @@ Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeWarmupPrefix(
 
     std::lock_guard<std::mutex> lock(g_mutex);
     return warmup_prefix_internal(prompt);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeSaveKvState(
+        JNIEnv * env, jobject, jstring jFilePath) {
+    if (jFilePath == nullptr) return JNI_FALSE;
+    const char * pathChars = env->GetStringUTFChars(jFilePath, nullptr);
+    if (pathChars == nullptr) return JNI_FALSE;
+    std::string filePath(pathChars);
+    env->ReleaseStringUTFChars(jFilePath, pathChars);
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_ctx == nullptr || g_kv_tokens.empty()) return JNI_FALSE;
+    const size_t written = llama_state_seq_save_file(
+        g_ctx,
+        filePath.c_str(),
+        0,
+        g_kv_tokens.data(),
+        g_kv_tokens.size()
+    );
+    LOGI("Saved KV snapshot: %s (%zu bytes, %zu tokens)", filePath.c_str(), written, g_kv_tokens.size());
+    return written > 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_blueocean_ai_engine_NativeLlamaBridge_nativeLoadKvState(
+        JNIEnv * env, jobject, jstring jFilePath) {
+    if (jFilePath == nullptr) return 0;
+    const char * pathChars = env->GetStringUTFChars(jFilePath, nullptr);
+    if (pathChars == nullptr) return 0;
+    std::string filePath(pathChars);
+    env->ReleaseStringUTFChars(jFilePath, pathChars);
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_ctx == nullptr) return 0;
+    const size_t capacity = static_cast<size_t>(llama_n_ctx(g_ctx));
+    if (capacity == 0) return 0;
+
+    std::vector<llama_token> loadedTokens(capacity);
+    size_t nLoaded = 0;
+    const size_t readBytes = llama_state_seq_load_file(
+        g_ctx,
+        filePath.c_str(),
+        0,
+        loadedTokens.data(),
+        loadedTokens.size(),
+        &nLoaded
+    );
+    if (readBytes == 0 || nLoaded == 0) {
+        return 0;
+    }
+    loadedTokens.resize(nLoaded);
+    g_kv_tokens = std::move(loadedTokens);
+    g_last_kv_prefix_hits = static_cast<int>(nLoaded);
+    LOGI("Restored KV snapshot: %s (%zu bytes, %zu tokens)", filePath.c_str(), readBytes, nLoaded);
+    return static_cast<jint>(nLoaded);
 }
 
 } // extern "C"

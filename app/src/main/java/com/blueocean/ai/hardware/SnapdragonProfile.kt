@@ -125,11 +125,7 @@ object SnapdragonProfileDetector {
             totalRamGb >= 10.5 -> 8192
             else -> 4096
         }
-        val recommendedPrimary = when {
-            is16Gb && gen != SnapdragonGen.SD_8_GEN_3 -> ModelCatalog.FLAGSHIP_9B_MODEL_ID
-            totalRamGb >= 10.5 -> ModelCatalog.BUNDLED_MODEL_ID
-            else -> ModelCatalog.BUNDLED_MODEL_ID
-        }
+        val recommendedPrimary = ModelCatalog.BUNDLED_MODEL_ID
         return DeviceHardwareProfile(
             socModelRaw = socModel.ifBlank { "UNKNOWN" },
             generation = gen,
@@ -138,7 +134,7 @@ object SnapdragonProfileDetector {
             recommendedContextTokens = interactiveCtx,
             longFormContextTokens = longFormCtx,
             recommendedPrimaryModelId = recommendedPrimary,
-            useMmapDefault = true
+            useMmapDefault = totalRamGb >= 10.5
         )
     }
 

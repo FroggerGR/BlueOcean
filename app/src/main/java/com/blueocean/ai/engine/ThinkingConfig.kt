@@ -32,7 +32,7 @@ enum class ThinkingLevel(
 
     companion object {
         fun fromName(raw: String?): ThinkingLevel =
-            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: LOW
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: OFF
     }
 }
 
@@ -506,7 +506,7 @@ object PromptBuilder {
 
     fun assistantTurnStartToken(template: ChatTemplate, preOpenThink: Boolean = false): String = when (template) {
         ChatTemplate.LLAMA3 -> "<|start_header_id|>assistant<|end_header_id|>\n\n"
-        ChatTemplate.GEMMA4 -> "<|turn>model\n"
+        ChatTemplate.GEMMA4 -> if (preOpenThink) "<|turn>model\n" else "<|turn>model\n<|channel>thought\n<channel|>\n"
         ChatTemplate.CHATML -> if (preOpenThink) "<|im_start|>assistant\n<think>\n" else "<|im_start|>assistant\n<think>\n</think>\n"
     }
 
@@ -601,7 +601,8 @@ object PromptBuilder {
     ): String {
         val sb = StringBuilder()
         val sys = StringBuilder()
-        if (chatTemplate == ChatTemplate.GEMMA4 && thinkingLevel.allowsThinking && !isVoiceCall) {
+        // Keep <|think|> permanently in Gemma-4 system prefix so toggling ThinkingLevel never wipes KV cache.
+        if (chatTemplate == ChatTemplate.GEMMA4 && !isVoiceCall) {
             sys.append("<|think|>\n")
         }
         if (isVoiceCall) {
@@ -625,7 +626,8 @@ object PromptBuilder {
                     isVoiceCall = isVoiceCall,
                     enableMemoryTools = enableMemoryTools,
                     enableDeviceTools = enableDeviceTools,
-                    chatTemplate = chatTemplate
+                    chatTemplate = chatTemplate,
+                    lazyDiscovery = (chatTemplate == ChatTemplate.GEMMA4 && !isVoiceCall && sessionMode == SessionMode.CHAT)
                 )
             )
         }
@@ -705,7 +707,8 @@ object PromptBuilder {
     ): String {
         val sb = StringBuilder()
         val sys = StringBuilder()
-        if (chatTemplate == ChatTemplate.GEMMA4 && thinkingLevel.allowsThinking) {
+        // Matches buildChatPrompt byte-for-byte so KV prefix reuse stays 100% intact across ThinkingLevel toggles.
+        if (chatTemplate == ChatTemplate.GEMMA4) {
             sys.append("<|think|>\n")
         }
         sys.append(STATIC_SYSTEM_PREFIX)
@@ -725,7 +728,8 @@ object PromptBuilder {
                     isVoiceCall = false,
                     enableMemoryTools = enableMemoryTools,
                     enableDeviceTools = enableDeviceTools,
-                    chatTemplate = chatTemplate
+                    chatTemplate = chatTemplate,
+                    lazyDiscovery = (chatTemplate == ChatTemplate.GEMMA4 && sessionMode == SessionMode.CHAT)
                 )
             )
         }
