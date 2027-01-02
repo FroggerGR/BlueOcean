@@ -36,7 +36,7 @@ data class ToolExecutionResult(
 )
 
 /**
- * Premier model-native Tool Calling Engine compatible with HauhauCS Qwen3.5 and Liquid LFM3-1.7B.
+ * Model-native Tool Calling Engine for Gemma-4-E2B Uncensored with lazy on-demand get_tools discovery.
  *
  * Supports parsing BOTH frontier open-weight tool-call formats:
  * 1) Hermes JSON: `<tool_call>{"name": "web_search", "arguments": {"query": "..."}}</tool_call>`

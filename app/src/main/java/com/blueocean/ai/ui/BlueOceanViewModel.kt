@@ -647,7 +647,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
         corePrefs.edit().putString("thinking_level", level.name).apply()
         val targetCtx = computeTargetContextTokens(thinkingLevel = level)
         _uiState.update { it.copy(thinkingLevel = level) }
-        if (targetCtx != BlueOceanCoreRuntime.loadedContextTokens) {
+        if (targetCtx > BlueOceanCoreRuntime.loadedContextTokens) {
             viewModelScope.launch(Dispatchers.IO) {
                 val ok = BlueOceanCoreRuntime.ensureContextCapacity(appContext, targetCtx)
                 if (ok) {
@@ -655,7 +655,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
                     prewarmChatPrefixAsync()
                 }
             }
-        } else {
+        } else if (PromptBuilder.chatTemplateForModel(_uiState.value.activeModelId) != ChatTemplate.GEMMA4) {
             prewarmChatPrefixAsync()
         }
     }
@@ -2879,8 +2879,9 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             learnedSkillTools = matchedToolSkills.map { it.toolName },
             maxTools = 8
         )
+        val useLazyGemmaChat = (chatTemplate == ChatTemplate.GEMMA4 && state.sessionMode == SessionMode.CHAT)
         val toolFocusPrefix = buildString {
-            if (topFocusTools.isNotEmpty()) {
+            if (!useLazyGemmaChat && topFocusTools.isNotEmpty()) {
                 append("[Top relevant tools for this request: ").append(topFocusTools.joinToString(", ")).append("]\n")
             }
             if (matchedToolSkills.isNotEmpty()) {
@@ -2937,7 +2938,7 @@ class BlueOceanViewModel(application: Application) : AndroidViewModel(applicatio
             webCtx = midSearchCtx
         }
 
-        // Native LFM3/Qwen3.5 tool-calling loop (up to 4 rounds)
+        // Native Gemma-4 lazy tool-calling loop (up to 5 rounds)
         val toolCreatedFiles = mutableListOf<ParsedFileSpec>()
         val chatSearchCfg = SearchConfig(
             searxngBaseUrl = state.searxngUrl,

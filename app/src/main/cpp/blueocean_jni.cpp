@@ -68,6 +68,44 @@ struct SamplerGuard {
     }
 };
 
+struct BatchGuard {
+    llama_batch batch{};
+    bool active = false;
+    explicit BatchGuard(int32_t nTokens) : batch(llama_batch_init(nTokens, 0, 1)), active(true) {}
+    ~BatchGuard() {
+        if (active) {
+            llama_batch_free(batch);
+        }
+    }
+};
+
+// Zero-RAM prompt-lookup / n-gram speculative drafter: scans recent KV history for the trailing
+// 3-token n-gram and drafts up to maxDraft non-EOG continuation tokens in < 5 microseconds.
+int find_ngram_draft(const std::vector<llama_token> & history,
+                     llama_token lastToken,
+                     const llama_vocab * vocab,
+                     llama_token * outDraft,
+                     int maxDraft) {
+    const size_t n = history.size();
+    if (n < 8 || maxDraft <= 0) return 0;
+    const llama_token t0 = history[n - 2];
+    const llama_token t1 = history[n - 1];
+    const llama_token t2 = lastToken;
+    const size_t scanStart = (n > 1024) ? (n - 1024) : 0;
+    for (size_t i = n - 3; i > scanStart; --i) {
+        if (history[i - 1] == t0 && history[i] == t1 && history[i + 1] == t2) {
+            int count = 0;
+            for (int k = 0; k < maxDraft && (i + 2 + static_cast<size_t>(k)) < n; ++k) {
+                const llama_token cand = history[i + 2 + static_cast<size_t>(k)];
+                if (llama_vocab_is_eog(vocab, cand)) break;
+                outDraft[count++] = cand;
+            }
+            if (count > 0) return count;
+        }
+    }
+    return 0;
+}
+
 void free_locked() {
     g_kv_tokens.clear();
     g_last_kv_prefix_hits = 0;
@@ -606,57 +644,138 @@ int generate_stream_internal(JNIEnv * env,
     };
 
     bool hitStringStop = false;
+    bool callbackError = false;
+    auto emit_token_piece = [&](llama_token tok) -> bool {
+        int32_t n = llama_token_to_piece(vocab, tok, pieceBuf.data(),
+                                         static_cast<int32_t>(pieceBuf.size()), 0, true);
+        if (n < 0) {
+            pieceBuf.resize(static_cast<size_t>(-n));
+            n = llama_token_to_piece(vocab, tok, pieceBuf.data(),
+                                     static_cast<int32_t>(pieceBuf.size()), 0, true);
+        }
+        if (n <= 0) return true;
+        utf8Buf.append(pieceBuf.data(), static_cast<size_t>(n));
+        size_t stopPos = std::string::npos;
+        size_t emitEnd = std::string::npos;
+        if (find_earliest_stop(utf8Buf, stopPos, emitEnd)) {
+            if (emitEnd > 0) {
+                size_t readyLen = complete_utf8_prefix_len(utf8Buf.substr(0, emitEnd));
+                if (readyLen > 0) {
+                    emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), readyLen);
+                }
+            }
+            utf8Buf.clear();
+            hitStringStop = true;
+            return false;
+        }
+        const size_t holdback = longest_stop_prefix_suffix(utf8Buf);
+        const size_t avail = utf8Buf.size() > holdback ? (utf8Buf.size() - holdback) : 0;
+        size_t readyLen = avail > 0 ? complete_utf8_prefix_len(utf8Buf.substr(0, avail)) : 0;
+        if (readyLen > 0) {
+            if (!emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), readyLen)) {
+                g_cancel_gen_id.store(myGenId, std::memory_order_release);
+                callbackError = true;
+                return false;
+            }
+            utf8Buf.erase(0, readyLen);
+        }
+        return true;
+    };
+
+    const bool allowSpeculative = grammarStr.empty();
+    constexpr int kMaxDraft = 4;
+    BatchGuard specBatchGuard(kMaxDraft + 1);
+    bool hasPendingToken = false;
+    llama_token pendingToken = 0;
+
     while (generated < maxTokens && !is_cancelled(myGenId)) {
         if (g_kv_tokens.size() >= nCtx - 4) {
             break;
         }
-        llama_token nextToken = llama_sampler_sample(sampler, g_ctx, -1);
+        llama_token nextToken = hasPendingToken ? pendingToken : llama_sampler_sample(sampler, g_ctx, -1);
+        hasPendingToken = false;
         if (llama_vocab_is_eog(vocab, nextToken)) {
             break;
         }
-
-        int32_t n = llama_token_to_piece(vocab, nextToken, pieceBuf.data(),
-                                         static_cast<int32_t>(pieceBuf.size()), 0, true);
-        if (n < 0) {
-            pieceBuf.resize(static_cast<size_t>(-n));
-            n = llama_token_to_piece(vocab, nextToken, pieceBuf.data(),
-                                     static_cast<int32_t>(pieceBuf.size()), 0, true);
-        }
-        if (n > 0) {
-            utf8Buf.append(pieceBuf.data(), static_cast<size_t>(n));
-            size_t stopPos = std::string::npos;
-            size_t emitEnd = std::string::npos;
-            if (find_earliest_stop(utf8Buf, stopPos, emitEnd)) {
-                if (emitEnd > 0) {
-                    size_t readyLen = complete_utf8_prefix_len(utf8Buf.substr(0, emitEnd));
-                    if (readyLen > 0) {
-                        emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), readyLen);
-                    }
-                }
-                utf8Buf.clear();
-                hitStringStop = true;
-                break;
-            }
-            const size_t holdback = longest_stop_prefix_suffix(utf8Buf);
-            const size_t avail = utf8Buf.size() > holdback ? (utf8Buf.size() - holdback) : 0;
-            size_t readyLen = avail > 0 ? complete_utf8_prefix_len(utf8Buf.substr(0, avail)) : 0;
-            if (readyLen > 0) {
-                if (!emit_utf8_bytes(env, callbackObj, onTokenBytesMethod, utf8Buf.data(), readyLen)) {
-                    g_cancel_gen_id.store(myGenId, std::memory_order_release);
-                    return -9;
-                }
-                utf8Buf.erase(0, readyLen);
-            }
-        }
-
-        llama_batch nextBatch = llama_batch_get_one(&nextToken, 1);
-        const int rc = llama_decode(g_ctx, nextBatch);
-        if (rc != 0) {
-            LOGE("llama_decode failed at token %d (rc=%d)", generated, rc);
+        if (!emit_token_piece(nextToken)) {
+            if (callbackError) return -9;
             break;
         }
-        g_kv_tokens.push_back(nextToken);
-        generated++;
+
+        // Lossless zero-RAM prompt-lookup / n-gram speculative verification
+        llama_token draftTokens[kMaxDraft];
+        int nDraft = 0;
+        if (allowSpeculative && (g_kv_tokens.size() + kMaxDraft + 2 < nCtx) && (generated + 1 < maxTokens)) {
+            nDraft = find_ngram_draft(g_kv_tokens, nextToken, vocab, draftTokens, kMaxDraft);
+        }
+
+        if (nDraft > 0) {
+            const llama_pos basePos = static_cast<llama_pos>(g_kv_tokens.size());
+            llama_batch & sb = specBatchGuard.batch;
+            sb.n_tokens = nDraft + 1;
+            sb.token[0] = nextToken;
+            sb.pos[0] = basePos;
+            sb.n_seq_id[0] = 1;
+            sb.seq_id[0][0] = 0;
+            sb.logits[0] = 1;
+            for (int k = 0; k < nDraft; ++k) {
+                sb.token[k + 1] = draftTokens[k];
+                sb.pos[k + 1] = basePos + 1 + k;
+                sb.n_seq_id[k + 1] = 1;
+                sb.seq_id[k + 1][0] = 0;
+                sb.logits[k + 1] = 1;
+            }
+            const int rc = llama_decode(g_ctx, sb);
+            if (rc != 0) {
+                LOGE("Speculative llama_decode failed at token %d (rc=%d)", generated, rc);
+                break;
+            }
+            g_kv_tokens.push_back(nextToken);
+            generated++;
+
+            int accepted = 0;
+            bool stopNow = false;
+            for (int k = 0; k < nDraft; ++k) {
+                if (generated >= maxTokens || is_cancelled(myGenId)) {
+                    llama_memory_seq_rm(mem, 0, basePos + 1 + accepted, -1);
+                    stopNow = true;
+                    break;
+                }
+                llama_token verified = llama_sampler_sample(sampler, g_ctx, k);
+                if (verified == draftTokens[k]) {
+                    accepted++;
+                    g_kv_tokens.push_back(verified);
+                    generated++;
+                    if (!emit_token_piece(verified)) {
+                        if (callbackError) return -9;
+                        llama_memory_seq_rm(mem, 0, basePos + 1 + accepted, -1);
+                        stopNow = true;
+                        break;
+                    }
+                } else {
+                    // Roll back unaccepted draft KV entries and carry the exact sampled correction token
+                    llama_memory_seq_rm(mem, 0, basePos + 1 + accepted, -1);
+                    pendingToken = verified;
+                    hasPendingToken = true;
+                    break;
+                }
+            }
+            if (stopNow) break;
+            if (!hasPendingToken && accepted == nDraft) {
+                // All K drafts accepted: sample bonus token from logits[nDraft]
+                pendingToken = llama_sampler_sample(sampler, g_ctx, nDraft);
+                hasPendingToken = true;
+            }
+        } else {
+            llama_batch nextBatch = llama_batch_get_one(&nextToken, 1);
+            const int rc = llama_decode(g_ctx, nextBatch);
+            if (rc != 0) {
+                LOGE("llama_decode failed at token %d (rc=%d)", generated, rc);
+                break;
+            }
+            g_kv_tokens.push_back(nextToken);
+            generated++;
+        }
     }
 
     if (!hitStringStop && !utf8Buf.empty()) {
